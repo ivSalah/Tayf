@@ -20,10 +20,12 @@ use windows::Win32::Graphics::Direct3D::{
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
     ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
-    ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE,
-    D3D11_BUFFER_DESC, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-    D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
-    D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_USAGE_IMMUTABLE, D3D11_VIEWPORT,
+    ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_READ,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_MAP_READ, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA,
+    D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_IMMUTABLE, D3D11_USAGE_STAGING, D3D11_VIEWPORT,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -56,6 +58,20 @@ struct TransitionCB {
     intensity: f32,
     pad0: f32,
 }
+
+// Compile-time verification that Rust TransitionCB matches HLSL cbuffer TransitionCB byte-for-byte.
+const _: () = {
+    assert!(std::mem::size_of::<TransitionCB>() == 48);
+    assert!(std::mem::offset_of!(TransitionCB, progress) == 0);
+    assert!(std::mem::offset_of!(TransitionCB, mode) == 4);
+    assert!(std::mem::offset_of!(TransitionCB, aspect) == 8);
+    assert!(std::mem::offset_of!(TransitionCB, feather) == 12);
+    assert!(std::mem::offset_of!(TransitionCB, origin) == 16);
+    assert!(std::mem::offset_of!(TransitionCB, old_uv_scale) == 24);
+    assert!(std::mem::offset_of!(TransitionCB, new_uv_scale) == 32);
+    assert!(std::mem::offset_of!(TransitionCB, intensity) == 40);
+    assert!(std::mem::offset_of!(TransitionCB, pad0) == 44);
+};
 
 struct MonitorOverlay {
     width: u32,
@@ -298,23 +314,18 @@ pub fn run_transition_fast(
 
         let mut overlays = Vec::with_capacity(targets.len());
         for mon in &targets {
-            let mut old_img_owned: Option<RgbaImage> = None;
-            let old_img_ref: Option<&RgbaImage> = if let Some(ref pre_list) = predecoded_old {
-                if let Some((_, img)) = pre_list
-                    .iter()
+            let pre_old_ref = predecoded_old.as_ref().and_then(|list| {
+                list.iter()
                     .find(|(r, _)| r.left == mon.bounds.left && r.top == mon.bounds.top)
-                {
-                    Some(img)
-                } else {
-                    old_img_owned = get_wallpaper_for_monitor(mon.bounds)
-                        .and_then(|p| decode_image_file_wic(&p, max_w));
-                    old_img_owned.as_ref()
-                }
+                    .map(|(_, img)| img)
+            });
+            let fallback_old = if pre_old_ref.is_none() {
+                get_wallpaper_for_monitor(mon.bounds)
+                    .and_then(|p| decode_image_file_wic(&p, max_w))
             } else {
-                old_img_owned = get_wallpaper_for_monitor(mon.bounds)
-                    .and_then(|p| decode_image_file_wic(&p, max_w));
-                old_img_owned.as_ref()
+                None
             };
+            let old_img_ref = pre_old_ref.or(fallback_old.as_ref());
 
             let (hwnd, ow, oh, is_child, origin_bounds) =
                 if let Some(host) = workerw {
@@ -593,6 +604,128 @@ pub fn run_transition_fast(
     drop(ctx);
     drop(factory);
     trim_working_set();
+}
+
+pub fn self_test_transition_shader() -> Result<[u8; 4], String> {
+    let (dev, ctx, _factory) = create_d3d11_device().ok_or("D3D11 device failed")?;
+    let shaders = get_shader_bytecodes()?;
+    unsafe {
+        let mut vs: Option<ID3D11VertexShader> = None;
+        let mut ps: Option<ID3D11PixelShader> = None;
+        dev.CreateVertexShader(&shaders.trans_vs, None, Some(&mut vs))
+            .map_err(|e| format!("CreateTransitionVS: {e}"))?;
+        dev.CreatePixelShader(&shaders.trans_ps, None, Some(&mut ps))
+            .map_err(|e| format!("CreateTransitionPS: {e}"))?;
+        let vs = vs.ok_or("null transition VS")?;
+        let ps = ps.ok_or("null transition PS")?;
+
+        let samp_desc = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            ..Default::default()
+        };
+        let mut sampler: Option<ID3D11SamplerState> = None;
+        dev.CreateSamplerState(&samp_desc, Some(&mut sampler))
+            .map_err(|e| format!("CreateSampler: {e}"))?;
+        let sampler = sampler.ok_or("null sampler")?;
+
+        let cb_desc = D3D11_BUFFER_DESC {
+            ByteWidth: std::mem::size_of::<TransitionCB>() as u32,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            ..Default::default()
+        };
+        let mut cb: Option<ID3D11Buffer> = None;
+        dev.CreateBuffer(&cb_desc, None, Some(&mut cb))
+            .map_err(|e| format!("CreateCB: {e}"))?;
+        let cb = cb.ok_or("null cb")?;
+
+        let old_img = RgbaImage { width: 2, height: 2, pixels: [20, 40, 220, 255].repeat(4) };
+        let new_img = RgbaImage { width: 2, height: 2, pixels: [230, 80, 40, 255].repeat(4) };
+        let old_srv = create_texture_srv(&dev, &old_img).ok_or("old SRV failed")?;
+        let new_srv = create_texture_srv(&dev, &new_img).ok_or("new SRV failed")?;
+
+        let rt_desc = D3D11_TEXTURE2D_DESC {
+            Width: 16,
+            Height: 16,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            ..Default::default()
+        };
+        let mut rt_tex: Option<ID3D11Texture2D> = None;
+        dev.CreateTexture2D(&rt_desc, None, Some(&mut rt_tex))
+            .map_err(|e| format!("CreateRT: {e}"))?;
+        let rt_tex = rt_tex.ok_or("null RT")?;
+        let mut rtv: Option<ID3D11RenderTargetView> = None;
+        dev.CreateRenderTargetView(&rt_tex, None, Some(&mut rtv))
+            .map_err(|e| format!("CreateRTV: {e}"))?;
+        let rtv = rtv.ok_or("null RTV")?;
+
+        let st_desc = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..rt_desc
+        };
+        let mut staging: Option<ID3D11Texture2D> = None;
+        dev.CreateTexture2D(&st_desc, None, Some(&mut staging))
+            .map_err(|e| format!("CreateStaging: {e}"))?;
+        let staging = staging.ok_or("null staging")?;
+
+        let vp = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 16.0,
+            Height: 16.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        ctx.RSSetViewports(Some(&[vp]));
+        ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None);
+        ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx.VSSetShader(&vs, None);
+        ctx.PSSetShader(&ps, None);
+        ctx.PSSetSamplers(0, Some(&[Some(sampler)]));
+        ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
+
+        let data = TransitionCB {
+            progress: 1.0,
+            mode: (TransitionKind::Circle as u32) as f32,
+            aspect: 1.0,
+            feather: 0.05,
+            origin: [0.5, 0.5],
+            old_uv_scale: [1.0, 1.0],
+            new_uv_scale: [1.0, 1.0],
+            intensity: 1.0,
+            pad0: 0.0,
+        };
+        ctx.UpdateSubresource(&cb, 0, None, &data as *const _ as *const _, 0, 0);
+        ctx.PSSetShaderResources(0, Some(&[Some(old_srv), Some(new_srv)]));
+        ctx.Draw(3, 0);
+        ctx.OMSetRenderTargets(None, None);
+        ctx.CopyResource(&staging, &rt_tex);
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .map_err(|e| format!("Map staging: {e}"))?;
+        let row_pitch = mapped.RowPitch as usize;
+        let ptr = mapped.pData as *const u8;
+        let off = 8 * row_pitch + 8 * 4;
+        let bgra = [*ptr.add(off), *ptr.add(off + 1), *ptr.add(off + 2), *ptr.add(off + 3)];
+        ctx.Unmap(&staging, 0);
+
+        // At progress=1.0, center pixel must match new_img RGB(230,80,40) -> BGRA(40,80,230,255)
+        if bgra[2] < 200 || bgra[3] < 250 {
+            return Err(format!("Transition shader drew unexpected center BGRA={bgra:?}"));
+        }
+        Ok(bgra)
+    }
 }
 
 pub fn self_test_workerw_overlay() -> Result<String, String> {

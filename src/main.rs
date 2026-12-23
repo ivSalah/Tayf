@@ -54,18 +54,17 @@ fn run_self_test(out_path: Option<&str>) {
     let mut lines = Vec::new();
     let mut ok = true;
 
-    // 1. Measure clean baseline idle daemon RAM BEFORE loading any GPU/DX11/egui DLLs!
-    win_util::trim_working_set();
-    let baseline_mb = win_util::current_working_set_mb();
-    lines.push(format!("IDLE_DAEMON_RAM_MB={baseline_mb:.2}"));
+    // 1. Report startup process working set before D3D11 loads.
+    let startup_mb = win_util::current_working_set_mb();
+    lines.push(format!("STARTUP_WORKING_SET_MB={startup_mb:.2}"));
 
-    // 2. Verify PerMonitorV2 monitor enumeration
+    // 2. Verify PerMonitorV2 monitor enumeration.
     let mons = win_util::enum_monitors();
     lines.push(format!("MONITORS={}", mons.len()));
     for (i, m) in mons.iter().enumerate() {
         let safe = m.safe_overlay_bounds();
         lines.push(format!(
-            "  M{}: {}x{} @ ({},{}) -> SafeOverlay {}x{} (Taskbar-safe)",
+            "  M{}: {}x{} @ ({},{}) -> SafeOverlay {}x{}",
             i + 1,
             m.width(),
             m.height(),
@@ -76,13 +75,27 @@ fn run_self_test(out_path: Option<&str>) {
         ));
     }
 
-    // 3. Verify precompiled HLSL shader bytecodes (all 18 transitions + DirectComposition Radial/Orbit picker)
+    // 3. Verify HLSL compile + source-hash keyed disk cache round-trip & mismatch rejection.
+    let hash_hex = shaders::shader_source_hash_hex();
+    lines.push(format!("SHADER_SOURCE_HASH={hash_hex}"));
     match shaders::get_shader_bytecodes() {
         Ok(sc) => {
             lines.push(format!("TRANSITION_VS=OK ({} bytes)", sc.trans_vs.len()));
-            lines.push(format!("TRANSITION_PS_18_SHADERS=OK ({} bytes)", sc.trans_ps.len()));
+            lines.push(format!("TRANSITION_PS=OK ({} bytes)", sc.trans_ps.len()));
             lines.push(format!("PICKER_VS=OK ({} bytes)", sc.picker_vs.len()));
-            lines.push(format!("PICKER_PS_ORBIT_RADIAL_SDF=OK ({} bytes)", sc.picker_ps.len()));
+            lines.push(format!("PICKER_PS=OK ({} bytes)", sc.picker_ps.len()));
+            lines.push(format!("SHADER_INITIAL_LOAD={}", if sc.loaded_from_cache { "CACHE_HIT" } else { "COMPILED" }));
+
+            let mut wrong_hash = sc.source_hash;
+            wrong_hash[0] ^= 0xFF;
+            let hit_ok = shaders::load_shader_cache_for_hash(sc.source_hash).is_some();
+            let miss_ok = shaders::load_shader_cache_for_hash(wrong_hash).is_none();
+            if hit_ok && miss_ok {
+                lines.push("SHADER_CACHE_HASH_VALIDATION=OK".into());
+            } else {
+                lines.push(format!("SHADER_CACHE_HASH_VALIDATION=FAIL (hit={hit_ok}, miss={miss_ok})"));
+                ok = false;
+            }
         }
         Err(e) => {
             lines.push(format!("SHADER_COMPILE=FAIL ({e})"));
@@ -90,16 +103,31 @@ fn run_self_test(out_path: Option<&str>) {
         }
     }
 
-    // 4. Verify Hardware D3D11 + DirectComposition + D2D Flip-Model 2-Frame Render Pipeline!
+    // 4. Verify CardCB + PICKER_CARD_HLSL actually draws visible card pixels AND DirectComposition + D2D present cleanly.
     match picker::self_test_directcomposition() {
-        Ok(()) => lines.push("DIRECTCOMPOSITION_D3D11_D2D_PIPELINE=OK".into()),
+        Ok(bgra) => lines.push(format!(
+            "PICKER_CARD_DRAW_AND_DCOMP=OK (center_bgra=[{},{},{},{}])",
+            bgra[0], bgra[1], bgra[2], bgra[3]
+        )),
         Err(e) => {
-            lines.push(format!("DIRECTCOMPOSITION_D3D11_D2D_PIPELINE=FAIL ({e})"));
+            lines.push(format!("PICKER_CARD_DRAW_AND_DCOMP=FAIL ({e})"));
             ok = false;
         }
     }
 
-    // 5. Verify Windows 11 Desktop WorkerW Child SwapChain (Transparent Taskbar Sync!)
+    // 5. Verify TransitionCB + TRANSITION_HLSL draws expected blended pixels.
+    match transition::self_test_transition_shader() {
+        Ok(bgra) => lines.push(format!(
+            "TRANSITION_SHADER_DRAW=OK (center_bgra=[{},{},{},{}])",
+            bgra[0], bgra[1], bgra[2], bgra[3]
+        )),
+        Err(e) => {
+            lines.push(format!("TRANSITION_SHADER_DRAW=FAIL ({e})"));
+            ok = false;
+        }
+    }
+
+    // 6. Verify Windows 11 Desktop WorkerW Child SwapChain.
     match transition::self_test_workerw_overlay() {
         Ok(msg) => lines.push(format!("WORKERW_DESKTOP_LAYER={msg}")),
         Err(e) => {

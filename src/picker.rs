@@ -32,10 +32,12 @@ use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
     ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
-    ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA,
-    D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL,
-    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC,
-    D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
+    ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET,
+    D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
+    D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_CPU_ACCESS_READ,
+    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+    D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC, D3D11_TEXTURE2D_DESC,
+    D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIEWPORT,
 };
 use windows::Win32::Graphics::DirectComposition::{DCompositionCreateDevice, IDCompositionDevice};
 use windows::Win32::Graphics::DirectWrite::{
@@ -96,6 +98,35 @@ struct CardCB {
     flip_v: f32,
     tunnel_mode: f32,
 }
+
+// Compile-time verification that Rust CardCB matches HLSL cbuffer CardCB field-by-field.
+const _: () = {
+    assert!(std::mem::size_of::<CardCB>() == 128);
+    assert!(std::mem::offset_of!(CardCB, viewport_size) == 0);
+    assert!(std::mem::offset_of!(CardCB, center_px) == 8);
+    assert!(std::mem::offset_of!(CardCB, half_size_px) == 16);
+    assert!(std::mem::offset_of!(CardCB, uv_scale) == 24);
+    assert!(std::mem::offset_of!(CardCB, rotation_rad) == 32);
+    assert!(std::mem::offset_of!(CardCB, skew_x) == 36);
+    assert!(std::mem::offset_of!(CardCB, tilt_y) == 40);
+    assert!(std::mem::offset_of!(CardCB, corner_rad_px) == 44);
+    assert!(std::mem::offset_of!(CardCB, opacity) == 48);
+    assert!(std::mem::offset_of!(CardCB, border_px) == 52);
+    assert!(std::mem::offset_of!(CardCB, glow_strength) == 56);
+    assert!(std::mem::offset_of!(CardCB, shape_kind) == 60);
+    assert!(std::mem::offset_of!(CardCB, border_color) == 64);
+    assert!(std::mem::offset_of!(CardCB, wedge_pivot_px) == 80);
+    assert!(std::mem::offset_of!(CardCB, wedge_center_rad) == 88);
+    assert!(std::mem::offset_of!(CardCB, wedge_half_rad) == 92);
+    assert!(std::mem::offset_of!(CardCB, hub_radius_px) == 96);
+    assert!(std::mem::offset_of!(CardCB, pass_mode) == 100);
+    assert!(std::mem::offset_of!(CardCB, velocity) == 104);
+    assert!(std::mem::offset_of!(CardCB, depth_dim) == 108);
+    assert!(std::mem::offset_of!(CardCB, rgb_split) == 112);
+    assert!(std::mem::offset_of!(CardCB, shadow_strength) == 116);
+    assert!(std::mem::offset_of!(CardCB, flip_v) == 120);
+    assert!(std::mem::offset_of!(CardCB, tunnel_mode) == 124);
+};
 
 struct PickerItem {
     name: String,
@@ -201,19 +232,21 @@ struct SharedEvents {
     opened_at: Instant,
 }
 
+type PredecodedOldMonitors = Vec<(RECT, RgbaImage)>;
+
 enum PickerExitAction {
     None,
     ApplyLocal {
         path: PathBuf,
         d3d: (ID3D11Device, ID3D11DeviceContext, IDXGIFactory2),
         predecoded_new: Option<PredecodedTransition>,
-        predecoded_old: Option<Vec<(RECT, RgbaImage)>>,
+        predecoded_old: Option<PredecodedOldMonitors>,
     },
     ApplyOnline {
         id: String,
         url: String,
         d3d: (ID3D11Device, ID3D11DeviceContext, IDXGIFactory2),
-        predecoded_old: Option<Vec<(RECT, RgbaImage)>>,
+        predecoded_old: Option<PredecodedOldMonitors>,
     },
     Random,
     OpenSettings,
@@ -430,7 +463,7 @@ fn run_picker_loop(cfg: &mut AppConfig, mon: MonitorRect, all_monitors: &[Monito
     let max_mon_w = all_monitors.iter().map(|m| m.width() as u32).max().unwrap_or(1920).clamp(1280, 3840);
 
     // Pre-decode current monitor wallpaper(s) in background immediately on open -> 0ms old-image decode on Apply!
-    let predecoded_old_slot: Arc<Mutex<Option<Vec<(RECT, RgbaImage)>>>> = Arc::new(Mutex::new(None));
+    let predecoded_old_slot: Arc<Mutex<Option<PredecodedOldMonitors>>> = Arc::new(Mutex::new(None));
     {
         let slot = predecoded_old_slot.clone();
         let mon_rects: Vec<RECT> = all_monitors.iter().map(|m| m.bounds).collect();
@@ -470,8 +503,9 @@ fn run_picker_loop(cfg: &mut AppConfig, mon: MonitorRect, all_monitors: &[Monito
         {
             return PickerExitAction::None;
         }
-        let vs = vs.unwrap();
-        let ps = ps.unwrap();
+        let (Some(vs), Some(ps)) = (vs, ps) else {
+            return PickerExitAction::None;
+        };
 
         let samp_desc = D3D11_SAMPLER_DESC {
             Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
@@ -484,7 +518,9 @@ fn run_picker_loop(cfg: &mut AppConfig, mon: MonitorRect, all_monitors: &[Monito
         if dev.CreateSamplerState(&samp_desc, Some(&mut sampler)).is_err() {
             return PickerExitAction::None;
         }
-        let sampler = sampler.unwrap();
+        let Some(sampler) = sampler else {
+            return PickerExitAction::None;
+        };
 
         let blend_desc = D3D11_BLEND_DESC {
             RenderTarget: [D3D11_RENDER_TARGET_BLEND_DESC {
@@ -503,7 +539,9 @@ fn run_picker_loop(cfg: &mut AppConfig, mon: MonitorRect, all_monitors: &[Monito
         if dev.CreateBlendState(&blend_desc, Some(&mut blend)).is_err() {
             return PickerExitAction::None;
         }
-        let blend = blend.unwrap();
+        let Some(blend) = blend else {
+            return PickerExitAction::None;
+        };
 
         let cb_desc = D3D11_BUFFER_DESC {
             ByteWidth: std::mem::size_of::<CardCB>() as u32,
@@ -515,7 +553,9 @@ fn run_picker_loop(cfg: &mut AppConfig, mon: MonitorRect, all_monitors: &[Monito
         if dev.CreateBuffer(&cb_desc, None, Some(&mut cb)).is_err() {
             return PickerExitAction::None;
         }
-        let cb = cb.unwrap();
+        let Some(cb) = cb else {
+            return PickerExitAction::None;
+        };
 
         let dummy_img = RgbaImage { width: 1, height: 1, pixels: vec![255, 255, 255, 255] };
         let Some(dummy_srv) = create_texture_srv(&dev, &dummy_img) else {
@@ -575,7 +615,10 @@ fn run_picker_loop(cfg: &mut AppConfig, mon: MonitorRect, all_monitors: &[Monito
             return PickerExitAction::None;
         };
 
-        let dxgi_dev: IDXGIDevice = dev.cast().unwrap();
+        let Ok(dxgi_dev): Result<IDXGIDevice, _> = dev.cast() else {
+            let _ = DestroyWindow(hwnd);
+            return PickerExitAction::None;
+        };
         let Ok(dcomp): Result<IDCompositionDevice, _> = DCompositionCreateDevice(&dxgi_dev) else {
             let _ = DestroyWindow(hwnd);
             return PickerExitAction::None;
@@ -592,17 +635,30 @@ fn run_picker_loop(cfg: &mut AppConfig, mon: MonitorRect, all_monitors: &[Monito
         let _ = dcomp_target.SetRoot(&dcomp_visual);
         let _ = dcomp.Commit();
 
-        let back: ID3D11Texture2D = swap.GetBuffer(0).unwrap();
+        let Ok(back): Result<ID3D11Texture2D, _> = swap.GetBuffer(0) else {
+            let _ = DestroyWindow(hwnd);
+            return PickerExitAction::None;
+        };
         let mut rtv: Option<ID3D11RenderTargetView> = None;
-        if dev.CreateRenderTargetView(&back, None, Some(&mut rtv)).is_err() || rtv.is_none() {
+        if dev.CreateRenderTargetView(&back, None, Some(&mut rtv)).is_err() {
             let _ = DestroyWindow(hwnd);
             return PickerExitAction::None;
         }
-        let rtv = rtv.unwrap();
+        let Some(rtv) = rtv else {
+            let _ = DestroyWindow(hwnd);
+            return PickerExitAction::None;
+        };
 
-        let d2d_factory: ID2D1Factory =
-            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).unwrap();
-        let dxgi_surface: IDXGISurface = back.cast().unwrap();
+        let Ok(d2d_factory): Result<ID2D1Factory, _> =
+            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
+        else {
+            let _ = DestroyWindow(hwnd);
+            return PickerExitAction::None;
+        };
+        let Ok(dxgi_surface): Result<IDXGISurface, _> = back.cast() else {
+            let _ = DestroyWindow(hwnd);
+            return PickerExitAction::None;
+        };
         let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
             r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
             pixelFormat: D2D1_PIXEL_FORMAT {
@@ -613,68 +669,73 @@ fn run_picker_loop(cfg: &mut AppConfig, mon: MonitorRect, all_monitors: &[Monito
             dpiY: 96.0,
             ..Default::default()
         };
-        let d2d_rt: ID2D1RenderTarget = d2d_factory
-            .CreateDxgiSurfaceRenderTarget(&dxgi_surface, &rt_props)
-            .unwrap();
+        let Ok(d2d_rt): Result<ID2D1RenderTarget, _> =
+            d2d_factory.CreateDxgiSurfaceRenderTarget(&dxgi_surface, &rt_props)
+        else {
+            let _ = DestroyWindow(hwnd);
+            return PickerExitAction::None;
+        };
 
-        let brush_pill = d2d_rt
-            .CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.04, g: 0.045, b: 0.068, a: 0.80 }, None)
-            .unwrap();
-        let brush_hint_pill = d2d_rt
-            .CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.04, g: 0.045, b: 0.068, a: 0.68 }, None)
-            .unwrap();
-        let brush_text = d2d_rt
-            .CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.96, g: 0.97, b: 1.0, a: 0.96 }, None)
-            .unwrap();
-        let brush_muted = d2d_rt
-            .CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.72, g: 0.76, b: 0.84, a: 0.88 }, None)
-            .unwrap();
-        let brush_accent = d2d_rt
-            .CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.24 }, None)
-            .unwrap();
+        let (Ok(brush_pill), Ok(brush_hint_pill), Ok(brush_text), Ok(brush_muted), Ok(brush_accent)) = (
+            d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.04, g: 0.045, b: 0.068, a: 0.80 }, None),
+            d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.04, g: 0.045, b: 0.068, a: 0.68 }, None),
+            d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.96, g: 0.97, b: 1.0, a: 0.96 }, None),
+            d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.72, g: 0.76, b: 0.84, a: 0.88 }, None),
+            d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.24 }, None),
+        ) else {
+            let _ = DestroyWindow(hwnd);
+            return PickerExitAction::None;
+        };
 
-        let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
+        let Ok(dwrite): Result<IDWriteFactory, _> = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+        else {
+            let _ = DestroyWindow(hwnd);
+            return PickerExitAction::None;
+        };
         let font_name = to_wide_null("Segoe UI");
         let locale = to_wide_null("en-us");
-        let fmt_title: IDWriteTextFormat = dwrite
-            .CreateTextFormat(
-                PCWSTR(font_name.as_ptr()),
-                None,
-                DWRITE_FONT_WEIGHT_BOLD,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                14.5,
-                PCWSTR(locale.as_ptr()),
-            )
-            .unwrap();
+        let Ok(fmt_title): Result<IDWriteTextFormat, _> = dwrite.CreateTextFormat(
+            PCWSTR(font_name.as_ptr()),
+            None,
+            DWRITE_FONT_WEIGHT_BOLD,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            14.5,
+            PCWSTR(locale.as_ptr()),
+        ) else {
+            let _ = DestroyWindow(hwnd);
+            return PickerExitAction::None;
+        };
         let _ = fmt_title.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         let _ = fmt_title.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-        let fmt_hint: IDWriteTextFormat = dwrite
-            .CreateTextFormat(
-                PCWSTR(font_name.as_ptr()),
-                None,
-                DWRITE_FONT_WEIGHT_MEDIUM,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                12.0,
-                PCWSTR(locale.as_ptr()),
-            )
-            .unwrap();
+        let Ok(fmt_hint): Result<IDWriteTextFormat, _> = dwrite.CreateTextFormat(
+            PCWSTR(font_name.as_ptr()),
+            None,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            12.0,
+            PCWSTR(locale.as_ptr()),
+        ) else {
+            let _ = DestroyWindow(hwnd);
+            return PickerExitAction::None;
+        };
         let _ = fmt_hint.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         let _ = fmt_hint.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-        let fmt_dial_big: IDWriteTextFormat = dwrite
-            .CreateTextFormat(
-                PCWSTR(font_name.as_ptr()),
-                None,
-                DWRITE_FONT_WEIGHT_BOLD,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                30.0,
-                PCWSTR(locale.as_ptr()),
-            )
-            .unwrap();
+        let Ok(fmt_dial_big): Result<IDWriteTextFormat, _> = dwrite.CreateTextFormat(
+            PCWSTR(font_name.as_ptr()),
+            None,
+            DWRITE_FONT_WEIGHT_BOLD,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            30.0,
+            PCWSTR(locale.as_ptr()),
+        ) else {
+            let _ = DestroyWindow(hwnd);
+            return PickerExitAction::None;
+        };
         let _ = fmt_dial_big.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         let _ = fmt_dial_big.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
@@ -767,10 +828,8 @@ fn run_picker_loop(cfg: &mut AppConfig, mon: MonitorRect, all_monitors: &[Monito
                 let mut best: Option<(usize, f32)> = None;
                 for (i, s) in slots.iter().enumerate() {
                     let rel = (ang - s.pose.wedge_center).sin().atan2((ang - s.pose.wedge_center).cos()).abs();
-                    if rel <= s.pose.wedge_half {
-                        if best.map(|(_, d)| rel < d).unwrap_or(true) {
-                            best = Some((i, rel));
-                        }
+                    if rel <= s.pose.wedge_half && best.map(|(_, d)| rel < d).unwrap_or(true) {
+                        best = Some((i, rel));
                     }
                 }
                 return best.map(|(i, _)| i);
@@ -785,10 +844,11 @@ fn run_picker_loop(cfg: &mut AppConfig, mon: MonitorRect, all_monitors: &[Monito
                 let hh = s.pose.h * s.pose.scale * 0.5;
                 let dx = mx - s.pose.x - (my - s.pose.y) * s.pose.skew_x;
                 let dy = my - s.pose.y;
-                if dx.abs() <= hw && dy.abs() <= hh {
-                    if best.map(|(_, z)| s.pose.z >= z).unwrap_or(true) {
-                        best = Some((i, s.pose.z));
-                    }
+                if dx.abs() <= hw
+                    && dy.abs() <= hh
+                    && best.map(|(_, z)| s.pose.z >= z).unwrap_or(true)
+                {
+                    best = Some((i, s.pose.z));
                 }
             }
             best.map(|(i, _)| i)
@@ -878,7 +938,7 @@ fn run_picker_loop(cfg: &mut AppConfig, mon: MonitorRect, all_monitors: &[Monito
             }
 
             let events: Vec<PickerEvent> = {
-                let mut q = shared.queue.lock().unwrap();
+                let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
                 std::mem::take(&mut *q)
             };
             for ev in events {
@@ -1161,15 +1221,13 @@ fn run_picker_loop(cfg: &mut AppConfig, mon: MonitorRect, all_monitors: &[Monito
                             _ => {}
                         }
                     }
-                    PickerEvent::Char(ch) if is_searching => {
-                        if !ch.is_control() && ch != '/' {
-                            search_query.push(ch);
-                            if cfg.source_mode == SourceMode::Local {
-                                rebuild_filter(&all_items, cfg, favorites_only, &search_query, &mut filtered_indices);
-                                target_index = 0.0;
-                                smooth_index = 0.0;
-                                scroll_vel = 0.0;
-                            }
+                    PickerEvent::Char(ch) if is_searching && !ch.is_control() && ch != '/' => {
+                        search_query.push(ch);
+                        if cfg.source_mode == SourceMode::Local {
+                            rebuild_filter(&all_items, cfg, favorites_only, &search_query, &mut filtered_indices);
+                            target_index = 0.0;
+                            smooth_index = 0.0;
+                            scroll_vel = 0.0;
                         }
                     }
                     _ => {}
@@ -1686,7 +1744,7 @@ fn slot_to_rel_step(slot: usize) -> i32 {
     if slot == 0 {
         return 0;
     }
-    let k = ((slot + 1) / 2) as i32;
+    let k = slot.div_ceil(2) as i32;
     if slot % 2 == 1 { k } else { -k }
 }
 
@@ -2144,16 +2202,183 @@ fn compute_style_pose(
     }
 }
 
-pub fn self_test_directcomposition() -> Result<(), String> {
+pub fn self_test_directcomposition() -> Result<[u8; 4], String> {
     let (dev, ctx, factory) = create_d3d11_device().ok_or("D3D11 device failed")?;
     let shaders = get_shader_bytecodes()?;
 
     unsafe {
         let mut vs: Option<ID3D11VertexShader> = None;
         let mut ps: Option<ID3D11PixelShader> = None;
-        dev.CreateVertexShader(&shaders.picker_vs, None, Some(&mut vs)).map_err(|e| format!("CreateVS: {e}"))?;
-        dev.CreatePixelShader(&shaders.picker_ps, None, Some(&mut ps)).map_err(|e| format!("CreatePS: {e}"))?;
+        dev.CreateVertexShader(&shaders.picker_vs, None, Some(&mut vs))
+            .map_err(|e| format!("CreateVS: {e}"))?;
+        dev.CreatePixelShader(&shaders.picker_ps, None, Some(&mut ps))
+            .map_err(|e| format!("CreatePS: {e}"))?;
+        let vs = vs.ok_or("null picker VS")?;
+        let ps = ps.ok_or("null picker PS")?;
 
+        let samp_desc = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            ..Default::default()
+        };
+        let mut sampler: Option<ID3D11SamplerState> = None;
+        dev.CreateSamplerState(&samp_desc, Some(&mut sampler))
+            .map_err(|e| format!("CreateSampler: {e}"))?;
+        let sampler = sampler.ok_or("null sampler")?;
+
+        let blend_desc = D3D11_BLEND_DESC {
+            RenderTarget: [D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: true.into(),
+                SrcBlend: D3D11_BLEND_ONE,
+                DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+                BlendOp: D3D11_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D11_BLEND_ONE,
+                DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+                BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            }; 8],
+            ..Default::default()
+        };
+        let mut blend: Option<ID3D11BlendState> = None;
+        dev.CreateBlendState(&blend_desc, Some(&mut blend))
+            .map_err(|e| format!("CreateBlend: {e}"))?;
+        let blend = blend.ok_or("null blend")?;
+
+        let cb_desc = D3D11_BUFFER_DESC {
+            ByteWidth: std::mem::size_of::<CardCB>() as u32,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            ..Default::default()
+        };
+        let mut cb: Option<ID3D11Buffer> = None;
+        dev.CreateBuffer(&cb_desc, None, Some(&mut cb))
+            .map_err(|e| format!("CreateCardCB: {e}"))?;
+        let cb = cb.ok_or("null CardCB")?;
+
+        // 1. Render a textured card via PICKER_CARD_HLSL + CardCB to an offscreen RT and read back pixels
+        //    to verify CardCB matches HLSL cbuffer layout and actually draws visible card pixels.
+        let test_img = RgbaImage {
+            width: 4,
+            height: 4,
+            pixels: [122, 162, 247, 255].repeat(16),
+        };
+        let test_srv = create_texture_srv(&dev, &test_img).ok_or("test card SRV failed")?;
+
+        let rt_desc = D3D11_TEXTURE2D_DESC {
+            Width: 128,
+            Height: 128,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            ..Default::default()
+        };
+        let mut off_tex: Option<ID3D11Texture2D> = None;
+        dev.CreateTexture2D(&rt_desc, None, Some(&mut off_tex))
+            .map_err(|e| format!("CreateOffscreenRT: {e}"))?;
+        let off_tex = off_tex.ok_or("null offscreen RT")?;
+        let mut off_rtv: Option<ID3D11RenderTargetView> = None;
+        dev.CreateRenderTargetView(&off_tex, None, Some(&mut off_rtv))
+            .map_err(|e| format!("CreateOffscreenRTV: {e}"))?;
+        let off_rtv = off_rtv.ok_or("null offscreen RTV")?;
+
+        let st_desc = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..rt_desc
+        };
+        let mut staging: Option<ID3D11Texture2D> = None;
+        dev.CreateTexture2D(&st_desc, None, Some(&mut staging))
+            .map_err(|e| format!("CreateCardStaging: {e}"))?;
+        let staging = staging.ok_or("null card staging")?;
+
+        let clear = [0.0f32, 0.0, 0.0, 0.0];
+        ctx.ClearRenderTargetView(&off_rtv, &clear);
+        let vp = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 128.0,
+            Height: 128.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        ctx.RSSetViewports(Some(&[vp]));
+        ctx.OMSetRenderTargets(Some(&[Some(off_rtv)]), None);
+        ctx.OMSetBlendState(&blend, None, 0xFFFFFFFF);
+        ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        ctx.VSSetShader(&vs, None);
+        ctx.PSSetShader(&ps, None);
+        ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
+        ctx.VSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
+        ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
+
+        let card_cb = CardCB {
+            viewport_size: [128.0, 128.0],
+            center_px: [64.0, 64.0],
+            half_size_px: [40.0, 30.0],
+            uv_scale: [1.0, 1.0],
+            rotation_rad: 0.0,
+            skew_x: 0.0,
+            tilt_y: 0.0,
+            corner_rad_px: 8.0,
+            opacity: 1.0,
+            border_px: 0.0,
+            glow_strength: 0.0,
+            shape_kind: 0.0,
+            border_color: [1.0, 1.0, 1.0, 1.0],
+            wedge_pivot_px: [0.0, 0.0],
+            wedge_center_rad: 0.0,
+            wedge_half_rad: 0.0,
+            hub_radius_px: 0.0,
+            pass_mode: 0.0,
+            velocity: 0.0,
+            depth_dim: 1.0,
+            rgb_split: 0.0,
+            shadow_strength: 0.0,
+            flip_v: 0.0,
+            tunnel_mode: 0.0,
+        };
+        ctx.UpdateSubresource(&cb, 0, None, &card_cb as *const _ as *const _, 0, 0);
+        ctx.PSSetShaderResources(0, Some(&[Some(test_srv.clone())]));
+        ctx.Draw(4, 0);
+        ctx.OMSetRenderTargets(None, None);
+        ctx.CopyResource(&staging, &off_tex);
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .map_err(|e| format!("Map card staging: {e}"))?;
+        let pitch = mapped.RowPitch as usize;
+        let ptr = mapped.pData as *const u8;
+        let center_off = 64 * pitch + 64 * 4;
+        let corner_off = 2 * pitch + 2 * 4;
+        let center_bgra = [
+            *ptr.add(center_off),
+            *ptr.add(center_off + 1),
+            *ptr.add(center_off + 2),
+            *ptr.add(center_off + 3),
+        ];
+        let corner_bgra = [
+            *ptr.add(corner_off),
+            *ptr.add(corner_off + 1),
+            *ptr.add(corner_off + 2),
+            *ptr.add(corner_off + 3),
+        ];
+        ctx.Unmap(&staging, 0);
+
+        // Center pixel should match RGB(122, 162, 247) -> BGRA(247, 162, 122, 255); outside card should be transparent.
+        if center_bgra[0] < 230 || center_bgra[1] < 145 || center_bgra[2] < 105 || center_bgra[3] < 250 {
+            return Err(format!("Card draw produced wrong center BGRA={center_bgra:?}"));
+        }
+        if corner_bgra[3] != 0 {
+            return Err(format!("Outside card was not transparent BGRA={corner_bgra:?}"));
+        }
+
+        // 2. Verify DirectComposition swapchain + card draw + D2D interop across 2 flip-model frames.
         let cls = to_wide_null("WallFlowRustSelfTestDComp");
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let arrow = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
@@ -2222,7 +2447,7 @@ pub fn self_test_directcomposition() -> Result<(), String> {
         let mut rtv: Option<ID3D11RenderTargetView> = None;
         dev.CreateRenderTargetView(&back, None, Some(&mut rtv))
             .map_err(|e| format!("CreateRTV: {e}"))?;
-        let rtv = rtv.unwrap();
+        let rtv = rtv.ok_or("null swap RTV")?;
 
         let d2d_factory: ID2D1Factory =
             D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
@@ -2246,8 +2471,18 @@ pub fn self_test_directcomposition() -> Result<(), String> {
             .map_err(|e| format!("CreateSolidColorBrush: {e}"))?;
 
         for _ in 0..2 {
-            let clear = [0.0f32, 0.0, 0.0, 0.0];
             ctx.ClearRenderTargetView(&rtv, &clear);
+            ctx.RSSetViewports(Some(&[vp]));
+            ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            ctx.OMSetBlendState(&blend, None, 0xFFFFFFFF);
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            ctx.VSSetShader(&vs, None);
+            ctx.PSSetShader(&ps, None);
+            ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
+            ctx.VSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
+            ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
+            ctx.PSSetShaderResources(0, Some(&[Some(test_srv.clone())]));
+            ctx.Draw(4, 0);
             ctx.OMSetRenderTargets(None, None);
             ctx.Flush();
             d2d_rt.BeginDraw();
@@ -2264,6 +2499,6 @@ pub fn self_test_directcomposition() -> Result<(), String> {
         }
 
         let _ = DestroyWindow(hwnd);
-        Ok(())
+        Ok(center_bgra)
     }
 }

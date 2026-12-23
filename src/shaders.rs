@@ -1,23 +1,65 @@
 use crate::config::AppConfig;
 use std::fs;
+use std::path::PathBuf;
 use std::sync::OnceLock;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 
-/// Precompiled HLSL DXBC bytecodes cached on disk so Picker & Transition startup is 0.0ms!
+/// Precompiled HLSL DXBC bytecodes, cached on disk keyed by a hash of the HLSL source.
 pub struct ShaderBytecodes {
     pub trans_vs: Vec<u8>,
     pub trans_ps: Vec<u8>,
     pub picker_vs: Vec<u8>,
     pub picker_ps: Vec<u8>,
+    pub source_hash: [u8; 16],
+    pub loaded_from_cache: bool,
 }
 
-const SHADER_CACHE_MAGIC: &[u8; 8] = b"WFSHD031";
+const SHADER_CACHE_MAGIC: &[u8; 8] = b"WFSHD002";
 static CACHED_SHADERS: OnceLock<Result<ShaderBytecodes, String>> = OnceLock::new();
 
+/// Computes a deterministic 128-bit hash of both HLSL sources so any shader edit invalidates the disk cache.
+pub fn shader_source_hash() -> [u8; 16] {
+    fn fnv1a_with_seed(seed: u64, parts: &[&[u8]]) -> u64 {
+        let mut h = seed;
+        for part in parts {
+            for &b in *part {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(1099511628211);
+            }
+            h ^= 0xFF;
+            h = h.wrapping_mul(1099511628211);
+        }
+        h
+    }
+    let parts: &[&[u8]] = &[
+        TRANSITION_HLSL.as_bytes(),
+        PICKER_CARD_HLSL.as_bytes(),
+    ];
+    let h1 = fnv1a_with_seed(14695981039346656037, parts);
+    let h2 = fnv1a_with_seed(0x9E37_79B9_7F4A_7C15, parts);
+    let mut out = [0u8; 16];
+    out[0..8].copy_from_slice(&h1.to_le_bytes());
+    out[8..16].copy_from_slice(&h2.to_le_bytes());
+    out
+}
+
+pub fn shader_source_hash_hex() -> String {
+    let mut s = String::with_capacity(32);
+    for b in shader_source_hash() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+pub fn shader_cache_path() -> PathBuf {
+    AppConfig::cache_dir().join("shaders.bin")
+}
+
 pub fn compile_hlsl_bytes(source: &str, entry: &str, target: &str) -> Result<Vec<u8>, String> {
-    let entry_c = std::ffi::CString::new(entry).unwrap();
-    let target_c = std::ffi::CString::new(target).unwrap();
+    let entry_c = std::ffi::CString::new(entry).map_err(|e| format!("Invalid entry name: {e}"))?;
+    let target_c = std::ffi::CString::new(target).map_err(|e| format!("Invalid target name: {e}"))?;
     let mut blob: Option<ID3DBlob> = None;
     let mut err: Option<ID3DBlob> = None;
     unsafe {
@@ -46,19 +88,21 @@ pub fn compile_hlsl_bytes(source: &str, entry: &str, target: &str) -> Result<Vec
             };
             return Err(msg);
         }
-        let b = blob.unwrap();
+        let b = blob.ok_or_else(|| "D3DCompile returned null blob".to_string())?;
         let slice = std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize());
         Ok(slice.to_vec())
     }
 }
 
-fn load_shader_cache() -> Option<ShaderBytecodes> {
-    let path = AppConfig::cache_dir().join("shaders_v31.bin");
-    let data = fs::read(path).ok()?;
-    if data.len() < 24 || &data[0..8] != SHADER_CACHE_MAGIC {
+pub fn load_shader_cache_for_hash(expected_hash: [u8; 16]) -> Option<ShaderBytecodes> {
+    let data = fs::read(shader_cache_path()).ok()?;
+    if data.len() < 8 + 16 + 16 || &data[0..8] != SHADER_CACHE_MAGIC {
         return None;
     }
-    let mut off = 8usize;
+    if data[8..24] != expected_hash {
+        return None;
+    }
+    let mut off = 24usize;
     let mut read_vec = || -> Option<Vec<u8>> {
         if off + 4 > data.len() {
             return None;
@@ -79,26 +123,40 @@ fn load_shader_cache() -> Option<ShaderBytecodes> {
     if off != data.len() {
         return None;
     }
-    Some(ShaderBytecodes { trans_vs, trans_ps, picker_vs, picker_ps })
+    Some(ShaderBytecodes {
+        trans_vs,
+        trans_ps,
+        picker_vs,
+        picker_ps,
+        source_hash: expected_hash,
+        loaded_from_cache: true,
+    })
 }
 
 fn save_shader_cache(sc: &ShaderBytecodes) {
-    let dir = AppConfig::cache_dir();
-    let _ = fs::create_dir_all(&dir);
+    let path = shader_cache_path();
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
     let mut out = Vec::with_capacity(
-        24 + sc.trans_vs.len() + sc.trans_ps.len() + sc.picker_vs.len() + sc.picker_ps.len(),
+        40 + sc.trans_vs.len() + sc.trans_ps.len() + sc.picker_vs.len() + sc.picker_ps.len(),
     );
     out.extend_from_slice(SHADER_CACHE_MAGIC);
+    out.extend_from_slice(&sc.source_hash);
     for v in [&sc.trans_vs, &sc.trans_ps, &sc.picker_vs, &sc.picker_ps] {
         out.extend_from_slice(&(v.len() as u32).to_le_bytes());
         out.extend_from_slice(v);
     }
-    let _ = fs::write(dir.join("shaders_v31.bin"), out);
+    let tmp = path.with_extension("bin.tmp");
+    if fs::write(&tmp, out).is_ok() {
+        let _ = fs::rename(&tmp, &path);
+    }
 }
 
 pub fn get_shader_bytecodes() -> Result<&'static ShaderBytecodes, String> {
     match CACHED_SHADERS.get_or_init(|| {
-        if let Some(cached) = load_shader_cache() {
+        let expected_hash = shader_source_hash();
+        if let Some(cached) = load_shader_cache_for_hash(expected_hash) {
             return Ok(cached);
         }
         let sc = ShaderBytecodes {
@@ -106,6 +164,8 @@ pub fn get_shader_bytecodes() -> Result<&'static ShaderBytecodes, String> {
             trans_ps: compile_hlsl_bytes(TRANSITION_HLSL, "PSMain", "ps_5_0")?,
             picker_vs: compile_hlsl_bytes(PICKER_CARD_HLSL, "VSMain", "vs_5_0")?,
             picker_ps: compile_hlsl_bytes(PICKER_CARD_HLSL, "PSMain", "ps_5_0")?,
+            source_hash: expected_hash,
+            loaded_from_cache: false,
         };
         save_shader_cache(&sc);
         Ok(sc)
@@ -115,10 +175,7 @@ pub fn get_shader_bytecodes() -> Result<&'static ShaderBytecodes, String> {
     }
 }
 
-/// Direct3D 11 HLSL Shader Model 5.0 (vs_5_0 + ps_5_0) for:
-/// 1. 18 Full-Screen GPU Wallpaper Transitions
-/// 2. 144Hz-240Hz DirectComposition Floating Picker & Full-Screen Radial Pie Wedges / Tunnel / Hex / Spiral!
-
+/// Direct3D 11 HLSL Shader Model 5.0 (vs_5_0 + ps_5_0) for full-screen GPU wallpaper transitions.
 pub const TRANSITION_HLSL: &str = r#"
 Texture2D oldTex : register(t0);
 Texture2D newTex : register(t1);

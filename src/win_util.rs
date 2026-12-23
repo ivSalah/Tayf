@@ -309,10 +309,11 @@ pub fn set_windows_wallpaper(ready_path: &Path, single_monitor_bounds: Option<RE
                     for i in 0..count {
                         if let Ok(id) = dw.GetMonitorDevicePathAt(i) {
                             if let Ok(r) = dw.GetMonitorRECT(PCWSTR(id.0)) {
-                                if r.left == target.left && r.top == target.top {
-                                    if dw.SetWallpaper(PCWSTR(id.0), &hpath).is_ok() {
-                                        return true;
-                                    }
+                                if r.left == target.left
+                                    && r.top == target.top
+                                    && dw.SetWallpaper(PCWSTR(id.0), &hpath).is_ok()
+                                {
+                                    return true;
                                 }
                             }
                         }

@@ -8,6 +8,7 @@ use crate::win_util::{
 };
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -50,7 +51,7 @@ const SINGLE_MUTEX: &str = "Local\\WallFlow_Rust_Daemon_Mutex_v3";
 const SHOW_EVENT: &str = "Local\\WallFlow_Rust_ShowPicker_v3";
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
-static mut LAST_AUTO_TICK: Option<Instant> = None;
+static LAST_AUTO_TICK: Mutex<Option<Instant>> = Mutex::new(None);
 
 pub fn spawn_self(arg: &str) {
     if let Ok(exe) = std::env::current_exe() {
@@ -201,8 +202,9 @@ pub fn run_daemon() {
         nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 
-        // Low-overhead 30-second check timer for smart automation (0.00% CPU!)
-        LAST_AUTO_TICK = Some(Instant::now());
+        if let Ok(mut guard) = LAST_AUTO_TICK.lock() {
+            *guard = Some(Instant::now());
+        }
         let _ = SetTimer(hwnd, AUTO_TIMER_ID, 30_000, None);
 
         // Warm precompiled HLSL shader bytecodes on background thread (0.2ms from disk cache!)
@@ -257,12 +259,17 @@ unsafe extern "system" fn daemon_wndproc(
         WM_TIMER if wparam.0 == AUTO_TIMER_ID => {
             let cfg = AppConfig::load();
             if cfg.auto_switch_minutes > 0 {
-                let elapsed = LAST_AUTO_TICK.map(|t| t.elapsed()).unwrap_or_default();
-                if elapsed >= Duration::from_secs(cfg.auto_switch_minutes as u64 * 60) {
-                    if !cfg.pause_when_fullscreen || !is_fullscreen_app_active() {
-                        LAST_AUTO_TICK = Some(Instant::now());
-                        trigger_random_inprocess();
+                let due = LAST_AUTO_TICK
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.map(|t| t.elapsed()))
+                    .unwrap_or_default()
+                    >= Duration::from_secs(u64::from(cfg.auto_switch_minutes) * 60);
+                if due && (!cfg.pause_when_fullscreen || !is_fullscreen_app_active()) {
+                    if let Ok(mut guard) = LAST_AUTO_TICK.lock() {
+                        *guard = Some(Instant::now());
                     }
+                    trigger_random_inprocess();
                 }
             }
             trim_working_set();
