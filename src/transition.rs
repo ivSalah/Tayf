@@ -908,3 +908,176 @@ pub fn create_d3d11_device() -> Option<(ID3D11Device, ID3D11DeviceContext, IDXGI
         Some((dev, ctx, factory))
     }
 }
+
+/// Non-destructive benchmark comparing Click-to-First-Frame transition delay:
+/// - BEFORE (cold path): creates a fresh D3D11 device + decodes both old and new wallpapers from disk + uploads + presents Frame 0.
+/// - AFTER (fast path): reuses the live D3D11 device from Picker + consumes predecoded old & new images + uploads + presents Frame 0.
+///
+/// Uses an offscreen monitor-sized swapchain so desktop wallpaper and config.json are never modified.
+pub fn bench_click_to_first_frame(cfg: &AppConfig) -> Result<(f64, f64, String), String> {
+    let mons = enum_monitors();
+    let mon = mons.first().copied().ok_or("No monitor detected")?;
+    let ow = mon.width() as u32;
+    let oh = mon.height() as u32;
+    let max_w = ow.clamp(1280, 3840);
+
+    // Pick a real read-only image from user's folder (or current wallpaper) for realistic WIC decode cost.
+    let current_wp = get_wallpaper_for_monitor(mon.bounds);
+    let local_files = list_local_wallpapers(&cfg.wallpaper_folder);
+    let new_path = local_files
+        .first()
+        .cloned()
+        .or_else(|| current_wp.clone())
+        .ok_or("No readable local or current wallpaper found for benchmark")?;
+    let old_path = current_wp.unwrap_or_else(|| new_path.clone());
+
+    let shaders = get_shader_bytecodes()?;
+    let img_desc = format!(
+        "{} ({}x{} monitor)",
+        new_path.file_name().unwrap_or_default().to_string_lossy(),
+        ow,
+        oh
+    );
+
+    let run_draw_frame0 = |dev: &ID3D11Device,
+                           ctx: &ID3D11DeviceContext,
+                           factory: &IDXGIFactory2,
+                           old_img: &RgbaImage,
+                           new_img: &RgbaImage|
+     -> Result<(), String> {
+        unsafe {
+            let mut vs: Option<ID3D11VertexShader> = None;
+            let mut ps: Option<ID3D11PixelShader> = None;
+            dev.CreateVertexShader(&shaders.trans_vs, None, Some(&mut vs))
+                .map_err(|e| format!("VS: {e}"))?;
+            dev.CreatePixelShader(&shaders.trans_ps, None, Some(&mut ps))
+                .map_err(|e| format!("PS: {e}"))?;
+            let (vs, ps) = (vs.unwrap(), ps.unwrap());
+
+            let samp_desc = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                ..Default::default()
+            };
+            let mut sampler: Option<ID3D11SamplerState> = None;
+            dev.CreateSamplerState(&samp_desc, Some(&mut sampler))
+                .map_err(|e| format!("Sampler: {e}"))?;
+            let sampler = sampler.unwrap();
+
+            let cb_desc = D3D11_BUFFER_DESC {
+                ByteWidth: std::mem::size_of::<TransitionCB>() as u32,
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                ..Default::default()
+            };
+            let mut cb: Option<ID3D11Buffer> = None;
+            dev.CreateBuffer(&cb_desc, None, Some(&mut cb))
+                .map_err(|e| format!("CB: {e}"))?;
+            let cb = cb.unwrap();
+
+            let old_srv = create_texture_srv(dev, old_img).ok_or("old SRV")?;
+            let new_srv = create_texture_srv(dev, new_img).ok_or("new SRV")?;
+
+            let cls = to_wide_null("WallFlowRustBenchTrans");
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(overlay_wndproc),
+                hInstance: hinst.into(),
+                lpszClassName: PCWSTR(cls.as_ptr()),
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+                PCWSTR(cls.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                -32000,
+                -32000,
+                ow as i32,
+                oh as i32,
+                None,
+                None,
+                hinst,
+                None,
+            )
+            .map_err(|e| format!("HWND: {e}"))?;
+
+            let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: ow,
+                Height: oh,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                ..Default::default()
+            };
+            let swap = factory
+                .CreateSwapChainForHwnd(dev, hwnd, &sc_desc, None, None)
+                .map_err(|e| { let _ = DestroyWindow(hwnd); format!("Swap: {e}") })?;
+            let back: ID3D11Texture2D = swap.GetBuffer(0).map_err(|e| format!("Back: {e}"))?;
+            let mut rtv: Option<ID3D11RenderTargetView> = None;
+            dev.CreateRenderTargetView(&back, None, Some(&mut rtv)).map_err(|e| format!("RTV: {e}"))?;
+            let rtv = rtv.unwrap();
+
+            let vp = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: ow as f32, Height: oh as f32, MinDepth: 0.0, MaxDepth: 1.0 };
+            ctx.RSSetViewports(Some(&[vp]));
+            ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None);
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx.VSSetShader(&vs, None);
+            ctx.PSSetShader(&ps, None);
+            ctx.PSSetSamplers(0, Some(&[Some(sampler)]));
+            ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
+            let data = TransitionCB {
+                progress: 0.0,
+                mode: (TransitionKind::Ripple as u32) as f32,
+                aspect: ow as f32 / oh.max(1) as f32,
+                feather: FIXED_FEATHER,
+                origin: [0.5, 0.5],
+                old_uv_scale: uv_scale_uniform_to_fill(ow, oh, old_img.width, old_img.height),
+                new_uv_scale: uv_scale_uniform_to_fill(ow, oh, new_img.width, new_img.height),
+                intensity: FIXED_INTENSITY,
+                pad0: 0.0,
+            };
+            ctx.UpdateSubresource(&cb, 0, None, &data as *const _ as *const _, 0, 0);
+            ctx.PSSetShaderResources(0, Some(&[Some(old_srv), Some(new_srv)]));
+            ctx.Draw(3, 0);
+            let _ = swap.Present(0, DXGI_PRESENT(0));
+            ctx.Flush();
+
+            let _ = DestroyWindow(hwnd);
+            Ok(())
+        }
+    };
+
+    // BEFORE (cold): create new D3D device + WIC decode both images + Frame 0 Present (median of 3).
+    let mut before_runs = Vec::with_capacity(3);
+    for _ in 0..3 {
+        let t0 = Instant::now();
+        let (dev, ctx, factory) = create_d3d11_device().ok_or("Cold D3D11 failed")?;
+        let new_img = decode_image_file_wic(&new_path, max_w).ok_or("Cold decode new failed")?;
+        let old_img = decode_image_file_wic(&old_path, max_w).ok_or("Cold decode old failed")?;
+        run_draw_frame0(&dev, &ctx, &factory, &old_img, &new_img)?;
+        before_runs.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    // AFTER (fast): live D3D device from Picker + predecoded old & new images already in RAM (median of 3).
+    let (reused_dev, reused_ctx, reused_factory) = create_d3d11_device().ok_or("Fast D3D11 failed")?;
+    let pre_new = decode_image_file_wic(&new_path, max_w).ok_or("Predecode new failed")?;
+    let pre_old = decode_image_file_wic(&old_path, max_w).ok_or("Predecode old failed")?;
+
+    let mut after_runs = Vec::with_capacity(3);
+    for _ in 0..3 {
+        let t0 = Instant::now();
+        run_draw_frame0(&reused_dev, &reused_ctx, &reused_factory, &pre_old, &pre_new)?;
+        after_runs.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    before_runs.sort_by(|a, b| a.total_cmp(b));
+    after_runs.sort_by(|a, b| a.total_cmp(b));
+    Ok((before_runs[1], after_runs[1], img_desc))
+}

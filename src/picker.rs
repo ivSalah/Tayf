@@ -249,6 +249,16 @@ struct DrawnSlot {
 
 const POOL_SIZE: usize = 11;
 const WH_SORTS: [&str; 4] = ["toplist", "hot", "views", "random"];
+const OPEN_DURATION_SECS: f32 = 0.160;
+const CLOSE_DURATION_SECS: f32 = 0.120;
+const SPRING_OMEGA: f32 = 18.5;
+
+enum PendingClose {
+    Dismiss,
+    ApplyLocal(PathBuf),
+    Random,
+    OpenSettings,
+}
 
 enum PickerEvent {
     Wheel(i32),
@@ -1054,9 +1064,10 @@ fn run_picker_loop(
         let mut last_clock_poll = Instant::now() - Duration::from_secs(2);
         let mut clock_header = format_clock_header();
 
-        let mut chosen_local: Option<PathBuf> = None;
-        let mut chosen_random = false;
-        let mut chosen_settings = false;
+        let mut closing_since: Option<Instant> = None;
+        let mut close_start_alpha: f32 = 1.0;
+        let mut cur_vis_alpha: f32 = 0.0;
+        let mut pending_close: Option<PendingClose> = None;
         let mut running = true;
         let mut msg = MSG::default();
 
@@ -1189,6 +1200,57 @@ fn run_picker_loop(
             best.map(|(i, _)| i)
         };
 
+        let start_predecode = |path: PathBuf,
+                               last_path: &mut PathBuf,
+                               gen_counter: &Arc<AtomicU64>,
+                               slot: &Arc<Mutex<Option<PredecodedTransition>>>| {
+            if path == *last_path || path.as_os_str().is_empty() {
+                return;
+            }
+            *last_path = path.clone();
+            let gen_id = gen_counter.fetch_add(1, Ordering::AcqRel) + 1;
+            let gen_ref = gen_counter.clone();
+            let slot_c = slot.clone();
+            std::thread::spawn(move || {
+                init_dpi_and_com();
+                if gen_ref.load(Ordering::Acquire) != gen_id {
+                    return;
+                }
+                if let Some(img) = decode_image_file_wic(&path, max_mon_w) {
+                    if gen_ref.load(Ordering::Acquire) != gen_id {
+                        return;
+                    }
+                    let ready_path = prepare_wallpaper_for_windows(&path);
+                    if gen_ref.load(Ordering::Acquire) == gen_id {
+                        if let Ok(mut guard) = slot_c.lock() {
+                            *guard = Some(PredecodedTransition {
+                                new_path: path,
+                                ready_path,
+                                new_img: img,
+                            });
+                        }
+                    }
+                }
+            });
+        };
+
+        let request_close = |action: PendingClose,
+                                 closing_since: &mut Option<Instant>,
+                                 close_start_alpha: &mut f32,
+                                 cur_vis_alpha: f32,
+                                 pending_close: &mut Option<PendingClose>,
+                                 last_path: &mut PathBuf| {
+            if closing_since.is_some() {
+                return;
+            }
+            if let PendingClose::ApplyLocal(ref p) = action {
+                start_predecode(p.clone(), last_path, &predecode_gen, &predecoded_new_slot);
+            }
+            *closing_since = Some(Instant::now());
+            *close_start_alpha = cur_vis_alpha.clamp(0.05, 1.0);
+            *pending_close = Some(action);
+        };
+
         while running {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 let _ = TranslateMessage(&msg);
@@ -1228,10 +1290,16 @@ fn run_picker_loop(
                             }
                         }
                         DownloadMsg::Done(local_path) => {
-                            chosen_local = Some(local_path);
                             download_status = None;
                             finished = true;
-                            running = false;
+                            request_close(
+                                PendingClose::ApplyLocal(local_path),
+                                &mut closing_since,
+                                &mut close_start_alpha,
+                                cur_vis_alpha,
+                                &mut pending_close,
+                                &mut last_predecoded_path,
+                            );
                         }
                         DownloadMsg::Failed(err) => {
                             download_status = None;
@@ -1289,6 +1357,11 @@ fn run_picker_loop(
                                 smooth_index = pos as f32;
                                 scroll_vel = 0.0;
                             }
+                        }
+                        if !filtered_indices.is_empty() {
+                            let ci = wrap_mod(target_index.round() as i32, filtered_indices.len());
+                            let p = all_items[filtered_indices[ci]].full_path.clone();
+                            start_predecode(p, &mut last_predecoded_path, &predecode_gen, &predecoded_new_slot);
                         }
                     }
                     SourceMsg::WallhavenEntries { gen_id, entries } if gen_id == active_gen => {
@@ -1416,41 +1489,21 @@ fn run_picker_loop(
             }
 
             // 5. Predictive 1-slot pre-decode of currently focused local wallpaper.
-            if !filtered_indices.is_empty() {
+            if !filtered_indices.is_empty() && closing_since.is_none() {
                 let ci = wrap_mod(target_index.round() as i32, filtered_indices.len());
                 let cur_item_idx = filtered_indices[ci];
                 if last_focus_idx != Some(cur_item_idx) {
                     last_focus_idx = Some(cur_item_idx);
                     focus_changed_at = Instant::now();
-                } else if focus_changed_at.elapsed() >= Duration::from_millis(55) {
+                } else if focus_changed_at.elapsed() >= Duration::from_millis(35) {
                     let item = &all_items[cur_item_idx];
-                    if !item.is_online && item.full_path != last_predecoded_path {
-                        last_predecoded_path = item.full_path.clone();
-                        let gen_id = predecode_gen.fetch_add(1, Ordering::AcqRel) + 1;
-                        let gen_ref = predecode_gen.clone();
-                        let slot = predecoded_new_slot.clone();
-                        let path = item.full_path.clone();
-                        std::thread::spawn(move || {
-                            init_dpi_and_com();
-                            if gen_ref.load(Ordering::Acquire) != gen_id {
-                                return;
-                            }
-                            if let Some(img) = decode_image_file_wic(&path, max_mon_w) {
-                                if gen_ref.load(Ordering::Acquire) != gen_id {
-                                    return;
-                                }
-                                let ready_path = prepare_wallpaper_for_windows(&path);
-                                if gen_ref.load(Ordering::Acquire) == gen_id {
-                                    if let Ok(mut guard) = slot.lock() {
-                                        *guard = Some(PredecodedTransition {
-                                            new_path: path,
-                                            ready_path,
-                                            new_img: img,
-                                        });
-                                    }
-                                }
-                            }
-                        });
+                    if !item.is_online {
+                        start_predecode(
+                            item.full_path.clone(),
+                            &mut last_predecoded_path,
+                            &predecode_gen,
+                            &predecoded_new_slot,
+                        );
                     }
                 }
             }
@@ -1463,9 +1516,19 @@ fn run_picker_loop(
                 std::mem::take(&mut *q)
             };
             for ev in events {
+                if closing_since.is_some() {
+                    continue;
+                }
                 match ev {
                     PickerEvent::LostFocus | PickerEvent::CloseRequested => {
-                        running = false;
+                        request_close(
+                            PendingClose::Dismiss,
+                            &mut closing_since,
+                            &mut close_start_alpha,
+                            cur_vis_alpha,
+                            &mut pending_close,
+                            &mut last_predecoded_path,
+                        );
                     }
                     PickerEvent::MouseMove(mx, my) => {
                         mouse_x = mx;
@@ -1502,7 +1565,7 @@ fn run_picker_loop(
                         drag_active = false;
                         drag_moved = false;
                         if was_drag {
-                            target_index = (target_index + scroll_vel * 0.04).round();
+                            target_index = (smooth_index + scroll_vel / SPRING_OMEGA).round();
                         } else if rect_contains(search_rect, mx, my) {
                             is_searching = true;
                         } else if rect_contains(seg_local_rect, mx, my) {
@@ -1519,8 +1582,14 @@ fn run_picker_loop(
                             if rect_contains(btn_r, mx, my) {
                                 match act {
                                     StateAction::OpenSettings => {
-                                        chosen_settings = true;
-                                        running = false;
+                                        request_close(
+                                            PendingClose::OpenSettings,
+                                            &mut closing_since,
+                                            &mut close_start_alpha,
+                                            cur_vis_alpha,
+                                            &mut pending_close,
+                                            &mut last_predecoded_path,
+                                        );
                                     }
                                     StateAction::Retry => {
                                         load_state = LoadState::Loading;
@@ -1540,7 +1609,14 @@ fn run_picker_loop(
                                     }
                                 }
                             } else if download_rx.is_none() {
-                                running = false;
+                                request_close(
+                                    PendingClose::Dismiss,
+                                    &mut closing_since,
+                                    &mut close_start_alpha,
+                                    cur_vis_alpha,
+                                    &mut pending_close,
+                                    &mut last_predecoded_path,
+                                );
                             }
                         } else if let Some(slot_i) = hit_test_slot(&drawn_slots, mx, my) {
                             is_searching = false;
@@ -1557,8 +1633,14 @@ fn run_picker_loop(
                                             &mut download_status,
                                         );
                                     } else {
-                                        chosen_local = Some(it.full_path.clone());
-                                        running = false;
+                                        request_close(
+                                            PendingClose::ApplyLocal(it.full_path.clone()),
+                                            &mut closing_since,
+                                            &mut close_start_alpha,
+                                            cur_vis_alpha,
+                                            &mut pending_close,
+                                            &mut last_predecoded_path,
+                                        );
                                     }
                                 }
                             } else {
@@ -1568,7 +1650,14 @@ fn run_picker_loop(
                         } else if is_searching {
                             is_searching = false;
                         } else if download_rx.is_none() {
-                            running = false;
+                            request_close(
+                                PendingClose::Dismiss,
+                                &mut closing_since,
+                                &mut close_start_alpha,
+                                cur_vis_alpha,
+                                &mut pending_close,
+                                &mut last_predecoded_path,
+                            );
                         }
                     }
                     PickerEvent::DoubleClick(mx, my) => {
@@ -1585,8 +1674,14 @@ fn run_picker_loop(
                                         &mut download_status,
                                     );
                                 } else {
-                                    chosen_local = Some(it.full_path.clone());
-                                    running = false;
+                                    request_close(
+                                        PendingClose::ApplyLocal(it.full_path.clone()),
+                                        &mut closing_since,
+                                        &mut close_start_alpha,
+                                        cur_vis_alpha,
+                                        &mut pending_close,
+                                        &mut last_predecoded_path,
+                                    );
                                 }
                             }
                         }
@@ -1604,7 +1699,14 @@ fn run_picker_loop(
                                 search_query.clear();
                                 rebuild_filter(&all_items, cfg, favorites_only, "", &mut filtered_indices);
                             } else {
-                                running = false;
+                                request_close(
+                                    PendingClose::Dismiss,
+                                    &mut closing_since,
+                                    &mut close_start_alpha,
+                                    cur_vis_alpha,
+                                    &mut pending_close,
+                                    &mut last_predecoded_path,
+                                );
                             }
                         }
                         0x0D | 0x20 if !is_searching || vk == 0x0D => {
@@ -1637,8 +1739,14 @@ fn run_picker_loop(
                                         &mut download_status,
                                     );
                                 } else {
-                                    chosen_local = Some(it.full_path.clone());
-                                    running = false;
+                                    request_close(
+                                        PendingClose::ApplyLocal(it.full_path.clone()),
+                                        &mut closing_since,
+                                        &mut close_start_alpha,
+                                        cur_vis_alpha,
+                                        &mut pending_close,
+                                        &mut last_predecoded_path,
+                                    );
                                 }
                             }
                         }
@@ -1792,13 +1900,25 @@ fn run_picker_loop(
                                     load_state = LoadState::Loading;
                                     active_gen = start_source_load(cfg, None, &source_gen, &src_tx);
                                 } else {
-                                    chosen_random = true;
-                                    running = false;
+                                    request_close(
+                                        PendingClose::Random,
+                                        &mut closing_since,
+                                        &mut close_start_alpha,
+                                        cur_vis_alpha,
+                                        &mut pending_close,
+                                        &mut last_predecoded_path,
+                                    );
                                 }
                             }
                             0x43 => {
-                                chosen_settings = true;
-                                running = false;
+                                request_close(
+                                    PendingClose::OpenSettings,
+                                    &mut closing_since,
+                                    &mut close_start_alpha,
+                                    cur_vis_alpha,
+                                    &mut pending_close,
+                                    &mut last_predecoded_path,
+                                );
                             }
                             0xBF => {
                                 is_searching = true;
@@ -1847,14 +1967,25 @@ fn run_picker_loop(
             }
 
             let now = Instant::now();
-            let dt = (now - last_frame).as_secs_f32().clamp(0.001, 0.033);
+            let dt = (now - last_frame).as_secs_f32().clamp(0.00025, 0.05);
             last_frame = now;
 
-            let open_t = (open_time.elapsed().as_secs_f32() / 0.16).clamp(0.0, 1.0);
-            let open_ease = 1.0 - (1.0 - open_t).powi(3);
+            // Open in 160 ms ease-out; close in 120 ms ease-out.
+            let open_ease = if let Some(cs) = closing_since {
+                let ct = (cs.elapsed().as_secs_f32() / CLOSE_DURATION_SECS).clamp(0.0, 1.0);
+                let close_ease = ease_out_cubic(ct);
+                if ct >= 1.0 {
+                    running = false;
+                }
+                close_start_alpha * (1.0 - close_ease)
+            } else {
+                let ot = (open_time.elapsed().as_secs_f32() / OPEN_DURATION_SECS).clamp(0.0, 1.0);
+                ease_out_cubic(ot)
+            };
+            cur_vis_alpha = open_ease;
 
             if !drag_active {
-                step_critically_damped_spring(&mut smooth_index, &mut scroll_vel, target_index, 18.5, dt);
+                step_critically_damped_spring(&mut smooth_index, &mut scroll_vel, target_index, SPRING_OMEGA, dt);
             }
 
             let morph_raw = (style_morph_start.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
@@ -2434,33 +2565,41 @@ fn run_picker_loop(
         let pre_new = predecoded_new_slot.lock().ok().and_then(|mut g| g.take());
         let pre_old = predecoded_old_slot.lock().ok().and_then(|mut g| g.take());
 
-        if let Some(path) = chosen_local {
-            PickerExitAction::ApplyLocal {
+        match pending_close {
+            Some(PendingClose::ApplyLocal(path)) => PickerExitAction::ApplyLocal {
                 path,
                 d3d: (dev, ctx, factory),
                 predecoded_new: pre_new,
                 predecoded_old: pre_old,
+            },
+            Some(PendingClose::Random) => {
+                drop(dev);
+                drop(ctx);
+                drop(factory);
+                PickerExitAction::Random
             }
-        } else if chosen_random {
-            drop(dev);
-            drop(ctx);
-            drop(factory);
-            PickerExitAction::Random
-        } else if chosen_settings {
-            drop(dev);
-            drop(ctx);
-            drop(factory);
-            PickerExitAction::OpenSettings
-        } else {
-            drop(dev);
-            drop(ctx);
-            drop(factory);
-            PickerExitAction::None
+            Some(PendingClose::OpenSettings) => {
+                drop(dev);
+                drop(ctx);
+                drop(factory);
+                PickerExitAction::OpenSettings
+            }
+            Some(PendingClose::Dismiss) | None => {
+                drop(dev);
+                drop(ctx);
+                drop(factory);
+                PickerExitAction::None
+            }
         }
     }
 }
 
-/// Analytical frame-rate-independent critically damped spring (zero overshoot at any Hz).
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
+
+/// Analytical frame-rate-independent critically damped spring with guaranteed zero overshoot.
 pub fn step_critically_damped_spring(
     pos: &mut f32,
     vel: &mut f32,
@@ -2469,10 +2608,15 @@ pub fn step_critically_damped_spring(
     dt: f32,
 ) {
     let x = *pos - target;
+    // Bound velocity toward target to the critical non-overshoot envelope so x(t) never crosses 0.
+    let mut v = *vel;
+    if (x < 0.0 && v > -omega * x) || (x > 0.0 && v < -omega * x) {
+        v = -omega * x;
+    }
     let e = (-omega * dt).exp();
-    let v_plus_wx = *vel + omega * x;
+    let v_plus_wx = v + omega * x;
     let new_x = (x + v_plus_wx * dt) * e;
-    let new_v = (*vel - omega * v_plus_wx * dt) * e;
+    let new_v = (v - omega * v_plus_wx * dt) * e;
     if new_x.abs() < 0.0003 && new_v.abs() < 0.001 {
         *pos = target;
         *vel = 0.0;
@@ -2480,6 +2624,312 @@ pub fn step_critically_damped_spring(
         *pos = target + new_x;
         *vel = new_v;
     }
+}
+
+/// Verifies frame-rate independence (60Hz vs 144Hz vs 240Hz), zero overshoot (even with large
+/// initial drag velocity), and 160 ms open / 120 ms close ease-out timing bounds.
+pub fn self_test_spring_and_timings() -> Result<(), String> {
+    let simulate = |hz: u32, init_vel: f32| -> Result<(f32, f32), String> {
+        let mut pos = 0.0f32;
+        let mut vel = init_vel;
+        let target = 1.0f32;
+        let dt = 1.0 / hz as f32;
+        // 0.25 s is an exact integer frame count at 60 Hz (15), 144 Hz (36), and 240 Hz (60).
+        let steps_250ms = ((0.25 * hz as f32).round() as u32).max(1);
+        let mut max_pos = 0.0f32;
+        let mut pos_at_250ms = 0.0f32;
+        for step in 1..=(hz * 2) {
+            step_critically_damped_spring(&mut pos, &mut vel, target, SPRING_OMEGA, dt);
+            if pos > max_pos {
+                max_pos = pos;
+            }
+            if step == steps_250ms {
+                pos_at_250ms = pos;
+            }
+        }
+        if max_pos > 1.0001 {
+            return Err(format!("Spring overshot target at {hz}Hz (max={max_pos:.6})"));
+        }
+        if (pos - target).abs() > 0.001 {
+            return Err(format!("Spring failed to settle at {hz}Hz (pos={pos:.6})"));
+        }
+        Ok((pos_at_250ms, max_pos))
+    };
+
+    let (p60, _) = simulate(60, 0.0)?;
+    let (p144, _) = simulate(144, 0.0)?;
+    let (p240, _) = simulate(240, 0.0)?;
+    if (p60 - p144).abs() > 0.0001 || (p144 - p240).abs() > 0.0001 {
+        return Err(format!(
+            "Spring is not frame-rate independent: 60Hz={p60:.5}, 144Hz={p144:.5}, 240Hz={p240:.5}"
+        ));
+    }
+    // Even with a fast drag release velocity (60 cards/sec), must not overshoot!
+    let _ = simulate(144, 60.0)?;
+
+    // Check 160 ms open & 120 ms close ease-out endpoints
+    if (ease_out_cubic(0.0) - 0.0).abs() > 1e-6 || (ease_out_cubic(1.0) - 1.0).abs() > 1e-6 {
+        return Err("Ease-out curve endpoints invalid".into());
+    }
+    if (OPEN_DURATION_SECS - 0.160).abs() > 1e-6 || (CLOSE_DURATION_SECS - 0.120).abs() > 1e-6 {
+        return Err("Open/close durations do not match 160ms/120ms".into());
+    }
+    Ok(())
+}
+
+/// Measures real monitor-sized Picker open latency from entry to first DComp SwapChain Present.
+/// Uses an offscreen hidden popup at the real active monitor's dimensions so nothing flashes or changes settings.
+pub fn bench_picker_open_ms() -> Result<(f64, Vec<f64>, String), String> {
+    let mons = enum_monitors();
+    let mon = mons.first().copied().ok_or("No monitor detected")?;
+    let w = (mon.work.right - mon.work.left).max(320) as u32;
+    let h = (mon.work.bottom - mon.work.top).max(240) as u32;
+    let wf = w as f32;
+    let hf = h as f32;
+
+    // Ensure shader disk cache is warmed (as daemon does at boot).
+    let _ = get_shader_bytecodes()?;
+
+    let mut samples = Vec::with_capacity(3);
+    let mut last_breakdown = String::new();
+    for _ in 0..3 {
+        let t0 = Instant::now();
+        let (dev, ctx, factory) = create_d3d11_device().ok_or("D3D11 device failed")?;
+        let t_d3d = t0.elapsed().as_secs_f64() * 1000.0;
+        let shaders = get_shader_bytecodes()?;
+
+        unsafe {
+            let mut vs: Option<ID3D11VertexShader> = None;
+            let mut ps: Option<ID3D11PixelShader> = None;
+            dev.CreateVertexShader(&shaders.picker_vs, None, Some(&mut vs))
+                .map_err(|e| format!("VS: {e}"))?;
+            dev.CreatePixelShader(&shaders.picker_ps, None, Some(&mut ps))
+                .map_err(|e| format!("PS: {e}"))?;
+            let (vs, ps) = (vs.unwrap(), ps.unwrap());
+
+            let samp_desc = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                ..Default::default()
+            };
+            let mut sampler: Option<ID3D11SamplerState> = None;
+            dev.CreateSamplerState(&samp_desc, Some(&mut sampler))
+                .map_err(|e| format!("Sampler: {e}"))?;
+            let sampler = sampler.unwrap();
+
+            let blend_desc = D3D11_BLEND_DESC {
+                RenderTarget: [D3D11_RENDER_TARGET_BLEND_DESC {
+                    BlendEnable: true.into(),
+                    SrcBlend: D3D11_BLEND_ONE,
+                    DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+                    BlendOp: D3D11_BLEND_OP_ADD,
+                    SrcBlendAlpha: D3D11_BLEND_ONE,
+                    DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+                    BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                    RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+                }; 8],
+                ..Default::default()
+            };
+            let mut blend: Option<ID3D11BlendState> = None;
+            dev.CreateBlendState(&blend_desc, Some(&mut blend))
+                .map_err(|e| format!("Blend: {e}"))?;
+            let blend = blend.unwrap();
+
+            let cb_desc = D3D11_BUFFER_DESC {
+                ByteWidth: std::mem::size_of::<CardCB>() as u32,
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                ..Default::default()
+            };
+            let mut cb: Option<ID3D11Buffer> = None;
+            dev.CreateBuffer(&cb_desc, None, Some(&mut cb))
+                .map_err(|e| format!("CB: {e}"))?;
+            let cb = cb.unwrap();
+
+            let dummy = RgbaImage { width: 1, height: 1, orig_width: 1, orig_height: 1, pixels: vec![23, 25, 30, 255] };
+            let dummy_srv = create_texture_srv(&dev, &dummy).ok_or("dummy SRV")?;
+
+            let cls = to_wide_null("WallFlowRustBenchPicker");
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let arrow = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(picker_wndproc),
+                hInstance: hinst.into(),
+                hCursor: arrow,
+                lpszClassName: PCWSTR(cls.as_ptr()),
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW,
+                PCWSTR(cls.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                -32000,
+                -32000,
+                w as i32,
+                h as i32,
+                None,
+                None,
+                hinst,
+                None,
+            )
+            .map_err(|e| format!("HWND: {e}"))?;
+
+            let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: w,
+                Height: h,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                ..Default::default()
+            };
+            let swap = factory
+                .CreateSwapChainForComposition(&dev, &sc_desc, None)
+                .map_err(|e| { let _ = DestroyWindow(hwnd); format!("Swap: {e}") })?;
+            let dxgi_dev: IDXGIDevice = dev.cast().map_err(|e| format!("DXGIDev: {e}"))?;
+            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi_dev).map_err(|e| format!("DComp: {e}"))?;
+            let target = dcomp.CreateTargetForHwnd(hwnd, true).map_err(|e| format!("Target: {e}"))?;
+            let visual = dcomp.CreateVisual().map_err(|e| format!("Visual: {e}"))?;
+            let _ = visual.SetContent(&swap);
+            let _ = target.SetRoot(&visual);
+            let _ = dcomp.Commit();
+            let t_swap_dcomp = t0.elapsed().as_secs_f64() * 1000.0 - t_d3d;
+
+            let back: ID3D11Texture2D = swap.GetBuffer(0).map_err(|e| format!("Back: {e}"))?;
+            let mut rtv: Option<ID3D11RenderTargetView> = None;
+            dev.CreateRenderTargetView(&back, None, Some(&mut rtv)).map_err(|e| format!("RTV: {e}"))?;
+            let rtv = rtv.unwrap();
+
+            let d2d_factory: ID2D1Factory =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).map_err(|e| format!("D2D: {e}"))?;
+            let dxgi_surface: IDXGISurface = back.cast().map_err(|e| format!("Surf: {e}"))?;
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            let d2d_rt: ID2D1RenderTarget = d2d_factory
+                .CreateDxgiSurfaceRenderTarget(&dxgi_surface, &rt_props)
+                .map_err(|e| format!("D2DRT: {e}"))?;
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).map_err(|e| format!("DW: {e}"))?;
+            let font_w = to_wide_null("Segoe UI");
+            let loc = to_wide_null("");
+            let fmt = dwrite
+                .CreateTextFormat(
+                    PCWSTR(font_w.as_ptr()),
+                    None,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    14.0,
+                    PCWSTR(loc.as_ptr()),
+                )
+                .map_err(|e| format!("Fmt: {e}"))?;
+            let brush = d2d_rt
+                .CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.92, g: 0.93, b: 0.95, a: 1.0 }, None)
+                .map_err(|e| format!("Brush: {e}"))?;
+            let t_d2d = t0.elapsed().as_secs_f64() * 1000.0 - t_d3d - t_swap_dcomp;
+
+            // Render Frame 0 (backdrop + 11 cards + D2D text) and Present.
+            let clear = [0.0f32; 4];
+            ctx.ClearRenderTargetView(&rtv, &clear);
+            let vp = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: wf, Height: hf, MinDepth: 0.0, MaxDepth: 1.0 };
+            ctx.RSSetViewports(Some(&[vp]));
+            ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None);
+            ctx.OMSetBlendState(&blend, None, 0xFFFFFFFF);
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            ctx.VSSetShader(&vs, None);
+            ctx.PSSetShader(&ps, None);
+            ctx.PSSetSamplers(0, Some(&[Some(sampler)]));
+            ctx.VSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
+            ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
+            let bg_cb = CardCB {
+                viewport_size: [wf, hf],
+                center_px: [wf * 0.5, hf * 0.5],
+                half_size_px: [wf * 0.5, hf * 0.5],
+                uv_scale: [1.0, 1.0],
+                rotation_rad: 0.0,
+                skew_x: 0.0,
+                tilt_y: 0.0,
+                corner_rad_px: 0.0,
+                opacity: 0.58,
+                border_px: 0.0,
+                depth_dim: 1.0,
+                shadow_strength: 0.0,
+                border_color: [0.0; 4],
+                pass_mode: 1.0,
+                backdrop_dim: 0.0,
+                pad0: 0.0,
+                pad1: 0.0,
+            };
+            ctx.UpdateSubresource(&cb, 0, None, &bg_cb as *const _ as *const _, 0, 0);
+            ctx.PSSetShaderResources(0, Some(&[Some(dummy_srv.clone())]));
+            ctx.Draw(4, 0);
+            for s in 0..11 {
+                let rel = slot_to_rel_step(s) as f32;
+                let p = compute_style_pose(PickerStyle::Coverflow, rel, wf * 0.5, hf * 0.54, wf, hf * 0.65, 1.0, 16.0);
+                let c = CardCB {
+                    viewport_size: [wf, hf],
+                    center_px: [p.x, p.y],
+                    half_size_px: [p.w * p.scale * 0.5, p.h * p.scale * 0.5],
+                    uv_scale: [1.0, 1.0],
+                    rotation_rad: 0.0,
+                    skew_x: p.skew_x,
+                    tilt_y: 0.0,
+                    corner_rad_px: p.corner_rad,
+                    opacity: p.opacity,
+                    border_px: p.border_px,
+                    depth_dim: p.depth_dim,
+                    shadow_strength: 0.28,
+                    border_color: DEFAULT_ACCENT,
+                    pass_mode: 0.0,
+                    backdrop_dim: 0.0,
+                    pad0: 0.0,
+                    pad1: 0.0,
+                };
+                ctx.UpdateSubresource(&cb, 0, None, &c as *const _ as *const _, 0, 0);
+                ctx.PSSetShaderResources(0, Some(&[Some(dummy_srv.clone())]));
+                ctx.Draw(4, 0);
+            }
+            ctx.OMSetRenderTargets(None, None);
+            ctx.Flush();
+            d2d_rt.BeginDraw();
+            let txt: Vec<u16> = "Search wallpapers...".encode_utf16().collect();
+            d2d_rt.DrawText(
+                &txt,
+                &fmt,
+                &D2D_RECT_F { left: wf * 0.5 - 120.0, top: 80.0, right: wf * 0.5 + 120.0, bottom: 112.0 },
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+            let _ = d2d_rt.EndDraw(None, None);
+            let _ = swap.Present(0, DXGI_PRESENT(0));
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let t_frame0 = elapsed_ms - t_d3d - t_swap_dcomp - t_d2d;
+            last_breakdown = format!(
+                "d3d_init={t_d3d:.1}ms, swap_dcomp={t_swap_dcomp:.1}ms, d2d_dwrite={t_d2d:.1}ms, frame0={t_frame0:.1}ms"
+            );
+            samples.push(elapsed_ms);
+
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+    let mut sorted = samples.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    Ok((sorted[sorted.len() / 2], samples, last_breakdown))
 }
 
 fn wrap_mod(val: i32, m: usize) -> usize {

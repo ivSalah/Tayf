@@ -46,6 +46,11 @@ fn main() {
                 run_self_test(report_path.as_deref());
                 return;
             }
+            "--bench" => {
+                let report_path = args.get(2).cloned();
+                run_benchmark(report_path.as_deref());
+                return;
+            }
             _ => {}
         }
     }
@@ -194,6 +199,16 @@ fn run_self_test(out_path: Option<&str>) {
         }
     }
 
+    // 11. Verify critically damped spring frame-rate independence (60/144/240Hz), zero overshoot,
+    //     and 160 ms open / 120 ms close ease-out timing bounds.
+    match picker::self_test_spring_and_timings() {
+        Ok(()) => lines.push("SPRING_AND_ANIMATION_TIMINGS=OK".into()),
+        Err(e) => {
+            lines.push(format!("SPRING_AND_ANIMATION_TIMINGS=FAIL ({e})"));
+            ok = false;
+        }
+    }
+
     lines.push(format!("RESULT={}", if ok { "PASS" } else { "FAIL" }));
     let report = lines.join("\n");
     if let Some(p) = out_path {
@@ -207,5 +222,52 @@ fn run_self_test(out_path: Option<&str>) {
     }
     if !ok {
         std::process::exit(1);
+    }
+}
+
+fn run_benchmark(out_path: Option<&str>) {
+    let mut lines = Vec::new();
+    let cfg = config::AppConfig::load();
+    lines.push(format!("STARTUP_WORKING_SET_MB={:.2}", win_util::current_working_set_mb()));
+
+    match picker::bench_picker_open_ms() {
+        Ok((med, runs, breakdown)) => {
+            lines.push(format!(
+                "PICKER_OPEN_MS_MEDIAN={med:.2} (runs={:.2}, {:.2}, {:.2})",
+                runs.first().copied().unwrap_or(0.0),
+                runs.get(1).copied().unwrap_or(0.0),
+                runs.get(2).copied().unwrap_or(0.0)
+            ));
+            lines.push(format!("PICKER_OPEN_BREAKDOWN={breakdown}"));
+        }
+        Err(e) => lines.push(format!("PICKER_OPEN_MS=ERR ({e})")),
+    }
+
+    match transition::bench_click_to_first_frame(&cfg) {
+        Ok((before_ms, after_ms, desc)) => {
+            let speedup = if after_ms > 0.01 { before_ms / after_ms } else { 0.0 };
+            lines.push(format!("BENCH_IMAGE={desc}"));
+            lines.push(format!("CLICK_TO_FIRST_FRAME_BEFORE_MS={before_ms:.2}"));
+            lines.push(format!("CLICK_TO_FIRST_FRAME_AFTER_MS={after_ms:.2}"));
+            lines.push(format!("CLICK_TO_FIRST_FRAME_SPEEDUP={speedup:.2}x"));
+        }
+        Err(e) => lines.push(format!("CLICK_TO_FIRST_FRAME=ERR ({e})")),
+    }
+
+    win_util::trim_working_set();
+    lines.push(format!(
+        "POST_BENCH_TRIMMED_WORKING_SET_MB={:.2}",
+        win_util::current_working_set_mb()
+    ));
+
+    let report = lines.join("\n");
+    if let Some(p) = out_path {
+        let _ = std::fs::write(p, &report);
+    } else {
+        let p = config::AppConfig::cache_dir().join("bench.txt");
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(p, &report);
     }
 }
