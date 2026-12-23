@@ -4,7 +4,7 @@ use crate::shaders::get_shader_bytecodes;
 use crate::transition;
 use crate::win_util::{
     init_dpi_and_com, is_fullscreen_app_active, is_startup_enabled, set_startup_enabled,
-    to_wide_null, trim_working_set,
+    to_wide_null, trim_working_set, upgrade_startup_registry_if_needed,
 };
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -99,15 +99,20 @@ pub fn open_or_focus_settings() {
     spawn_self("--settings");
 }
 
-pub fn run_daemon() {
+pub fn run_daemon(start_silent: bool) {
+    // Automatically upgrade any older HKCU Run entry that lacks `--silent`.
+    upgrade_startup_registry_if_needed();
+
     unsafe {
         let mname = to_wide_null(SINGLE_MUTEX);
         let _mutex = CreateMutexW(None, true, PCWSTR(mname.as_ptr()));
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            let ename = to_wide_null(SHOW_EVENT);
-            if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(ename.as_ptr())) {
-                let _ = SetEvent(ev);
-                let _ = windows::Win32::Foundation::CloseHandle(ev);
+            if !start_silent {
+                let ename = to_wide_null(SHOW_EVENT);
+                if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(ename.as_ptr())) {
+                    let _ = SetEvent(ev);
+                    let _ = windows::Win32::Foundation::CloseHandle(ev);
+                }
             }
             return;
         }
@@ -213,11 +218,13 @@ pub fn run_daemon() {
             trim_working_set();
         });
 
-        // Trim daemon working set right away (~4-8 MB RAM idle!)
+        // Trim daemon working set right away.
         trim_working_set();
 
-        // Open picker immediately in-process on first launch (ZERO spinning blue cursor!)
-        toggle_picker_process();
+        // Only open the picker immediately on manual launch; boot launches pass `--silent`.
+        if !start_silent {
+            toggle_picker_process();
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {

@@ -6,6 +6,7 @@ use eframe::egui;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::sync::mpsc::{self, Receiver};
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Tab {
@@ -18,10 +19,13 @@ enum Tab {
 
 struct SettingsApp {
     cfg: AppConfig,
+    baseline_cfg: AppConfig,
     tab: Tab,
     startup: bool,
     monitors: Vec<String>,
     api_status: String,
+    api_testing: bool,
+    api_rx: Option<Receiver<Result<usize, String>>>,
     cache_status: String,
 }
 
@@ -46,12 +50,16 @@ pub fn run_settings_window() {
         native_options,
         Box::new(move |cc| {
             apply_obsidian_theme(&cc.egui_ctx);
+            let baseline_cfg = cfg.clone();
             Ok(Box::new(SettingsApp {
                 cfg,
+                baseline_cfg,
                 tab: Tab::Wallhaven,
                 startup: is_startup_enabled(),
                 monitors,
                 api_status: String::new(),
+                api_testing: false,
+                api_rx: None,
                 cache_status: String::new(),
             }))
         }),
@@ -85,6 +93,29 @@ fn apply_obsidian_theme(ctx: &egui::Context) {
 impl eframe::App for SettingsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let mut dirty = false;
+
+        // Poll background Wallhaven API test without blocking the UI thread.
+        if let Some(ref rx) = self.api_rx {
+            match rx.try_recv() {
+                Ok(Ok(n)) => {
+                    self.api_status = format!("Connected. Fetched {n} wallpapers.");
+                    self.api_testing = false;
+                    self.api_rx = None;
+                }
+                Ok(Err(e)) => {
+                    self.api_status = format!("Error: {e}");
+                    self.api_testing = false;
+                    self.api_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.api_testing = false;
+                    self.api_rx = None;
+                }
+            }
+        }
 
         // Sleek Left Sidebar
         egui::SidePanel::left("sidebar")
@@ -159,7 +190,7 @@ impl eframe::App for SettingsApp {
                         )
                         .clicked()
                     {
-                        self.cfg.save();
+                        self.cfg.save_diff(&mut self.baseline_cfg);
                         spawn_self("--picker");
                     }
                 });
@@ -183,7 +214,7 @@ impl eframe::App for SettingsApp {
             });
 
         if dirty {
-            self.cfg.save();
+            self.cfg.save_diff(&mut self.baseline_cfg);
         }
     }
 }
@@ -279,30 +310,35 @@ impl SettingsApp {
                 {
                     dirty = true;
                 }
-                if ui.button("⚡ Test API").clicked() {
-                    match search_wallhaven(
-                        &self.cfg.wallhaven_query,
-                        &self.cfg.wallhaven_sorting,
-                        &self.cfg.wallhaven_categories,
-                        &self.cfg.wallhaven_purity,
-                        &self.cfg.wallhaven_api_key,
-                        1,
-                    ) {
-                        Ok(list) => {
-                            self.api_status = format!("✓ Connected! {} high-res wallpapers fetched.", list.len());
-                        }
-                        Err(e) => {
-                            self.api_status = format!("✕ {e}");
-                        }
-                    }
+                let test_btn = ui.add_enabled(
+                    !self.api_testing,
+                    egui::Button::new(if self.api_testing { "Testing..." } else { "Test API" }),
+                );
+                if test_btn.clicked() {
+                    self.api_testing = true;
+                    self.api_status = "Testing connection...".into();
+                    let (tx, rx) = mpsc::channel();
+                    let q = self.cfg.wallhaven_query.clone();
+                    let sort = self.cfg.wallhaven_sorting.clone();
+                    let cats = self.cfg.wallhaven_categories.clone();
+                    let pur = self.cfg.wallhaven_purity.clone();
+                    let key = self.cfg.wallhaven_api_key.clone();
+                    std::thread::spawn(move || {
+                        let res = search_wallhaven(&q, &sort, &cats, &pur, &key, 1)
+                            .map(|list| list.len());
+                        let _ = tx.send(res);
+                    });
+                    self.api_rx = Some(rx);
                 }
             });
 
             if !self.api_status.is_empty() {
-                let col = if self.api_status.starts_with('✓') {
+                let col = if self.api_status.starts_with("Connected") {
                     egui::Color32::from_rgb(166, 227, 161)
-                } else {
+                } else if self.api_status.starts_with("Error") {
                     egui::Color32::from_rgb(243, 139, 168)
+                } else {
+                    egui::Color32::from_rgb(154, 161, 173)
                 };
                 ui.label(egui::RichText::new(&self.api_status).color(col));
             }
@@ -353,7 +389,7 @@ impl SettingsApp {
             ui.heading("18 Direct3D 11 HLSL GPU Shaders");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("▶ Test Transition Now").clicked() {
-                    self.cfg.save();
+                    self.cfg.save_diff(&mut self.baseline_cfg);
                     spawn_self("--random");
                 }
             });
@@ -579,7 +615,7 @@ impl SettingsApp {
                     self.cache_status = "✓ Thumbnail cache cleared.".into();
                 }
                 if ui.button("📄 Open config.json").clicked() {
-                    self.cfg.save();
+                    self.cfg.save_diff(&mut self.baseline_cfg);
                     let _ = Command::new("cmd")
                         .args(["/C", "start", "", &AppConfig::config_path().to_string_lossy()])
                         .spawn();

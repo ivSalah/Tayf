@@ -37,6 +37,10 @@ fn main() {
                 }
                 return;
             }
+            "--silent" => {
+                daemon::run_daemon(true);
+                return;
+            }
             "--self-test" => {
                 let report_path = args.get(2).cloned();
                 run_self_test(report_path.as_deref());
@@ -46,8 +50,7 @@ fn main() {
         }
     }
 
-    // Default: Ultra-lightweight (<10MB idle RAM, 0.0% CPU) pure Win32 Rust tray daemon!
-    daemon::run_daemon();
+    daemon::run_daemon(false);
 }
 
 fn run_self_test(out_path: Option<&str>) {
@@ -132,6 +135,61 @@ fn run_self_test(out_path: Option<&str>) {
         Ok(msg) => lines.push(format!("WORKERW_DESKTOP_LAYER={msg}")),
         Err(e) => {
             lines.push(format!("WORKERW_DESKTOP_LAYER=FAIL ({e})"));
+            ok = false;
+        }
+    }
+
+    // 7. Verify atomic config diff-merge and corrupt backup in isolated temp folder.
+    match config::self_test_config_persistence() {
+        Ok(()) => lines.push("CONFIG_ATOMIC_MERGE_AND_BACKUP=OK".into()),
+        Err(e) => {
+            lines.push(format!("CONFIG_ATOMIC_MERGE_AND_BACKUP=FAIL ({e})"));
+            ok = false;
+        }
+    }
+
+    // 8. Verify single-transition cross-process lock ignores concurrent requests.
+    match transition::self_test_transition_lock() {
+        Ok(()) => lines.push("TRANSITION_SINGLE_LOCK=OK".into()),
+        Err(e) => {
+            lines.push(format!("TRANSITION_SINGLE_LOCK=FAIL ({e})"));
+            ok = false;
+        }
+    }
+
+    // 9. Verify startup `--silent` command format and upgrade detection.
+    let cmd_ok = win_util::startup_command_for_exe(std::path::Path::new("C:\\App\\wallflow.exe"))
+        == "\"C:\\App\\wallflow.exe\" --silent";
+    let upg_ok = win_util::needs_silent_upgrade("\"C:\\App\\wallflow.exe\"")
+        && !win_util::needs_silent_upgrade("\"C:\\App\\wallflow.exe\" --silent");
+    if cmd_ok && upg_ok {
+        lines.push("STARTUP_SILENT_UPGRADE_LOGIC=OK".into());
+    } else {
+        lines.push("STARTUP_SILENT_UPGRADE_LOGIC=FAIL".into());
+        ok = false;
+    }
+
+    // 10. Verify local wallpaper listing handles >250 files (no silent 250-image cap).
+    let tmp_list_dir = config::AppConfig::cache_dir().join("selftest_list_tmp");
+    let _ = std::fs::remove_dir_all(&tmp_list_dir);
+    let list_res: Result<usize, String> = (|| {
+        std::fs::create_dir_all(&tmp_list_dir).map_err(|e| format!("mkdir: {e}"))?;
+        for i in 0..300usize {
+            let p = tmp_list_dir.join(format!("wall_{i:04}.jpg"));
+            std::fs::write(&p, b"").map_err(|e| format!("write: {e}"))?;
+        }
+        let listed = win_util::list_local_wallpapers(&tmp_list_dir.to_string_lossy());
+        Ok(listed.len())
+    })();
+    let _ = std::fs::remove_dir_all(&tmp_list_dir);
+    match list_res {
+        Ok(300) => lines.push("LIST_OVER_250_WALLPAPERS=OK (300/300)".into()),
+        Ok(n) => {
+            lines.push(format!("LIST_OVER_250_WALLPAPERS=FAIL (expected 300, got {n})"));
+            ok = false;
+        }
+        Err(e) => {
+            lines.push(format!("LIST_OVER_250_WALLPAPERS=FAIL ({e})"));
             ok = false;
         }
     }

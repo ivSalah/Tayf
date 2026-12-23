@@ -1,6 +1,12 @@
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+
+const CONFIG_MUTEX_NAME: &str = "Local\\WallFlow_ConfigLock_v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TransitionKind {
@@ -307,7 +313,7 @@ pub struct AppConfig {
     pub feather: f32,
     pub intensity: f32,
     pub flash_hold_ms: u32,
-    pub target_monitor: i32, // -1 = All, 0 = M1, 1 = M2...
+    pub target_monitor: i32,
 
     // Floating Picker
     pub picker_style: PickerStyle,
@@ -371,6 +377,32 @@ impl Default for AppConfig {
     }
 }
 
+struct ConfigLockGuard(Option<HANDLE>);
+
+impl ConfigLockGuard {
+    fn acquire() -> Self {
+        let name = crate::win_util::to_wide_null(CONFIG_MUTEX_NAME);
+        unsafe {
+            if let Ok(h) = CreateMutexW(None, false, PCWSTR(name.as_ptr())) {
+                let _ = WaitForSingleObject(h, 3000);
+                return Self(Some(h));
+            }
+        }
+        Self(None)
+    }
+}
+
+impl Drop for ConfigLockGuard {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            unsafe {
+                let _ = ReleaseMutex(h);
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
+
 impl AppConfig {
     pub fn config_path() -> PathBuf {
         let appdata = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
@@ -383,38 +415,167 @@ impl AppConfig {
     }
 
     pub fn load() -> Self {
-        let path = Self::config_path();
-        if let Ok(text) = fs::read_to_string(&path) {
-            if let Ok(cfg) = serde_json::from_str::<Self>(&text) {
-                return cfg;
-            }
-        }
-        Self::default()
+        Self::load_from_path(&Self::config_path())
     }
 
-    pub fn save(&self) {
-        let path = Self::config_path();
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+    /// Loads config from `path`. If the file exists but cannot be read or parsed as JSON,
+    /// backs it up to `<path>.bak` before returning defaults so user data is never silently lost.
+    pub fn load_from_path(path: &Path) -> Self {
+        let _guard = ConfigLockGuard::acquire();
+        Self::load_unlocked(path)
+    }
+
+    fn load_unlocked(path: &Path) -> Self {
+        if !path.exists() {
+            return Self::default();
         }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(path, json);
+        match fs::read_to_string(path) {
+            Ok(text) => match serde_json::from_str::<Self>(&text) {
+                Ok(cfg) => cfg,
+                Err(_) => {
+                    backup_corrupt_config(path);
+                    Self::default()
+                }
+            },
+            Err(_) => {
+                backup_corrupt_config(path);
+                Self::default()
+            }
         }
+    }
+
+    /// Reloads the current disk config under a cross-process lock, merges ONLY the fields that
+    /// changed relative to `baseline`, atomically writes via temp file + sync + rename, and
+    /// advances `baseline` to the new saved snapshot.
+    pub fn save_diff(&mut self, baseline: &mut AppConfig) {
+        self.save_diff_to_path(&Self::config_path(), baseline);
+    }
+
+    pub fn save_diff_to_path(&mut self, path: &Path, baseline: &mut AppConfig) {
+        let _guard = ConfigLockGuard::acquire();
+        let disk = Self::load_unlocked(path);
+
+        let Ok(serde_json::Value::Object(mut disk_map)) = serde_json::to_value(&disk) else {
+            return;
+        };
+        let Ok(serde_json::Value::Object(base_map)) = serde_json::to_value(&*baseline) else {
+            return;
+        };
+        let Ok(serde_json::Value::Object(cur_map)) = serde_json::to_value(&*self) else {
+            return;
+        };
+
+        for (k, new_val) in &cur_map {
+            if base_map.get(k) != Some(new_val) {
+                disk_map.insert(k.clone(), new_val.clone());
+            }
+        }
+
+        let merged: AppConfig = serde_json::from_value(serde_json::Value::Object(disk_map))
+            .unwrap_or_else(|_| self.clone());
+
+        if write_json_atomic(path, &merged).is_ok() {
+            *self = merged.clone();
+            *baseline = merged;
+        }
+    }
+
+    /// Convenience helper for updating a single field (e.g. `last_wallpaper`) without touching
+    /// any other field on disk.
+    pub fn update_on_disk<F: FnOnce(&mut AppConfig)>(f: F) -> AppConfig {
+        Self::update_on_disk_at(&Self::config_path(), f)
+    }
+
+    pub fn update_on_disk_at<F: FnOnce(&mut AppConfig)>(path: &Path, f: F) -> AppConfig {
+        let _guard = ConfigLockGuard::acquire();
+        let mut disk = Self::load_unlocked(path);
+        f(&mut disk);
+        let _ = write_json_atomic(path, &disk);
+        disk
     }
 
     pub fn is_favorite(&self, path: &str) -> bool {
         self.favorites.iter().any(|f| f.eq_ignore_ascii_case(path))
     }
 
-    pub fn toggle_favorite(&mut self, path: &str) -> bool {
-        if let Some(idx) = self.favorites.iter().position(|f| f.eq_ignore_ascii_case(path)) {
+    pub fn toggle_favorite(&mut self, path: &str, baseline: &mut AppConfig) -> bool {
+        let added = if let Some(idx) = self.favorites.iter().position(|f| f.eq_ignore_ascii_case(path)) {
             self.favorites.remove(idx);
-            self.save();
             false
         } else {
             self.favorites.push(path.to_string());
-            self.save();
             true
-        }
+        };
+        self.save_diff(baseline);
+        added
     }
+}
+
+fn backup_corrupt_config(path: &Path) {
+    let bak = path.with_extension("json.bak");
+    let _ = fs::copy(path, &bak);
+}
+
+fn write_json_atomic(path: &Path, cfg: &AppConfig) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(cfg)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let pid = std::process::id();
+    let tmp = path.with_extension(format!("json.{pid}.tmp"));
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(json.as_bytes())?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Self-test verifying atomic writes, field-only diff merging, and corrupt config backup
+/// in an isolated temporary folder (never touches the user's real config.json).
+pub fn self_test_config_persistence() -> Result<(), String> {
+    let dir = AppConfig::cache_dir().join("selftest_cfg_tmp");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
+    let cfg_path = dir.join("config.json");
+
+    // 1. Corrupt config must be backed up to config.json.bak before falling back to defaults.
+    fs::write(&cfg_path, "{ broken json !!!").map_err(|e| format!("write corrupt: {e}"))?;
+    let loaded = AppConfig::load_from_path(&cfg_path);
+    let bak_path = cfg_path.with_extension("json.bak");
+    if !bak_path.exists() {
+        let _ = fs::remove_dir_all(&dir);
+        return Err("Corrupt config.json was not backed up to config.json.bak".into());
+    }
+    if loaded.transition != TransitionKind::Ripple {
+        let _ = fs::remove_dir_all(&dir);
+        return Err("Corrupt config did not fall back to default".into());
+    }
+
+    // 2. Two concurrent logical processes editing different fields must BOTH survive merge.
+    let mut base_a = AppConfig::default();
+    let mut proc_a = base_a.clone();
+    proc_a.save_diff_to_path(&cfg_path, &mut base_a);
+
+    let mut base_b = AppConfig::load_from_path(&cfg_path);
+    let mut proc_b = base_b.clone();
+
+    proc_a.wallpaper_folder = "C:\\Wallpapers\\FolderA".into();
+    proc_a.save_diff_to_path(&cfg_path, &mut base_a);
+
+    proc_b.favorites.push("C:\\Wallpapers\\fav1.jpg".into());
+    proc_b.save_diff_to_path(&cfg_path, &mut base_b);
+
+    let final_cfg = AppConfig::load_from_path(&cfg_path);
+    let _ = fs::remove_dir_all(&dir);
+
+    if final_cfg.wallpaper_folder != "C:\\Wallpapers\\FolderA" {
+        return Err(format!("Process A edit was clobbered: {}", final_cfg.wallpaper_folder));
+    }
+    if !final_cfg.is_favorite("C:\\Wallpapers\\fav1.jpg") {
+        return Err("Process B edit was clobbered".into());
+    }
+    Ok(())
 }

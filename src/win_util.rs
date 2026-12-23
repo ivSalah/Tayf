@@ -360,6 +360,10 @@ pub fn is_startup_enabled() -> bool {
     }
 }
 
+pub fn startup_command_for_exe(exe: &Path) -> String {
+    format!("\"{}\" --silent", exe.to_string_lossy())
+}
+
 pub fn set_startup_enabled(enable: bool) {
     unsafe {
         let mut hkey = HKEY::default();
@@ -370,7 +374,7 @@ pub fn set_startup_enabled(enable: bool) {
         let val = to_wide_null(APP_VALUE);
         if enable {
             if let Ok(exe) = std::env::current_exe() {
-                let cmd = format!("\"{}\"", exe.to_string_lossy());
+                let cmd = startup_command_for_exe(&exe);
                 let wide = to_wide_null(&cmd);
                 let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
                 let _ = RegSetValueExW(hkey, PCWSTR(val.as_ptr()), 0, REG_SZ, Some(bytes));
@@ -382,11 +386,70 @@ pub fn set_startup_enabled(enable: bool) {
     }
 }
 
+/// If the user already has a startup entry without `--silent`, automatically upgrade it
+/// so WallFlow starts quietly in the tray at Windows boot.
+pub fn upgrade_startup_registry_if_needed() {
+    unsafe {
+        let mut hkey = HKEY::default();
+        let sub = to_wide_null(RUN_SUBKEY);
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub.as_ptr()),
+            0,
+            KEY_READ | KEY_WRITE,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return;
+        }
+        let val = to_wide_null(APP_VALUE);
+        let mut buf = [0u16; 1024];
+        let mut byte_len = (buf.len() * 2) as u32;
+        if RegQueryValueExW(
+            hkey,
+            PCWSTR(val.as_ptr()),
+            None,
+            None,
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut byte_len),
+        )
+        .is_ok()
+            && byte_len >= 4
+        {
+            let u16_len = (byte_len as usize / 2).min(buf.len());
+            let trimmed_len = buf[..u16_len]
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(u16_len);
+            let existing = String::from_utf16_lossy(&buf[..trimmed_len]);
+            if needs_silent_upgrade(&existing) {
+                let upgraded = if let Ok(exe) = std::env::current_exe() {
+                    startup_command_for_exe(&exe)
+                } else {
+                    format!("{} --silent", existing.trim())
+                };
+                let wide = to_wide_null(&upgraded);
+                let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+                let _ = RegSetValueExW(hkey, PCWSTR(val.as_ptr()), 0, REG_SZ, Some(bytes));
+            }
+        }
+        let _ = RegCloseKey(hkey);
+    }
+}
+
+pub fn needs_silent_upgrade(existing_cmd: &str) -> bool {
+    let lower = existing_cmd.to_ascii_lowercase();
+    !lower.trim().is_empty() && !lower.contains("--silent")
+}
+
 // ---- Fast WIC Image Decoding + Vibrant Accent Extraction + Disk Thumbnail Cache ----
 
 pub struct RgbaImage {
     pub width: u32,
     pub height: u32,
+    pub orig_width: u32,
+    pub orig_height: u32,
     pub pixels: Vec<u8>, // 4 bytes per pixel RGBA8
 }
 
@@ -435,6 +498,7 @@ unsafe fn decode_wic_source(
     if w == 0 || h == 0 {
         return None;
     }
+    let (orig_width, orig_height) = (w, h);
 
     let scaled_source: IWICBitmapSource = if max_width > 0 && w > max_width {
         let new_w = max_width;
@@ -465,7 +529,7 @@ unsafe fn decode_wic_source(
     let stride = w * 4;
     let mut pixels = vec![0u8; (stride * h) as usize];
     converter.CopyPixels(std::ptr::null(), stride, &mut pixels).ok()?;
-    Some(RgbaImage { width: w, height: h, pixels })
+    Some(RgbaImage { width: w, height: h, orig_width, orig_height, pixels })
 }
 
 /// Converts .webp or huge PNGs once into a fast cached JPEG so Windows applies wallpapers cleanly & rapidly.
@@ -611,9 +675,11 @@ pub fn fnv1a_hash(s: &str) -> u64 {
     h
 }
 
+/// Enumerates all supported images in `folder` recursively with no silent file cap
+/// (depth-bounded to avoid symlink/junction loops).
 pub fn list_local_wallpapers(folder: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    collect_images_recursive(Path::new(folder), &mut out, 250);
+    collect_images_recursive(Path::new(folder), &mut out, 0, 16);
     out.sort_by(|a, b| {
         a.file_name()
             .unwrap_or_default()
@@ -623,32 +689,36 @@ pub fn list_local_wallpapers(folder: &str) -> Vec<PathBuf> {
     out
 }
 
-fn collect_images_recursive(dir: &Path, out: &mut Vec<PathBuf>, limit: usize) {
-    if out.len() >= limit {
+fn collect_images_recursive(dir: &Path, out: &mut Vec<PathBuf>, depth: usize, max_depth: usize) {
+    if depth > max_depth {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        if out.len() >= limit {
-            break;
-        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
-        if path.is_dir() {
-            collect_images_recursive(&path, out, limit);
-        } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-            if matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "jpg" | "jpeg" | "png" | "bmp" | "webp" | "jfif"
-            ) {
-                out.push(path);
+        if ft.is_dir() && !ft.is_symlink() {
+            collect_images_recursive(&path, out, depth + 1, max_depth);
+        } else if ft.is_file() {
+            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                if matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "jpg" | "jpeg" | "png" | "bmp" | "webp" | "jfif"
+                ) {
+                    out.push(path);
+                }
             }
         }
     }
 }
 
-/// Fast binary disk thumbnail cache so reopening the Rust picker takes <30ms!
+const THUMB_MAGIC_V2: &[u8; 4] = b"WFT2";
+
+/// Binary disk thumbnail cache storing original dimensions, scaled RGBA thumbnail, and accent color.
 pub fn load_or_build_cached_thumb(path: &Path, max_w: u32) -> Option<(RgbaImage, [f32; 4])> {
     let meta = fs::metadata(path).ok()?;
     let modified = meta
@@ -657,23 +727,36 @@ pub fn load_or_build_cached_thumb(path: &Path, max_w: u32) -> Option<(RgbaImage,
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let key = fnv1a_hash(&format!("{}|{}|{}|{}", path.to_string_lossy(), meta.len(), modified, max_w));
+    let key = fnv1a_hash(&format!(
+        "v2|{}|{}|{}|{}",
+        path.to_string_lossy(),
+        meta.len(),
+        modified,
+        max_w
+    ));
     let cache_dir = AppConfig::cache_dir().join("ThumbCache");
     let cache_file = cache_dir.join(format!("{key:016x}.wft"));
 
-    // Fast path: raw header [w:u32, h:u32, accent:4xf32] + RGBA bytes (reads in ~0.3ms from NVMe!)
     if let Ok(bytes) = fs::read(&cache_file) {
-        if bytes.len() >= 24 {
-            let w = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
-            let h = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
-            let r = f32::from_le_bytes(bytes[8..12].try_into().ok()?);
-            let g = f32::from_le_bytes(bytes[12..16].try_into().ok()?);
-            let b = f32::from_le_bytes(bytes[16..20].try_into().ok()?);
-            let a = f32::from_le_bytes(bytes[20..24].try_into().ok()?);
+        if bytes.len() >= 36 && &bytes[0..4] == THUMB_MAGIC_V2 {
+            let w = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+            let h = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+            let orig_width = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
+            let orig_height = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
+            let r = f32::from_le_bytes(bytes[20..24].try_into().ok()?);
+            let g = f32::from_le_bytes(bytes[24..28].try_into().ok()?);
+            let b = f32::from_le_bytes(bytes[28..32].try_into().ok()?);
+            let a = f32::from_le_bytes(bytes[32..36].try_into().ok()?);
             let expected = (w as usize) * (h as usize) * 4;
-            if bytes.len() == 24 + expected {
+            if bytes.len() == 36 + expected {
                 return Some((
-                    RgbaImage { width: w, height: h, pixels: bytes[24..].to_vec() },
+                    RgbaImage {
+                        width: w,
+                        height: h,
+                        orig_width,
+                        orig_height,
+                        pixels: bytes[36..].to_vec(),
+                    },
                     [r, g, b, a],
                 ));
             }
@@ -683,16 +766,21 @@ pub fn load_or_build_cached_thumb(path: &Path, max_w: u32) -> Option<(RgbaImage,
     let img = decode_image_file_wic(path, max_w)?;
     let accent = extract_vibrant_accent(&img);
 
-    // Save asynchronously / cleanly to disk cache
     let _ = fs::create_dir_all(&cache_dir);
-    let mut raw = Vec::with_capacity(24 + img.pixels.len());
+    let mut raw = Vec::with_capacity(36 + img.pixels.len());
+    raw.extend_from_slice(THUMB_MAGIC_V2);
     raw.extend_from_slice(&img.width.to_le_bytes());
     raw.extend_from_slice(&img.height.to_le_bytes());
+    raw.extend_from_slice(&img.orig_width.to_le_bytes());
+    raw.extend_from_slice(&img.orig_height.to_le_bytes());
     for c in accent {
         raw.extend_from_slice(&c.to_le_bytes());
     }
     raw.extend_from_slice(&img.pixels);
-    let _ = fs::write(&cache_file, raw);
+    let tmp = cache_file.with_extension("wft.tmp");
+    if fs::write(&tmp, raw).is_ok() {
+        let _ = fs::rename(&tmp, &cache_file);
+    }
 
     Some((img, accent))
 }

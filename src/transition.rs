@@ -13,7 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_ABANDONED, WAIT_OBJECT_0, WPARAM,
+};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
 };
@@ -36,6 +38,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 use windows::Win32::UI::HiDpi::{GetWindowDpiAwarenessContext, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, LoadCursorW, PeekMessageW,
@@ -44,6 +47,63 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINDOWPOS, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_DISABLED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
+
+const TRANSITION_MUTEX_NAME: &str = "Local\\WallFlow_TransitionRunning_v1";
+static TRANSITION_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+/// Cross-process + cross-thread non-blocking lock. If a transition is already running,
+/// `try_acquire()` returns `None` immediately so the new request is ignored.
+pub struct TransitionGuard {
+    handle: Option<HANDLE>,
+}
+
+impl TransitionGuard {
+    pub fn try_acquire() -> Option<Self> {
+        if TRANSITION_IN_PROGRESS.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        let name = to_wide_null(TRANSITION_MUTEX_NAME);
+        unsafe {
+            match CreateMutexW(None, false, PCWSTR(name.as_ptr())) {
+                Ok(h) => {
+                    let wait = WaitForSingleObject(h, 0);
+                    if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+                        Some(Self { handle: Some(h) })
+                    } else {
+                        let _ = CloseHandle(h);
+                        TRANSITION_IN_PROGRESS.store(false, Ordering::Release);
+                        None
+                    }
+                }
+                Err(_) => Some(Self { handle: None }),
+            }
+        }
+    }
+}
+
+impl Drop for TransitionGuard {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            unsafe {
+                let _ = ReleaseMutex(h);
+                let _ = CloseHandle(h);
+            }
+        }
+        TRANSITION_IN_PROGRESS.store(false, Ordering::Release);
+    }
+}
+
+pub fn self_test_transition_lock() -> Result<(), String> {
+    let g1 = TransitionGuard::try_acquire()
+        .ok_or("First transition lock acquisition unexpectedly failed")?;
+    if TransitionGuard::try_acquire().is_some() {
+        return Err("Second concurrent transition lock should have been ignored".into());
+    }
+    drop(g1);
+    let _g2 = TransitionGuard::try_acquire()
+        .ok_or("Transition lock could not be re-acquired after drop")?;
+    Ok(())
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -196,6 +256,11 @@ pub fn run_transition_fast(
     predecoded_new: Option<PredecodedTransition>,
     predecoded_old: Option<Vec<(RECT, RgbaImage)>>,
 ) {
+    // Only one transition may run at a time across threads and processes; ignore new requests.
+    let Some(_transition_guard) = TransitionGuard::try_acquire() else {
+        return;
+    };
+
     if !new_path.exists() {
         return;
     }
@@ -228,8 +293,11 @@ pub fn run_transition_fast(
         (img, prepare_wallpaper_for_windows(new_path))
     };
 
-    cfg.last_wallpaper = new_path.to_string_lossy().into_owned();
-    cfg.save();
+    let new_path_str = new_path.to_string_lossy().into_owned();
+    cfg.last_wallpaper = new_path_str.clone();
+    AppConfig::update_on_disk(|disk| {
+        disk.last_wallpaper = new_path_str;
+    });
 
     let mut rng = rand::thread_rng();
     let resolved = if cfg.transition == TransitionKind::Random {
@@ -642,8 +710,8 @@ pub fn self_test_transition_shader() -> Result<[u8; 4], String> {
             .map_err(|e| format!("CreateCB: {e}"))?;
         let cb = cb.ok_or("null cb")?;
 
-        let old_img = RgbaImage { width: 2, height: 2, pixels: [20, 40, 220, 255].repeat(4) };
-        let new_img = RgbaImage { width: 2, height: 2, pixels: [230, 80, 40, 255].repeat(4) };
+        let old_img = RgbaImage { width: 2, height: 2, orig_width: 2, orig_height: 2, pixels: [20, 40, 220, 255].repeat(4) };
+        let new_img = RgbaImage { width: 2, height: 2, orig_width: 2, orig_height: 2, pixels: [230, 80, 40, 255].repeat(4) };
         let old_srv = create_texture_srv(&dev, &old_img).ok_or("old SRV failed")?;
         let new_srv = create_texture_srv(&dev, &new_img).ok_or("new SRV failed")?;
 
