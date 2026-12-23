@@ -8,27 +8,34 @@ use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingl
 
 const CONFIG_MUTEX_NAME: &str = "Local\\WallFlow_ConfigLock_v1";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum TransitionKind {
     Circle = 0,
     Ripple = 1,
     Wave = 2,
     Diagonal = 3,
-    Wipe = 4,
-    Curtain = 5,
-    Zoom = 6,
-    Blinds = 7,
-    Pixel = 8,
-    Glitch = 9,
-    Swirl = 10,
-    Radial = 11,
-    Diamond = 12,
-    Split = 13,
-    Burn = 14,
-    Freeze = 15,
-    Warp = 16,
-    Breathe = 17,
+    Zoom = 4,
+    Burn = 5,
     Random = 99,
+}
+
+impl<'de> Deserialize<'de> for TransitionKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let val = serde_json::Value::deserialize(deserializer)?;
+        Ok(match val.as_str() {
+            Some("Circle") => Self::Circle,
+            Some("Ripple") => Self::Ripple,
+            Some("Wave") => Self::Wave,
+            Some("Diagonal") => Self::Diagonal,
+            Some("Zoom") => Self::Zoom,
+            Some("Burn") => Self::Burn,
+            Some("Random") => Self::Random,
+            _ => Self::Ripple,
+        })
+    }
 }
 
 impl TransitionKind {
@@ -37,20 +44,8 @@ impl TransitionKind {
         Self::Circle,
         Self::Wave,
         Self::Diagonal,
-        Self::Wipe,
-        Self::Curtain,
         Self::Zoom,
-        Self::Blinds,
-        Self::Pixel,
-        Self::Glitch,
-        Self::Swirl,
-        Self::Radial,
-        Self::Diamond,
-        Self::Split,
         Self::Burn,
-        Self::Freeze,
-        Self::Warp,
-        Self::Breathe,
         Self::Random,
     ];
 
@@ -59,20 +54,8 @@ impl TransitionKind {
         Self::Circle,
         Self::Wave,
         Self::Diagonal,
-        Self::Wipe,
-        Self::Curtain,
         Self::Zoom,
-        Self::Blinds,
-        Self::Pixel,
-        Self::Glitch,
-        Self::Swirl,
-        Self::Radial,
-        Self::Diamond,
-        Self::Split,
         Self::Burn,
-        Self::Freeze,
-        Self::Warp,
-        Self::Breathe,
     ];
 
     pub fn name(self) -> &'static str {
@@ -81,20 +64,8 @@ impl TransitionKind {
             Self::Ripple => "Ripple",
             Self::Wave => "Wave",
             Self::Diagonal => "Diagonal",
-            Self::Wipe => "Wipe",
-            Self::Curtain => "Curtain",
             Self::Zoom => "Zoom",
-            Self::Blinds => "Blinds",
-            Self::Pixel => "Pixel",
-            Self::Glitch => "Glitch",
-            Self::Swirl => "Swirl",
-            Self::Radial => "Radial",
-            Self::Diamond => "Diamond",
-            Self::Split => "Split",
             Self::Burn => "Burn",
-            Self::Freeze => "Freeze",
-            Self::Warp => "Warp",
-            Self::Breathe => "Breathe",
             Self::Random => "Random",
         }
     }
@@ -110,12 +81,28 @@ impl TransitionKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum EasingKind {
     SilkOut,
     SmoothInOut,
     SnappyExpo,
     Linear,
+}
+
+impl<'de> Deserialize<'de> for EasingKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let val = serde_json::Value::deserialize(deserializer)?;
+        Ok(match val.as_str() {
+            Some("SilkOut") => Self::SilkOut,
+            Some("SmoothInOut") => Self::SmoothInOut,
+            Some("SnappyExpo") => Self::SnappyExpo,
+            Some("Linear") => Self::Linear,
+            _ => Self::SilkOut,
+        })
+    }
 }
 
 impl EasingKind {
@@ -158,13 +145,30 @@ impl EasingKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum OriginKind {
     Cursor,
     Center,
     TopLeft,
     BottomRight,
     RandomCorner,
+}
+
+impl<'de> Deserialize<'de> for OriginKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let val = serde_json::Value::deserialize(deserializer)?;
+        Ok(match val.as_str() {
+            Some("Cursor") => Self::Cursor,
+            Some("Center") => Self::Center,
+            Some("TopLeft") => Self::TopLeft,
+            Some("BottomRight") => Self::BottomRight,
+            Some("RandomCorner") => Self::RandomCorner,
+            _ => Self::Cursor,
+        })
+    }
 }
 
 impl OriginKind {
@@ -187,108 +191,68 @@ impl OriginKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum PickerStyle {
-    Orbit,
-    Slant,
-    Cards,
     Coverflow,
-    Fan,
-    Strip,
-    Deck,
-    Flow,
-    Liquid,
-    Cascade,
-    Hexagons,
-    Spiral,
-    Fisheye,
-    Tunnel,
-    Radial,
+    Cards,
+    Orbit,
+}
+
+impl<'de> Deserialize<'de> for PickerStyle {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let val = serde_json::Value::deserialize(deserializer)?;
+        Ok(match val.as_str() {
+            Some("Coverflow") => Self::Coverflow,
+            Some("Cards") => Self::Cards,
+            Some("Orbit") => Self::Orbit,
+            _ => Self::Coverflow,
+        })
+    }
 }
 
 impl PickerStyle {
-    pub const NORMAL: &'static [PickerStyle] = &[
-        Self::Orbit,
-        Self::Cards,
-        Self::Slant,
-        Self::Coverflow,
-        Self::Liquid,
-        Self::Fan,
-        Self::Strip,
-        Self::Deck,
-        Self::Flow,
-        Self::Cascade,
-    ];
-
-    pub const FULLSCREEN: &'static [PickerStyle] = &[
-        Self::Radial,
-        Self::Tunnel,
-        Self::Hexagons,
-        Self::Spiral,
-        Self::Fisheye,
-    ];
-
-    pub fn is_fullscreen(self) -> bool {
-        Self::FULLSCREEN.contains(&self)
-    }
+    pub const ALL: &'static [PickerStyle] = &[Self::Coverflow, Self::Cards, Self::Orbit];
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::Orbit => "Orbit",
-            Self::Slant => "Slant",
-            Self::Cards => "Cards",
             Self::Coverflow => "Coverflow",
-            Self::Fan => "Fan",
-            Self::Strip => "Strip",
-            Self::Deck => "Deck",
-            Self::Flow => "Flow",
-            Self::Liquid => "Liquid",
-            Self::Cascade => "Cascade",
-            Self::Hexagons => "Hexagons",
-            Self::Spiral => "Spiral",
-            Self::Fisheye => "Fisheye",
-            Self::Tunnel => "Tunnel",
-            Self::Radial => "Radial Fan",
+            Self::Cards => "Cards",
+            Self::Orbit => "Orbit",
         }
     }
 
-    pub fn next_normal(self) -> Self {
-        if let Some(idx) = Self::NORMAL.iter().position(|&s| s == self) {
-            Self::NORMAL[(idx + 1) % Self::NORMAL.len()]
-        } else {
-            Self::NORMAL[0]
-        }
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|&s| s == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
     }
 
-    pub fn prev_normal(self) -> Self {
-        if let Some(idx) = Self::NORMAL.iter().position(|&s| s == self) {
-            Self::NORMAL[(idx + Self::NORMAL.len() - 1) % Self::NORMAL.len()]
-        } else {
-            Self::NORMAL[0]
-        }
-    }
-
-    pub fn next_fullscreen(self) -> Self {
-        if let Some(idx) = Self::FULLSCREEN.iter().position(|&s| s == self) {
-            Self::FULLSCREEN[(idx + 1) % Self::FULLSCREEN.len()]
-        } else {
-            Self::FULLSCREEN[0]
-        }
-    }
-
-    pub fn prev_fullscreen(self) -> Self {
-        if let Some(idx) = Self::FULLSCREEN.iter().position(|&s| s == self) {
-            Self::FULLSCREEN[(idx + Self::FULLSCREEN.len() - 1) % Self::FULLSCREEN.len()]
-        } else {
-            Self::FULLSCREEN[0]
-        }
+    pub fn prev(self) -> Self {
+        let idx = Self::ALL.iter().position(|&s| s == self).unwrap_or(0);
+        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum SourceMode {
     Local,
     Wallhaven,
+}
+
+impl<'de> Deserialize<'de> for SourceMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let val = serde_json::Value::deserialize(deserializer)?;
+        Ok(match val.as_str() {
+            Some("Local") => Self::Local,
+            Some("Wallhaven") => Self::Wallhaven,
+            _ => Self::Local,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -363,7 +327,7 @@ impl Default for AppConfig {
             intensity: 1.0,
             flash_hold_ms: 420,
             target_monitor: -1,
-            picker_style: PickerStyle::Orbit,
+            picker_style: PickerStyle::Coverflow,
             dynamic_accent: true,
             dim_opacity: 0.36,
             auto_switch_minutes: 0,
@@ -569,13 +533,39 @@ pub fn self_test_config_persistence() -> Result<(), String> {
     proc_b.save_diff_to_path(&cfg_path, &mut base_b);
 
     let final_cfg = AppConfig::load_from_path(&cfg_path);
-    let _ = fs::remove_dir_all(&dir);
 
     if final_cfg.wallpaper_folder != "C:\\Wallpapers\\FolderA" {
+        let _ = fs::remove_dir_all(&dir);
         return Err(format!("Process A edit was clobbered: {}", final_cfg.wallpaper_folder));
     }
     if !final_cfg.is_favorite("C:\\Wallpapers\\fav1.jpg") {
+        let _ = fs::remove_dir_all(&dir);
         return Err("Process B edit was clobbered".into());
+    }
+
+    // 3. Old config containing removed picker style / transition variants must load cleanly
+    //    with defaults for removed fields while preserving existing user settings.
+    let legacy_path = dir.join("legacy.json");
+    let legacy_json = r#"{
+        "wallpaper_folder": "D:\\LegacyWallpapers",
+        "wallhaven_api_key": "keep-this-key",
+        "picker_style": "Radial",
+        "transition": "Glitch",
+        "removed_old_flag": true
+    }"#;
+    fs::write(&legacy_path, legacy_json).map_err(|e| format!("write legacy: {e}"))?;
+    let legacy_cfg = AppConfig::load_from_path(&legacy_path);
+    let legacy_bak_exists = legacy_path.with_extension("json.bak").exists();
+    let _ = fs::remove_dir_all(&dir);
+
+    if legacy_bak_exists {
+        return Err("Valid legacy config with removed enum variants was wrongly treated as corrupt".into());
+    }
+    if legacy_cfg.picker_style != PickerStyle::Coverflow || legacy_cfg.transition != TransitionKind::Ripple {
+        return Err("Removed enum variants did not fall back to Coverflow / Ripple defaults".into());
+    }
+    if legacy_cfg.wallpaper_folder != "D:\\LegacyWallpapers" || legacy_cfg.wallhaven_api_key != "keep-this-key" {
+        return Err("Legacy config lost preserved user fields".into());
     }
     Ok(())
 }

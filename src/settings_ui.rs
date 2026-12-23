@@ -149,11 +149,11 @@ impl eframe::App for SettingsApp {
                 ui.add_space(16.0);
 
                 let nav_items = [
-                    (Tab::Wallhaven, "🌐  Wallhaven & Folders"),
-                    (Tab::Transitions, "✨  18 GPU Shaders"),
-                    (Tab::PickerStyle, "🎨  15 Picker Styles"),
-                    (Tab::Automation, "⏱  Smart Automation"),
-                    (Tab::System, "⚙  System & RAM"),
+                    (Tab::Wallhaven, "Wallhaven & Folders"),
+                    (Tab::Transitions, "Transitions"),
+                    (Tab::PickerStyle, "Picker Style"),
+                    (Tab::Automation, "Automation"),
+                    (Tab::System, "System"),
                 ];
 
                 for (t, label) in nav_items {
@@ -386,9 +386,9 @@ impl SettingsApp {
     fn ui_transitions(&mut self, ui: &mut egui::Ui) -> bool {
         let mut dirty = false;
         ui.horizontal(|ui| {
-            ui.heading("18 Direct3D 11 HLSL GPU Shaders");
+            ui.heading("Transitions");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("▶ Test Transition Now").clicked() {
+                if ui.button("Preview Transition").clicked() {
                     self.cfg.save_diff(&mut self.baseline_cfg);
                     spawn_self("--random");
                 }
@@ -480,23 +480,13 @@ impl SettingsApp {
 
     fn ui_picker(&mut self, ui: &mut egui::Ui) -> bool {
         let mut dirty = false;
-        ui.heading("15 Floating Hyprland Picker Styles (144Hz DirectComposition)");
+        ui.heading("Picker Style");
         ui.add_space(6.0);
 
         Self::card_frame().show(ui, |ui| {
-            Self::section_title(ui, "NORMAL STYLES (press S in Picker — Pure Undimmed Desktop)");
+            Self::section_title(ui, "STYLE (press S in Picker)");
             ui.horizontal_wrapped(|ui| {
-                for &st in PickerStyle::NORMAL {
-                    if ui.selectable_label(self.cfg.picker_style == st, st.name()).clicked() {
-                        self.cfg.picker_style = st;
-                        dirty = true;
-                    }
-                }
-            });
-            ui.add_space(6.0);
-            Self::section_title(ui, "FULL-SCREEN STYLES (press H in Picker — Radial Fan, Tunnel, Hex...)");
-            ui.horizontal_wrapped(|ui| {
-                for &st in PickerStyle::FULLSCREEN {
+                for &st in PickerStyle::ALL {
                     if ui.selectable_label(self.cfg.picker_style == st, st.name()).clicked() {
                         self.cfg.picker_style = st;
                         dirty = true;
@@ -508,7 +498,7 @@ impl SettingsApp {
         Self::card_frame().show(ui, |ui| {
             Self::section_title(ui, "APPEARANCE");
             if ui
-                .checkbox(&mut self.cfg.dynamic_accent, "Dynamic Wallpaper Accent Aura (Matugen/Pywal live glow)")
+                .checkbox(&mut self.cfg.dynamic_accent, "Subtle dynamic accent on active card border")
                 .changed()
             {
                 dirty = true;
@@ -603,7 +593,7 @@ impl SettingsApp {
 
         Self::card_frame().show(ui, |ui| {
             Self::section_title(ui, "SHORTCUTS (Works in English & Arabic Keyboards)");
-            ui.monospace("Alt + W             Toggle Floating Picker (Zero-Latency)\nAlt + Shift + W     Instant Random Wallpaper\nWheel / Drag / A D  144Hz Spring-Momentum Scroll\nS / Shift+S         Normal Styles (Orbit, Cards, Slant, Coverflow, Liquid...)\nH / Shift+H         Full-Screen Styles (Radial Fan, Tunnel, Hex, Spiral, Fisheye)\nT / Shift+T         Cycle GPU Shader (18 shaders)\nW                   Switch Local <-> Wallhaven\nV / Q               Star Favorite / Favorites Only\n/                   Instant Search\nC                   Open Settings Studio");
+            ui.monospace("Alt + W             Toggle Picker\nAlt + Shift + W     Random Wallpaper\nWheel / Drag / A D  Scroll Wallpapers\nS / Shift+S         Cycle Style (Coverflow, Cards, Orbit)\nT / Shift+T         Cycle Transition (7 effects)\nW                   Switch Local <-> Wallhaven\nV / Q               Star Favorite / Favorites Only\n/                   Search\nC                   Open Settings");
         });
 
         Self::card_frame().show(ui, |ui| {

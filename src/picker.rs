@@ -11,8 +11,8 @@ use crate::wallhaven::{
 use crate::win_util::{
     decode_image_bytes_wic, decode_image_file_wic, enum_monitors, extract_vibrant_accent,
     get_wallpaper_for_monitor, init_dpi_and_com, list_local_wallpapers, load_or_build_cached_thumb,
-    monitor_at_cursor, prepare_wallpaper_for_windows, to_wide_null, trim_working_set, MonitorRect,
-    RgbaImage,
+    monitor_at_cursor, prepare_wallpaper_for_windows, to_wide_null, trim_working_set,
+    DEFAULT_ACCENT, MonitorRect, RgbaImage,
 };
 use rayon::prelude::*;
 use std::path::PathBuf;
@@ -27,7 +27,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Factory, ID2D1RenderTarget, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
@@ -81,29 +81,20 @@ struct CardCB {
 
     opacity: f32,
     border_px: f32,
-    glow_strength: f32,
-    shape_kind: f32,
+    depth_dim: f32,
+    shadow_strength: f32,
 
     border_color: [f32; 4],
 
-    wedge_pivot_px: [f32; 2],
-    wedge_center_rad: f32,
-    wedge_half_rad: f32,
-
-    hub_radius_px: f32,
     pass_mode: f32,
-    velocity: f32,
-    depth_dim: f32,
-
-    rgb_split: f32,
-    shadow_strength: f32,
-    flip_v: f32,
-    tunnel_mode: f32,
+    backdrop_dim: f32,
+    pad0: f32,
+    pad1: f32,
 }
 
 // Compile-time verification that Rust CardCB matches HLSL cbuffer CardCB field-by-field.
 const _: () = {
-    assert!(std::mem::size_of::<CardCB>() == 128);
+    assert!(std::mem::size_of::<CardCB>() == 96);
     assert!(std::mem::offset_of!(CardCB, viewport_size) == 0);
     assert!(std::mem::offset_of!(CardCB, center_px) == 8);
     assert!(std::mem::offset_of!(CardCB, half_size_px) == 16);
@@ -114,20 +105,13 @@ const _: () = {
     assert!(std::mem::offset_of!(CardCB, corner_rad_px) == 44);
     assert!(std::mem::offset_of!(CardCB, opacity) == 48);
     assert!(std::mem::offset_of!(CardCB, border_px) == 52);
-    assert!(std::mem::offset_of!(CardCB, glow_strength) == 56);
-    assert!(std::mem::offset_of!(CardCB, shape_kind) == 60);
+    assert!(std::mem::offset_of!(CardCB, depth_dim) == 56);
+    assert!(std::mem::offset_of!(CardCB, shadow_strength) == 60);
     assert!(std::mem::offset_of!(CardCB, border_color) == 64);
-    assert!(std::mem::offset_of!(CardCB, wedge_pivot_px) == 80);
-    assert!(std::mem::offset_of!(CardCB, wedge_center_rad) == 88);
-    assert!(std::mem::offset_of!(CardCB, wedge_half_rad) == 92);
-    assert!(std::mem::offset_of!(CardCB, hub_radius_px) == 96);
-    assert!(std::mem::offset_of!(CardCB, pass_mode) == 100);
-    assert!(std::mem::offset_of!(CardCB, velocity) == 104);
-    assert!(std::mem::offset_of!(CardCB, depth_dim) == 108);
-    assert!(std::mem::offset_of!(CardCB, rgb_split) == 112);
-    assert!(std::mem::offset_of!(CardCB, shadow_strength) == 116);
-    assert!(std::mem::offset_of!(CardCB, flip_v) == 120);
-    assert!(std::mem::offset_of!(CardCB, tunnel_mode) == 124);
+    assert!(std::mem::offset_of!(CardCB, pass_mode) == 80);
+    assert!(std::mem::offset_of!(CardCB, backdrop_dim) == 84);
+    assert!(std::mem::offset_of!(CardCB, pad0) == 88);
+    assert!(std::mem::offset_of!(CardCB, pad1) == 92);
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -211,13 +195,9 @@ struct CardPose {
     tilt_y: f32,
     corner_rad: f32,
     border_px: f32,
-    glow: f32,
     opacity: f32,
     depth_dim: f32,
     z: i32,
-    shape: f32,
-    wedge_center: f32,
-    wedge_half: f32,
     is_hero: bool,
 }
 
@@ -235,13 +215,9 @@ impl CardPose {
             tilt_y: a.tilt_y * u + b.tilt_y * t,
             corner_rad: a.corner_rad * u + b.corner_rad * t,
             border_px: a.border_px * u + b.border_px * t,
-            glow: a.glow * u + b.glow * t,
             opacity: a.opacity * u + b.opacity * t,
             depth_dim: a.depth_dim * u + b.depth_dim * t,
             z: if t < 0.5 { a.z } else { b.z },
-            shape: if t < 0.5 { a.shape } else { b.shape },
-            wedge_center: a.wedge_center * u + b.wedge_center * t,
-            wedge_half: a.wedge_half * u + b.wedge_half * t,
             is_hero: b.is_hero,
         }
     }
@@ -253,14 +229,7 @@ struct DrawnSlot {
     rel_step: i32,
 }
 
-const POOL_SIZE: usize = 19;
-
-const HEX_COORDS: [(i32, i32); 19] = [
-    (0, 0),
-    (1, 0), (1, -1), (0, -1), (-1, 0), (-1, 1), (0, 1),
-    (2, 0), (2, -1), (2, -2), (1, -2), (0, -2), (-1, -1),
-    (-2, 0), (-2, 1), (-2, 2), (-1, 2), (0, 2), (1, 1),
-];
+const POOL_SIZE: usize = 11;
 
 const WH_SORTS: [&str; 4] = ["toplist", "hot", "views", "random"];
 
@@ -837,21 +806,6 @@ fn run_picker_loop(
         let _ = fmt_hint.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         let _ = fmt_hint.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-        let Ok(fmt_dial_big): Result<IDWriteTextFormat, _> = dwrite.CreateTextFormat(
-            PCWSTR(font_name.as_ptr()),
-            None,
-            DWRITE_FONT_WEIGHT_BOLD,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            30.0,
-            PCWSTR(locale.as_ptr()),
-        ) else {
-            let _ = DestroyWindow(hwnd);
-            return PickerExitAction::None;
-        };
-        let _ = fmt_dial_big.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        let _ = fmt_dial_big.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         SetCursor(arrow);
@@ -896,7 +850,7 @@ fn run_picker_loop(
         let mut prev_style = cfg.picker_style;
         let mut style_morph_start = Instant::now() - Duration::from_secs(2);
 
-        let mut cur_accent = [0.48f32, 0.64, 0.97, 1.0];
+        let mut cur_accent = DEFAULT_ACCENT;
         let mut mouse_x = -1000.0f32;
         let mut mouse_y = -1000.0f32;
         let mut drag_active = false;
@@ -966,29 +920,8 @@ fn run_picker_loop(
         let cx = wf * 0.5;
         let cy = hf * 0.48;
         let ui_scale = (wf / 1920.0).clamp(0.78, 1.32);
-        let radial_pivot_x = wf;
-        let radial_pivot_y = hf * 0.5;
-        let radial_hub_r = 92.0 * ui_scale;
 
-        let hit_test_slot = |slots: &[DrawnSlot], style: PickerStyle, mx: f32, my: f32| -> Option<usize> {
-            if style == PickerStyle::Radial {
-                let vx = mx - radial_pivot_x;
-                let vy = my - radial_pivot_y;
-                let r = vx.hypot(vy);
-                if r < radial_hub_r {
-                    return None;
-                }
-                let ang = vy.atan2(vx);
-                let mut best: Option<(usize, f32)> = None;
-                for (i, s) in slots.iter().enumerate() {
-                    let rel = (ang - s.pose.wedge_center).sin().atan2((ang - s.pose.wedge_center).cos()).abs();
-                    if rel <= s.pose.wedge_half && best.map(|(_, d)| rel < d).unwrap_or(true) {
-                        best = Some((i, rel));
-                    }
-                }
-                return best.map(|(i, _)| i);
-            }
-
+        let hit_test_slot = |slots: &[DrawnSlot], mx: f32, my: f32| -> Option<usize> {
             let mut best: Option<(usize, i32)> = None;
             for (i, s) in slots.iter().enumerate() {
                 if s.pose.opacity < 0.06 {
@@ -1071,7 +1004,7 @@ fn run_picker_loop(
                                 resolution_label: String::new(),
                                 img_w: 16,
                                 img_h: 9,
-                                accent: [0.48, 0.64, 0.97, 1.0],
+                                accent: DEFAULT_ACCENT,
                                 srv: None,
                                 thumb_state: ThumbState::Unloaded,
                             });
@@ -1108,7 +1041,7 @@ fn run_picker_loop(
                                 resolution_label: e.resolution,
                                 img_w: 16,
                                 img_h: 9,
-                                accent: [0.48, 0.64, 0.97, 1.0],
+                                accent: DEFAULT_ACCENT,
                                 srv: None,
                                 thumb_state: ThumbState::Queued,
                             });
@@ -1300,7 +1233,7 @@ fn run_picker_loop(
                         drag_moved = false;
                         if was_drag {
                             target_index = (target_index + scroll_vel * 0.05).round();
-                        } else if let Some(slot_i) = hit_test_slot(&drawn_slots, cfg.picker_style, mx, my) {
+                        } else if let Some(slot_i) = hit_test_slot(&drawn_slots, mx, my) {
                             let ds = &drawn_slots[slot_i];
                             if ds.pose.is_hero {
                                 if download_rx.is_none() {
@@ -1329,7 +1262,7 @@ fn run_picker_loop(
                     PickerEvent::DoubleClick(mx, my) => {
                         drag_active = false;
                         if download_rx.is_none() {
-                            if let Some(slot_i) = hit_test_slot(&drawn_slots, cfg.picker_style, mx, my) {
+                            if let Some(slot_i) = hit_test_slot(&drawn_slots, mx, my) {
                                 let it = &all_items[drawn_slots[slot_i].item_idx];
                                 if it.is_online {
                                     begin_online_download(
@@ -1407,16 +1340,14 @@ fn run_picker_loop(
                             }
                             0x27 | 0x28 | 0x44 if !is_searching || vk != 0x44 => {
                                 if !filtered_indices.is_empty() {
-                                    let step = if vk == 0x28 && cfg.picker_style == PickerStyle::Fisheye { 5.0 } else { 1.0 };
-                                    target_index = target_index.round() + step;
-                                    scroll_vel += step * 2.6;
+                                    target_index = target_index.round() + 1.0;
+                                    scroll_vel += 2.6;
                                 }
                             }
                             0x25 | 0x26 | 0x41 if !is_searching || vk != 0x41 => {
                                 if !filtered_indices.is_empty() {
-                                    let step = if vk == 0x26 && cfg.picker_style == PickerStyle::Fisheye { 5.0 } else { 1.0 };
-                                    target_index = target_index.round() - step;
-                                    scroll_vel -= step * 2.6;
+                                    target_index = target_index.round() - 1.0;
+                                    scroll_vel -= 2.6;
                                 }
                             }
                             0x21 if !filtered_indices.is_empty() => {
@@ -1437,31 +1368,19 @@ fn run_picker_loop(
                                 0x53 => {
                                     prev_style = cfg.picker_style;
                                     cfg.picker_style = if shift {
-                                        cfg.picker_style.prev_normal()
+                                        cfg.picker_style.prev()
                                     } else {
-                                        cfg.picker_style.next_normal()
+                                        cfg.picker_style.next()
                                     };
                                     style_morph_start = Instant::now();
                                     cfg.save_diff(baseline_cfg);
                                     toast_text = format!("Style · {}", cfg.picker_style.name());
                                     toast_until = Instant::now() + Duration::from_millis(1200);
                                 }
-                                0x48 => {
-                                    prev_style = cfg.picker_style;
-                                    cfg.picker_style = if shift {
-                                        cfg.picker_style.prev_fullscreen()
-                                    } else {
-                                        cfg.picker_style.next_fullscreen()
-                                    };
-                                    style_morph_start = Instant::now();
-                                    cfg.save_diff(baseline_cfg);
-                                    toast_text = format!("Full-Screen · {}", cfg.picker_style.name());
-                                    toast_until = Instant::now() + Duration::from_millis(1200);
-                                }
                                 0x54 => {
                                     cfg.transition = if shift { cfg.transition.prev() } else { cfg.transition.next() };
                                     cfg.save_diff(baseline_cfg);
-                                    toast_text = format!("Shader · {}", cfg.transition.name());
+                                    toast_text = format!("Transition · {}", cfg.transition.name());
                                     toast_until = Instant::now() + Duration::from_millis(1200);
                                 }
                                 0x57 => {
@@ -1602,7 +1521,7 @@ fn run_picker_loop(
                 let ci = wrap_mod(target_index.round() as i32, count);
                 all_items[filtered_indices[ci]].accent
             } else {
-                [0.48, 0.64, 0.97, 1.0]
+                DEFAULT_ACCENT
             };
             let c_alpha = 1.0 - (-10.0 * dt).exp();
             for k in 0..3 {
@@ -1611,10 +1530,8 @@ fn run_picker_loop(
 
             drawn_slots.clear();
             if count > 0 {
-                let is_radial_transition =
-                    cfg.picker_style == PickerStyle::Radial || prev_style == PickerStyle::Radial;
                 let vis_count = visible_slot_count(cfg.picker_style, count).max(
-                    if morph_t < 0.99 && !is_radial_transition {
+                    if morph_t < 0.99 {
                         visible_slot_count(prev_style, count)
                     } else {
                         0
@@ -1634,40 +1551,29 @@ fn run_picker_loop(
 
                     let cur_pose = compute_style_pose(
                         cfg.picker_style,
-                        s,
                         offset,
-                        scroll_vel,
                         cx,
                         cy,
                         wf,
                         hf,
                         ui_scale,
-                        mouse_x,
-                        mouse_y,
                     );
-                    let mut pose = if morph_t < 0.999
-                        && prev_style != cfg.picker_style
-                        && !is_radial_transition
-                    {
+                    let mut pose = if morph_t < 0.999 && prev_style != cfg.picker_style {
                         let old_pose = compute_style_pose(
                             prev_style,
-                            s,
                             offset,
-                            scroll_vel,
                             cx,
                             cy,
                             wf,
                             hf,
                             ui_scale,
-                            mouse_x,
-                            mouse_y,
                         );
                         CardPose::lerp(old_pose, cur_pose, morph_t)
                     } else {
                         cur_pose
                     };
 
-                    if cfg.picker_style != PickerStyle::Radial && !pose.is_hero {
+                    if !pose.is_hero {
                         let hw = pose.w * pose.scale * 0.5;
                         let hh = pose.h * pose.scale * 0.5;
                         let dx = mouse_x - pose.x - (mouse_y - pose.y) * pose.skew_x;
@@ -1706,20 +1612,12 @@ fn run_picker_loop(
             ctx.VSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
             ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
 
-            let bg_dim = if cfg.picker_style == PickerStyle::Tunnel {
-                0.58
-            } else if cfg.picker_style == PickerStyle::Radial {
-                0.28
-            } else if cfg.picker_style.is_fullscreen() {
-                cfg.dim_opacity.clamp(0.18, 0.65)
-            } else {
-                0.0
-            };
-            if bg_dim > 0.005 || cfg.picker_style == PickerStyle::Tunnel {
+            let bg_dim = cfg.dim_opacity.clamp(0.18, 0.72);
+            if bg_dim > 0.005 {
                 let bg_cb = CardCB {
                     viewport_size: [wf, hf],
                     center_px: [cx, cy],
-                    half_size_px: [wf * 0.225, hf * 0.235],
+                    half_size_px: [wf * 0.5, hf * 0.5],
                     uv_scale: [1.0, 1.0],
                     rotation_rad: 0.0,
                     skew_x: 0.0,
@@ -1727,27 +1625,19 @@ fn run_picker_loop(
                     corner_rad_px: 0.0,
                     opacity: bg_dim * open_ease,
                     border_px: 0.0,
-                    glow_strength: 0.0,
-                    shape_kind: 0.0,
-                    border_color: [1.0, 1.0, 1.0, 1.0],
-                    wedge_pivot_px: [radial_pivot_x, radial_pivot_y],
-                    wedge_center_rad: 0.0,
-                    wedge_half_rad: 0.0,
-                    hub_radius_px: radial_hub_r,
-                    pass_mode: 1.0,
-                    velocity: 0.0,
                     depth_dim: 1.0,
-                    rgb_split: 0.0,
                     shadow_strength: 0.0,
-                    flip_v: 0.0,
-                    tunnel_mode: if cfg.picker_style == PickerStyle::Tunnel { 1.0 } else { 0.0 },
+                    border_color: [0.0; 4],
+                    pass_mode: 1.0,
+                    backdrop_dim: 0.0,
+                    pad0: 0.0,
+                    pad1: 0.0,
                 };
                 ctx.UpdateSubresource(&cb, 0, None, &bg_cb as *const _ as *const _, 0, 0);
                 ctx.PSSetShaderResources(0, Some(&[Some(dummy_srv.clone())]));
                 ctx.Draw(4, 0);
             }
 
-            let liquid_split = if cfg.picker_style == PickerStyle::Liquid { 1.0 } else { 0.0 };
             for ds in &drawn_slots {
                 let it = &all_items[ds.item_idx];
                 let p = ds.pose;
@@ -1756,55 +1646,23 @@ fn run_picker_loop(
                 let half_h = (p.h * final_scale * 0.5).max(8.0);
 
                 let (tex_srv, uv_sc) = if let Some(ref srv) = it.srv {
-                    let uv = if p.shape > 2.5 {
-                        uv_scale_uniform_to_fill(w, h, it.img_w, it.img_h)
-                    } else {
-                        uv_scale_uniform_to_fill((half_w * 2.0) as u32, (half_h * 2.0) as u32, it.img_w, it.img_h)
-                    };
+                    let uv = uv_scale_uniform_to_fill(
+                        (half_w * 2.0) as u32,
+                        (half_h * 2.0) as u32,
+                        it.img_w,
+                        it.img_h,
+                    );
                     (srv.clone(), uv)
                 } else {
                     (placeholder_srv.clone(), [1.0, 1.0])
                 };
 
-                let border_col = if cfg.picker_style == PickerStyle::Coverflow && p.is_hero {
-                    [cur_accent[0], cur_accent[1], cur_accent[2], 0.92]
-                } else if p.is_hero {
-                    [1.0, 1.0, 1.0, 0.90]
+                // Subtle dynamic accent (fallback #7AA2F7) ONLY on the hero card border. No glow.
+                let border_col = if p.is_hero {
+                    [cur_accent[0], cur_accent[1], cur_accent[2], 0.78]
                 } else {
-                    [1.0, 1.0, 1.0, 0.14]
+                    [0.149, 0.165, 0.196, 0.55]
                 };
-
-                if cfg.picker_style == PickerStyle::Coverflow {
-                    let refl_cb = CardCB {
-                        viewport_size: [wf, hf],
-                        center_px: [p.x, p.y + half_h * 2.0 + 4.0],
-                        half_size_px: [half_w, half_h],
-                        uv_scale: uv_sc,
-                        rotation_rad: 0.0,
-                        skew_x: 0.0,
-                        tilt_y: p.tilt_y,
-                        corner_rad_px: p.corner_rad,
-                        opacity: p.opacity * open_ease,
-                        border_px: 0.0,
-                        glow_strength: 0.0,
-                        shape_kind: 0.0,
-                        border_color: [0.0, 0.0, 0.0, 0.0],
-                        wedge_pivot_px: [0.0, 0.0],
-                        wedge_center_rad: 0.0,
-                        wedge_half_rad: 0.0,
-                        hub_radius_px: 0.0,
-                        pass_mode: 0.0,
-                        velocity: 0.0,
-                        depth_dim: p.depth_dim * 0.85,
-                        rgb_split: 0.0,
-                        shadow_strength: 0.0,
-                        flip_v: 1.0,
-                        tunnel_mode: 0.0,
-                    };
-                    ctx.UpdateSubresource(&cb, 0, None, &refl_cb as *const _ as *const _, 0, 0);
-                    ctx.PSSetShaderResources(0, Some(&[Some(tex_srv.clone())]));
-                    ctx.Draw(4, 0);
-                }
 
                 let card_cb = CardCB {
                     viewport_size: [wf, hf],
@@ -1817,61 +1675,16 @@ fn run_picker_loop(
                     corner_rad_px: p.corner_rad,
                     opacity: p.opacity * open_ease,
                     border_px: p.border_px,
-                    glow_strength: p.glow,
-                    shape_kind: p.shape,
-                    border_color: border_col,
-                    wedge_pivot_px: [radial_pivot_x, radial_pivot_y],
-                    wedge_center_rad: p.wedge_center,
-                    wedge_half_rad: p.wedge_half,
-                    hub_radius_px: radial_hub_r,
-                    pass_mode: 0.0,
-                    velocity: scroll_vel,
                     depth_dim: p.depth_dim,
-                    rgb_split: liquid_split,
-                    shadow_strength: if p.shape > 2.5 {
-                        0.0
-                    } else if p.is_hero {
-                        0.45
-                    } else {
-                        0.28
-                    },
-                    flip_v: 0.0,
-                    tunnel_mode: 0.0,
+                    shadow_strength: if p.is_hero { 0.42 } else { 0.24 },
+                    border_color: border_col,
+                    pass_mode: 0.0,
+                    backdrop_dim: 0.0,
+                    pad0: 0.0,
+                    pad1: 0.0,
                 };
                 ctx.UpdateSubresource(&cb, 0, None, &card_cb as *const _ as *const _, 0, 0);
                 ctx.PSSetShaderResources(0, Some(&[Some(tex_srv)]));
-                ctx.Draw(4, 0);
-            }
-
-            if cfg.picker_style == PickerStyle::Radial {
-                let hub_cb = CardCB {
-                    viewport_size: [wf, hf],
-                    center_px: [cx, cy],
-                    half_size_px: [wf * 0.5, hf * 0.5],
-                    uv_scale: [1.0, 1.0],
-                    rotation_rad: 0.0,
-                    skew_x: 0.0,
-                    tilt_y: 0.0,
-                    corner_rad_px: 0.0,
-                    opacity: open_ease,
-                    border_px: 0.0,
-                    glow_strength: 0.0,
-                    shape_kind: 0.0,
-                    border_color: [1.0, 1.0, 1.0, 1.0],
-                    wedge_pivot_px: [radial_pivot_x, radial_pivot_y],
-                    wedge_center_rad: 0.0,
-                    wedge_half_rad: 0.0,
-                    hub_radius_px: radial_hub_r,
-                    pass_mode: 2.0,
-                    velocity: 0.0,
-                    depth_dim: 1.0,
-                    rgb_split: 0.0,
-                    shadow_strength: 0.0,
-                    flip_v: 0.0,
-                    tunnel_mode: 0.0,
-                };
-                ctx.UpdateSubresource(&cb, 0, None, &hub_cb as *const _ as *const _, 0, 0);
-                ctx.PSSetShaderResources(0, Some(&[Some(dummy_srv.clone())]));
                 ctx.Draw(4, 0);
             }
 
@@ -1885,28 +1698,6 @@ fn run_picker_loop(
             brush_accent.SetColor(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.22 * open_ease });
 
             d2d_rt.BeginDraw();
-
-            if cfg.picker_style == PickerStyle::Radial && count > 0 {
-                let ci = wrap_mod(target_index.round() as i32, count);
-                let num_s = format!("{}", ci + 1);
-                let tot_s = format!("{count}");
-                let num_r = D2D_RECT_F {
-                    left: radial_pivot_x - radial_hub_r + 6.0,
-                    top: radial_pivot_y - 30.0,
-                    right: radial_pivot_x - 8.0,
-                    bottom: radial_pivot_y + 10.0,
-                };
-                let tot_r = D2D_RECT_F {
-                    left: radial_pivot_x - radial_hub_r + 6.0,
-                    top: radial_pivot_y + 8.0,
-                    right: radial_pivot_x - 8.0,
-                    bottom: radial_pivot_y + 32.0,
-                };
-                let num_w: Vec<u16> = num_s.encode_utf16().collect();
-                let tot_w: Vec<u16> = tot_s.encode_utf16().collect();
-                d2d_rt.DrawText(&num_w, &fmt_dial_big, &num_r, &brush_text, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
-                d2d_rt.DrawText(&tot_w, &fmt_hint, &tot_r, &brush_muted, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
-            }
 
             let caption = if let Some(ref dl) = download_status {
                 dl.clone()
@@ -1938,11 +1729,8 @@ fn run_picker_loop(
 
             let cap_top = match cfg.picker_style {
                 PickerStyle::Orbit => (cy + hf * 0.28 + 34.0).min(hf - 92.0),
-                PickerStyle::Cards | PickerStyle::Slant | PickerStyle::Liquid | PickerStyle::Strip => {
-                    (cy + hf * 0.19 + 34.0).min(hf - 92.0)
-                }
-                PickerStyle::Coverflow => (cy + hf * 0.21 + 36.0).min(hf - 92.0),
-                _ => hf - 90.0,
+                PickerStyle::Cards => (cy + hf * 0.19 + 34.0).min(hf - 92.0),
+                PickerStyle::Coverflow => (cy + hf * 0.23 + 34.0).min(hf - 92.0),
             };
 
             let cap_chars = caption.chars().count();
@@ -1983,7 +1771,7 @@ fn run_picker_loop(
                 ""
             };
             let hint_str = format!(
-                "← → browse  ·  Enter set  ·  T {}  ·  S {}  ·  H Fullscreen  ·  W {}{}  ·  V ★  ·  C Settings  ·  Esc",
+                "← → browse  ·  Enter set  ·  T {}  ·  S {}  ·  W {}{}  ·  V ★  ·  C Settings  ·  Esc",
                 cfg.transition.name(),
                 cfg.picker_style.name(),
                 src_lbl,
@@ -2095,41 +1883,72 @@ fn slot_to_rel_step(slot: usize) -> i32 {
 
 fn visible_slot_count(style: PickerStyle, count: usize) -> usize {
     let desired = match style {
-        PickerStyle::Strip => 5,
         PickerStyle::Orbit => 7,
-        PickerStyle::Fan | PickerStyle::Deck | PickerStyle::Flow | PickerStyle::Liquid | PickerStyle::Cascade => 9,
-        PickerStyle::Slant | PickerStyle::Cards | PickerStyle::Coverflow | PickerStyle::Tunnel | PickerStyle::Radial => 11,
-        PickerStyle::Spiral | PickerStyle::Fisheye => 15,
-        PickerStyle::Hexagons => 19,
+        PickerStyle::Cards => 9,
+        PickerStyle::Coverflow => 11,
     };
     POOL_SIZE.min(desired).min(count.max(1))
 }
 
-fn radial_wedge_edge_angle(u: f32) -> f32 {
-    let s = u.signum();
-    let a = u.abs();
-    std::f32::consts::PI + s * (0.64 * a.powf(0.76) + 0.14 * a)
-}
-
-#[allow(clippy::too_many_arguments)]
 fn compute_style_pose(
     style: PickerStyle,
-    slot_idx: usize,
     offset: f32,
-    scroll_vel: f32,
     cx: f32,
     cy: f32,
     stage_w: f32,
     stage_h: f32,
     s: f32,
-    mouse_x: f32,
-    mouse_y: f32,
 ) -> CardPose {
     let abs_off = offset.abs();
     let focus = (-(offset * offset) * 2.35).exp();
     let is_hero = abs_off < 0.48;
 
     match style {
+        PickerStyle::Coverflow => {
+            let hero_w = (stage_w * 0.145).clamp(185.0, 340.0);
+            let hero_h = (stage_h * 0.42).clamp(320.0, 560.0);
+            let step_x = hero_w * 0.78;
+            let scale = (1.0 - abs_off * 0.085).clamp(0.54, 1.0);
+            let op = (1.0 - (abs_off - 2.6).max(0.0) * 0.24).clamp(0.18, 1.0);
+            CardPose {
+                x: cx + offset * step_x,
+                y: cy,
+                w: hero_w,
+                h: hero_h,
+                scale,
+                rot: 0.0,
+                skew_x: -0.15,
+                tilt_y: 0.0,
+                corner_rad: 16.0 * s,
+                border_px: if is_hero { 1.8 } else { 0.8 },
+                opacity: op,
+                depth_dim: (0.42 + 0.58 * (-abs_off * 0.42).exp()).clamp(0.34, 1.0),
+                z: 220 - (abs_off * 30.0) as i32,
+                is_hero,
+            }
+        }
+        PickerStyle::Cards => {
+            let hero_w = (stage_w * 0.355).clamp(480.0, 920.0);
+            let slice_w = (stage_w * 0.056).clamp(76.0, 145.0);
+            let gap = 12.0 * s;
+            let h = (stage_h * 0.355).clamp(320.0, 520.0);
+            CardPose {
+                x: cx + offset * (slice_w + gap) + (hero_w - slice_w) * 0.5 * (offset * 1.75).tanh(),
+                y: cy,
+                w: slice_w + (hero_w - slice_w) * focus,
+                h,
+                scale: 1.0,
+                rot: 0.0,
+                skew_x: 0.0,
+                tilt_y: 0.0,
+                corner_rad: 16.0 * s,
+                border_px: if is_hero { 1.8 } else { 0.8 },
+                opacity: (1.0 - (abs_off - 3.5).max(0.0) * 0.35).clamp(0.25, 1.0),
+                depth_dim: (0.64 + 0.36 * focus).clamp(0.62, 1.0),
+                z: 200 - (abs_off * 20.0) as i32,
+                is_hero,
+            }
+        }
         PickerStyle::Orbit => {
             let hero_w = (stage_w * 0.178).clamp(240.0, 460.0);
             let hero_h = (stage_h * 0.54).clamp(420.0, 790.0);
@@ -2151,387 +1970,12 @@ fn compute_style_pose(
                 rot: 0.0,
                 skew_x: 0.0,
                 tilt_y: 0.0,
-                corner_rad: 0.0,
-                border_px: 0.0,
-                glow: 0.0,
+                corner_rad: 16.0 * s,
+                border_px: if is_hero { 1.8 } else { 0.0 },
                 opacity: op,
                 depth_dim: (0.48 + 0.52 * cos_t.powf(1.3)).clamp(0.45, 1.0),
                 z: 200 - (abs_off * 40.0) as i32,
-                shape: 0.0,
-                wedge_center: 0.0,
-                wedge_half: 0.0,
                 is_hero,
-            }
-        }
-        PickerStyle::Cards => {
-            let hero_w = (stage_w * 0.355).clamp(480.0, 920.0);
-            let slice_w = (stage_w * 0.056).clamp(76.0, 145.0);
-            let gap = 12.0 * s;
-            let h = (stage_h * 0.355).clamp(320.0, 520.0);
-            CardPose {
-                x: cx + offset * (slice_w + gap) + (hero_w - slice_w) * 0.5 * (offset * 1.75).tanh(),
-                y: cy,
-                w: slice_w + (hero_w - slice_w) * focus,
-                h,
-                scale: 1.0,
-                rot: 0.0,
-                skew_x: 0.0,
-                tilt_y: 0.0,
-                corner_rad: 12.0 * s,
-                border_px: if is_hero { 1.6 } else { 0.0 },
-                glow: 0.0,
-                opacity: (1.0 - (abs_off - 3.5).max(0.0) * 0.35).clamp(0.25, 1.0),
-                depth_dim: (0.64 + 0.36 * focus).clamp(0.62, 1.0),
-                z: 200 - (abs_off * 20.0) as i32,
-                shape: 0.0,
-                wedge_center: 0.0,
-                wedge_half: 0.0,
-                is_hero,
-            }
-        }
-        PickerStyle::Slant => {
-            let hero_w = (stage_w * 0.375).clamp(500.0, 960.0);
-            let slice_w = (stage_w * 0.068).clamp(90.0, 175.0);
-            let gap = 8.0 * s;
-            let h = (stage_h * 0.355).clamp(320.0, 520.0);
-            CardPose {
-                x: cx + offset * (slice_w + gap) + (hero_w - slice_w) * 0.5 * (offset * 1.75).tanh(),
-                y: cy,
-                w: slice_w + (hero_w - slice_w) * focus,
-                h,
-                scale: 1.0,
-                rot: 0.0,
-                skew_x: -0.32,
-                tilt_y: 0.0,
-                corner_rad: 0.0,
-                border_px: if is_hero { 1.6 } else { 0.0 },
-                glow: 0.0,
-                opacity: (1.0 - (abs_off - 3.8).max(0.0) * 0.35).clamp(0.28, 1.0),
-                depth_dim: (0.62 + 0.38 * focus).clamp(0.60, 1.0),
-                z: 200 - (abs_off * 20.0) as i32,
-                shape: 0.0,
-                wedge_center: 0.0,
-                wedge_half: 0.0,
-                is_hero,
-            }
-        }
-        PickerStyle::Coverflow => {
-            let sign = offset.signum();
-            let hero_w = (stage_w * 0.285).clamp(420.0, 740.0);
-            let hero_h = (stage_h * 0.295).clamp(260.0, 440.0);
-            CardPose {
-                x: cx + sign * (hero_w * 0.58 * abs_off.min(1.0) + (abs_off - 1.0).max(0.0) * (hero_w * 0.24)),
-                y: cy - 18.0 * s,
-                w: hero_w * (0.48 + 0.52 * focus),
-                h: hero_h,
-                scale: 0.80 + 0.20 * (-abs_off * 0.55).exp(),
-                rot: 0.0,
-                skew_x: 0.0,
-                tilt_y: -sign * (abs_off.min(1.2) * 1.05),
-                corner_rad: 10.0 * s,
-                border_px: if is_hero { 1.8 } else { 0.0 },
-                glow: if is_hero { 0.25 } else { 0.0 },
-                opacity: (1.0 - abs_off * 0.12).clamp(0.32, 1.0),
-                depth_dim: (0.55 + 0.45 * (-abs_off * 0.65).exp()).clamp(0.50, 1.0),
-                z: 220 - (abs_off * 30.0) as i32,
-                shape: 0.0,
-                wedge_center: 0.0,
-                wedge_half: 0.0,
-                is_hero,
-            }
-        }
-        PickerStyle::Liquid => {
-            let vel_bend = (scroll_vel * 0.022).clamp(-0.22, 0.22);
-            let hero_w = (stage_w * 0.39).clamp(500.0, 980.0);
-            let slice_w = (stage_w * 0.075).clamp(95.0, 190.0);
-            let h = (stage_h * 0.36).clamp(320.0, 520.0);
-            CardPose {
-                x: cx + offset * (slice_w + 18.0 * s) + (hero_w - slice_w) * 0.48 * (offset * 1.55).tanh(),
-                y: cy + (offset * 0.6).sin() * 14.0 * s,
-                w: slice_w + (hero_w - slice_w) * focus,
-                h: h * (0.86 + 0.14 * focus),
-                scale: 1.0,
-                rot: vel_bend * 8.0,
-                skew_x: -0.28 - vel_bend,
-                tilt_y: 0.0,
-                corner_rad: 14.0 * s,
-                border_px: if is_hero { 1.6 } else { 0.0 },
-                glow: 0.0,
-                opacity: (0.16 + 0.84 * (-abs_off * 0.62).exp()).clamp(0.14, 1.0),
-                depth_dim: (0.60 + 0.40 * focus).clamp(0.58, 1.0),
-                z: 200 - (abs_off * 25.0) as i32,
-                shape: 0.0,
-                wedge_center: 0.0,
-                wedge_half: 0.0,
-                is_hero,
-            }
-        }
-        PickerStyle::Radial => {
-            let a0 = radial_wedge_edge_angle(offset - 0.5);
-            let a1 = radial_wedge_edge_angle(offset + 0.5);
-            let center_ang = (a0 + a1) * 0.5;
-            let half_ang = ((a1 - a0) * 0.5).abs().max(0.02);
-            CardPose {
-                x: cx,
-                y: cy,
-                w: stage_w,
-                h: stage_h,
-                scale: 1.0,
-                rot: 0.0,
-                skew_x: 0.0,
-                tilt_y: 0.0,
-                corner_rad: 0.0,
-                border_px: 0.0,
-                glow: 0.0,
-                opacity: 1.0,
-                depth_dim: if is_hero { 1.0 } else { (0.76 - abs_off * 0.06).clamp(0.46, 0.80) },
-                z: 200 - (abs_off * 10.0) as i32,
-                shape: 3.0,
-                wedge_center: center_ang,
-                wedge_half: half_ang,
-                is_hero,
-            }
-        }
-        PickerStyle::Tunnel => {
-            let depth = abs_off;
-            let side = offset.signum();
-            let hero_w = stage_w * 0.45;
-            let hero_h = stage_h * 0.47;
-            if is_hero {
-                CardPose {
-                    x: cx + offset * 260.0 * s,
-                    y: cy,
-                    w: hero_w,
-                    h: hero_h,
-                    scale: 1.0 - depth * 0.18,
-                    rot: 0.0,
-                    skew_x: 0.0,
-                    tilt_y: -offset * 0.45,
-                    corner_rad: 12.0 * s,
-                    border_px: 2.0,
-                    glow: 0.35,
-                    opacity: 1.0,
-                    depth_dim: 1.0,
-                    z: 260,
-                    shape: 0.0,
-                    wedge_center: 0.0,
-                    wedge_half: 0.0,
-                    is_hero: true,
-                }
-            } else {
-                let persp = 0.72f32.powf((depth - 1.0).max(0.0));
-                CardPose {
-                    x: cx + side * (stage_w * 0.34 + (1.0 - persp) * 140.0 * s),
-                    y: cy - 12.0 * s,
-                    w: hero_w * 0.42 * persp,
-                    h: hero_h * 0.56 * persp,
-                    scale: 1.0,
-                    rot: 0.0,
-                    skew_x: 0.0,
-                    tilt_y: side * 1.35,
-                    corner_rad: 4.0 * s,
-                    border_px: 0.8,
-                    glow: 0.0,
-                    opacity: (0.85 - (depth - 1.0) * 0.18).clamp(0.18, 0.85),
-                    depth_dim: (0.72 * persp).clamp(0.32, 0.78),
-                    z: 220 - (depth * 30.0) as i32,
-                    shape: 0.0,
-                    wedge_center: 0.0,
-                    wedge_half: 0.0,
-                    is_hero: false,
-                }
-            }
-        }
-        PickerStyle::Fan => CardPose {
-            x: cx + offset * 175.0 * s,
-            y: cy + (offset * offset) * 20.0 * s - 16.0 * focus * s,
-            w: 330.0 * s,
-            h: 260.0 * s,
-            scale: 0.84 + 0.24 * focus,
-            rot: offset * 8.4,
-            skew_x: 0.0,
-            tilt_y: 0.0,
-            corner_rad: 12.0 * s,
-            border_px: if is_hero { 1.6 } else { 0.0 },
-            glow: 0.0,
-            opacity: (1.0 - abs_off * 0.12).clamp(0.35, 1.0),
-            depth_dim: (0.66 + 0.34 * focus).clamp(0.62, 1.0),
-            z: 200 - (abs_off * 20.0) as i32,
-            shape: 0.0,
-            wedge_center: 0.0,
-            wedge_half: 0.0,
-            is_hero,
-        },
-        PickerStyle::Strip => CardPose {
-            x: cx + offset * 465.0 * s,
-            y: cy,
-            w: 445.0 * s,
-            h: 262.0 * s,
-            scale: 0.84 + 0.24 * focus,
-            rot: 0.0,
-            skew_x: 0.0,
-            tilt_y: 0.0,
-            corner_rad: 12.0 * s,
-            border_px: if is_hero { 1.6 } else { 0.0 },
-            glow: 0.0,
-            opacity: (1.0 - abs_off * 0.24).clamp(0.32, 1.0),
-            depth_dim: (0.66 + 0.34 * focus).clamp(0.62, 1.0),
-            z: 200 - (abs_off * 20.0) as i32,
-            shape: 0.0,
-            wedge_center: 0.0,
-            wedge_half: 0.0,
-            is_hero,
-        },
-        PickerStyle::Deck => CardPose {
-            x: cx + offset * 108.0 * s,
-            y: cy + abs_off * 6.0 * s,
-            w: 470.0 * s,
-            h: 274.0 * s,
-            scale: (1.05 - abs_off * 0.11).max(0.55),
-            rot: 0.0,
-            skew_x: 0.0,
-            tilt_y: -offset.signum() * abs_off.min(1.0) * 0.45,
-            corner_rad: 12.0 * s,
-            border_px: if is_hero { 1.6 } else { 0.0 },
-            glow: 0.0,
-            opacity: (1.0 - abs_off * 0.18).clamp(0.24, 1.0),
-            depth_dim: (0.55 + 0.45 * (-abs_off * 0.7).exp()).clamp(0.50, 1.0),
-            z: 200 - (abs_off * 30.0) as i32,
-            shape: 0.0,
-            wedge_center: 0.0,
-            wedge_half: 0.0,
-            is_hero,
-        },
-        PickerStyle::Flow => CardPose {
-            x: cx + offset * 258.0 * s,
-            y: cy + (offset * 0.95).sin() * 62.0 * s - 12.0 * focus * s,
-            w: 382.0 * s,
-            h: 228.0 * s,
-            scale: 0.72 + 0.42 * focus,
-            rot: (offset * 0.95).cos() * 5.0 * abs_off.min(1.0),
-            skew_x: 0.0,
-            tilt_y: 0.0,
-            corner_rad: 12.0 * s,
-            border_px: if is_hero { 1.6 } else { 0.0 },
-            glow: 0.0,
-            opacity: (1.0 - abs_off * 0.16).clamp(0.28, 1.0),
-            depth_dim: (0.62 + 0.38 * focus).clamp(0.60, 1.0),
-            z: 200 - (abs_off * 20.0) as i32,
-            shape: 0.0,
-            wedge_center: 0.0,
-            wedge_half: 0.0,
-            is_hero,
-        },
-        PickerStyle::Cascade => CardPose {
-            x: cx + offset * 188.0 * s,
-            y: cy + offset * 52.0 * s,
-            w: 440.0 * s,
-            h: 254.0 * s,
-            scale: 0.66 + 0.44 * focus,
-            rot: 0.0,
-            skew_x: -0.14,
-            tilt_y: 0.0,
-            corner_rad: 10.0 * s,
-            border_px: if is_hero { 1.6 } else { 0.0 },
-            glow: 0.0,
-            opacity: (1.0 - abs_off * 0.17).clamp(0.24, 1.0),
-            depth_dim: (0.58 + 0.42 * focus).clamp(0.56, 1.0),
-            z: 200 - (abs_off * 25.0) as i32,
-            shape: 0.0,
-            wedge_center: 0.0,
-            wedge_half: 0.0,
-            is_hero,
-        },
-        PickerStyle::Hexagons => {
-            let (q, r) = HEX_COORDS[slot_idx.min(HEX_COORDS.len() - 1)];
-            let (qf, rf) = (q as f32, r as f32);
-            let hex_r = 84.0 * s;
-            let dist = (qf * qf + rf * rf + qf * rf).sqrt();
-            let px = cx + (qf + rf * 0.5) * (hex_r * 1.84);
-            let py = cy + rf * (hex_r * 1.60);
-            let md = ((mouse_x - px).hypot(mouse_y - py) / (220.0 * s)).min(2.5);
-            let hover_boost = 0.18 * (-(md * md) * 1.8).exp();
-            CardPose {
-                x: px,
-                y: py,
-                w: hex_r * 1.98,
-                h: hex_r * 1.98,
-                scale: if slot_idx == 0 { 1.15 } else { (1.0 - dist * 0.08 + hover_boost).max(0.76) },
-                rot: 0.0,
-                skew_x: 0.0,
-                tilt_y: 0.0,
-                corner_rad: 0.0,
-                border_px: if slot_idx == 0 { 2.0 } else { 0.8 },
-                glow: if slot_idx == 0 { 0.25 } else { 0.0 },
-                opacity: if slot_idx == 0 { 1.0 } else { (0.94 - dist * 0.16 + hover_boost).clamp(0.45, 1.0) },
-                depth_dim: if slot_idx == 0 { 1.0 } else { (0.86 - dist * 0.10 + hover_boost).clamp(0.65, 1.0) },
-                z: if slot_idx == 0 { 250 } else { 180 - (dist * 20.0) as i32 + (hover_boost * 80.0) as i32 },
-                shape: 1.0,
-                wedge_center: 0.0,
-                wedge_half: 0.0,
-                is_hero: slot_idx == 0,
-            }
-        }
-        PickerStyle::Spiral => {
-            let arm_t = abs_off;
-            let sign = if offset >= 0.0 { 1.0 } else { -1.0 };
-            let angle = arm_t * 0.88 + if sign < 0.0 { std::f32::consts::PI } else { 0.0 };
-            let radius = (arm_t * 78.0 + (1.0 - focus) * 115.0) * s;
-            let d = (148.0 + 112.0 * focus - arm_t * 7.5).clamp(80.0, 265.0) * s;
-            CardPose {
-                x: cx + angle.cos() * radius * 1.32,
-                y: cy + angle.sin() * radius * 0.78,
-                w: d,
-                h: d,
-                scale: 1.0 + 0.06 * focus,
-                rot: 0.0,
-                skew_x: 0.0,
-                tilt_y: 0.0,
-                corner_rad: 0.0,
-                border_px: if is_hero { 2.0 } else { 0.8 },
-                glow: if is_hero { 0.25 } else { 0.0 },
-                opacity: (1.0 - arm_t * 0.10).clamp(0.32, 1.0),
-                depth_dim: (0.64 + 0.36 * focus).clamp(0.60, 1.0),
-                z: 250 - (arm_t * 25.0) as i32,
-                shape: 2.0,
-                wedge_center: 0.0,
-                wedge_half: 0.0,
-                is_hero,
-            }
-        }
-        PickerStyle::Fisheye => {
-            let rel = slot_to_rel_step(slot_idx);
-            let grid_lin = rel + 7;
-            let col = ((grid_lin % 5) - 2) as f32;
-            let row = ((grid_lin / 5) - 1) as f32;
-            let base_w = 256.0 * s;
-            let base_h = 154.0 * s;
-            let gx = cx + col * (base_w + 18.0 * s);
-            let gy = cy + row * (base_h + 18.0 * s);
-            let focus_x = if mouse_x > 0.0 { mouse_x } else { cx };
-            let focus_y = if mouse_y > 0.0 { mouse_y } else { cy };
-            let mdist = (gx - focus_x).hypot(gy - focus_y) / (280.0 * s);
-            let mag = 1.0 + 0.34 * (-(mdist * mdist) * 1.1).exp();
-            let push = 1.0 + 0.055 * (-(mdist * mdist) * 0.5).exp();
-            CardPose {
-                x: cx + col * (base_w + 18.0 * s) * push,
-                y: cy + row * (base_h + 18.0 * s) * push,
-                w: base_w,
-                h: base_h,
-                scale: mag * if slot_idx == 0 { 1.05 } else { 0.94 },
-                rot: 0.0,
-                skew_x: 0.0,
-                tilt_y: 0.0,
-                corner_rad: 10.0 * s,
-                border_px: if slot_idx == 0 { 1.8 } else { 0.0 },
-                glow: 0.0,
-                opacity: if slot_idx == 0 { 1.0 } else { (0.72 + 0.28 * (-(mdist * mdist) * 0.8).exp()).clamp(0.55, 1.0) },
-                depth_dim: if slot_idx == 0 { 1.0 } else { (0.74 + 0.26 * (-(mdist * mdist) * 0.9).exp()).clamp(0.68, 1.0) },
-                z: if slot_idx == 0 { 250 } else { 150 + (mag * 60.0) as i32 },
-                shape: 0.0,
-                wedge_center: 0.0,
-                wedge_half: 0.0,
-                is_hero: slot_idx == 0,
             }
         }
     }
@@ -2663,20 +2107,13 @@ pub fn self_test_directcomposition() -> Result<[u8; 4], String> {
             corner_rad_px: 8.0,
             opacity: 1.0,
             border_px: 0.0,
-            glow_strength: 0.0,
-            shape_kind: 0.0,
-            border_color: [1.0, 1.0, 1.0, 1.0],
-            wedge_pivot_px: [0.0, 0.0],
-            wedge_center_rad: 0.0,
-            wedge_half_rad: 0.0,
-            hub_radius_px: 0.0,
-            pass_mode: 0.0,
-            velocity: 0.0,
             depth_dim: 1.0,
-            rgb_split: 0.0,
             shadow_strength: 0.0,
-            flip_v: 0.0,
-            tunnel_mode: 0.0,
+            border_color: [1.0, 1.0, 1.0, 1.0],
+            pass_mode: 0.0,
+            backdrop_dim: 0.0,
+            pad0: 0.0,
+            pad1: 0.0,
         };
         ctx.UpdateSubresource(&cb, 0, None, &card_cb as *const _ as *const _, 0, 0);
         ctx.PSSetShaderResources(0, Some(&[Some(test_srv.clone())]));

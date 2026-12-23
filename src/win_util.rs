@@ -621,15 +621,17 @@ pub fn prepare_wallpaper_for_windows(src: &Path) -> PathBuf {
     src.to_path_buf()
 }
 
+pub const DEFAULT_ACCENT: [f32; 4] = [0.478, 0.635, 0.969, 1.0]; // #7AA2F7
+
 pub fn extract_vibrant_accent(img: &RgbaImage) -> [f32; 4] {
     let (w, h) = (img.width as usize, img.height as usize);
     if w == 0 || h == 0 {
-        return [0.54, 0.71, 0.98, 1.0];
+        return DEFAULT_ACCENT;
     }
     let step_x = (w / 12).max(1);
     let step_y = (h / 8).max(1);
-    let mut best_score = -1.0f32;
-    let mut best = [137u8, 180, 250];
+    let mut best_score = 0.04f32; // Below threshold -> fall back cleanly to #7AA2F7
+    let mut best: Option<[u8; 3]> = None;
 
     let mut y = step_y / 2;
     while y < h {
@@ -648,12 +650,16 @@ pub fn extract_vibrant_accent(img: &RgbaImage) -> [f32; 4] {
             let score = sat * sat * lum_w;
             if score > best_score {
                 best_score = score;
-                best = [r, g, b];
+                best = Some([r, g, b]);
             }
             x += step_x;
         }
         y += step_y;
     }
+
+    let Some(best) = best else {
+        return DEFAULT_ACCENT;
+    };
 
     let max_c = best[0].max(best[1]).max(best[2]) as f32;
     let (mut rf, mut gf, mut bf) = (best[0] as f32, best[1] as f32, best[2] as f32);
