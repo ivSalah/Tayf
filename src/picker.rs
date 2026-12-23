@@ -9,10 +9,10 @@ use crate::wallhaven::{
     download_bytes, download_to_folder_with_progress, search_wallhaven, WallhavenEntry,
 };
 use crate::win_util::{
-    decode_image_bytes_wic, decode_image_file_wic, enum_monitors, extract_vibrant_accent,
-    get_wallpaper_for_monitor, init_dpi_and_com, list_local_wallpapers, load_or_build_cached_thumb,
-    monitor_at_cursor, prepare_wallpaper_for_windows, to_wide_null, trim_working_set,
-    DEFAULT_ACCENT, MonitorRect, RgbaImage,
+    blur_wallpaper_for_backdrop, decode_image_bytes_wic, decode_image_file_wic, enum_monitors,
+    extract_vibrant_accent, get_wallpaper_for_monitor, init_dpi_and_com, list_local_wallpapers,
+    load_or_build_cached_thumb, monitor_at_cursor, prepare_wallpaper_for_windows, to_wide_null,
+    trim_working_set, window_dpi_scale, DEFAULT_ACCENT, MonitorRect, RgbaImage,
 };
 use rayon::prelude::*;
 use std::path::PathBuf;
@@ -23,11 +23,11 @@ use std::time::{Duration, Instant};
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Factory, ID2D1RenderTarget, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
@@ -43,10 +43,12 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::DirectComposition::{DCompositionCreateDevice, IDCompositionDevice};
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
-    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_LIGHT, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -56,6 +58,7 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW,
@@ -65,6 +68,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETCURSOR, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
+
+// Calm design palette tokens
+const RGB_SURFACE: (f32, f32, f32) = (23.0 / 255.0, 25.0 / 255.0, 30.0 / 255.0);  // #17191E
+const RGB_BORDER: (f32, f32, f32) = (38.0 / 255.0, 42.0 / 255.0, 50.0 / 255.0);   // #262A32
+const RGB_TEXT: (f32, f32, f32) = (236.0 / 255.0, 238.0 / 255.0, 242.0 / 255.0);  // #ECEEF2
+const RGB_MUTED: (f32, f32, f32) = (154.0 / 255.0, 161.0 / 255.0, 173.0 / 255.0); // #9AA1AD
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -154,6 +163,7 @@ enum SourceMsg {
     Error {
         gen_id: u64,
         message: String,
+        missing_folder: bool,
     },
 }
 
@@ -180,7 +190,15 @@ enum LoadState {
     Loading,
     Ready,
     Empty,
-    Error(String),
+    Error { message: String, missing_folder: bool },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StateAction {
+    OpenSettings,
+    Retry,
+    ClearSearch,
+    SwitchSource,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -230,7 +248,6 @@ struct DrawnSlot {
 }
 
 const POOL_SIZE: usize = 11;
-
 const WH_SORTS: [&str; 4] = ["toplist", "hot", "views", "random"];
 
 enum PickerEvent {
@@ -268,6 +285,68 @@ static PICKER_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub fn is_picker_active() -> bool {
     PICKER_ACTIVE.load(Ordering::Acquire)
+}
+
+fn rect_contains(r: D2D_RECT_F, x: f32, y: f32) -> bool {
+    x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+}
+
+fn format_clock_header() -> (String, String, String) {
+    let st = unsafe { GetLocalTime() };
+    let day = match st.wDayOfWeek {
+        0 => "S U N D A Y",
+        1 => "M O N D A Y",
+        2 => "T U E S D A Y",
+        3 => "W E D N E S D A Y",
+        4 => "T H U R S D A Y",
+        5 => "F R I D A Y",
+        _ => "S A T U R D A Y",
+    };
+    let month = match st.wMonth {
+        1 => "JAN",
+        2 => "FEB",
+        3 => "MAR",
+        4 => "APR",
+        5 => "MAY",
+        6 => "JUN",
+        7 => "JUL",
+        8 => "AUG",
+        9 => "SEP",
+        10 => "OCT",
+        11 => "NOV",
+        _ => "DEC",
+    };
+    let date = format!("{:02} {} {}", st.wDay, month, st.wYear);
+    let (h12, ampm) = match st.wHour {
+        0 => (12, "AM"),
+        1..=11 => (st.wHour, "AM"),
+        12 => (12, "PM"),
+        _ => (st.wHour - 12, "PM"),
+    };
+    let time = format!("·  {:02}:{:02} {}  ·", h12, st.wMinute, ampm);
+    (day.to_string(), date, time)
+}
+
+unsafe fn create_text_layout(
+    dwrite: &IDWriteFactory,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+    max_w: f32,
+    max_h: f32,
+    wrap: bool,
+) -> Option<(IDWriteTextLayout, DWRITE_TEXT_METRICS)> {
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let layout = dwrite
+        .CreateTextLayout(&wide, fmt, max_w.max(1.0), max_h.max(1.0))
+        .ok()?;
+    let _ = layout.SetWordWrapping(if wrap {
+        DWRITE_WORD_WRAPPING_WRAP
+    } else {
+        DWRITE_WORD_WRAPPING_NO_WRAP
+    });
+    let mut metrics = DWRITE_TEXT_METRICS::default();
+    layout.GetMetrics(&mut metrics).ok()?;
+    Some((layout, metrics))
 }
 
 unsafe extern "system" fn picker_wndproc(
@@ -401,7 +480,8 @@ fn spawn_local_scan(folder: String, gen_id: u64, tx: Sender<SourceMsg>) {
         if folder.trim().is_empty() || !p.exists() {
             let _ = tx.send(SourceMsg::Error {
                 gen_id,
-                message: "Wallpaper folder does not exist. Press C to choose a folder.".into(),
+                message: "Your wallpaper folder could not be found.".into(),
+                missing_folder: true,
             });
             return;
         }
@@ -503,7 +583,11 @@ fn spawn_wallhaven_loader(
             }
             Err(message) => {
                 if active_gen.load(Ordering::Acquire) == gen_id {
-                    let _ = tx.send(SourceMsg::Error { gen_id, message });
+                    let _ = tx.send(SourceMsg::Error {
+                        gen_id,
+                        message,
+                        missing_folder: false,
+                    });
                 }
             }
         }
@@ -527,19 +611,38 @@ fn run_picker_loop(
         .unwrap_or(1920)
         .clamp(1280, 3840);
 
-    // Pre-decode current monitor wallpaper(s) in background on open.
+    // Pre-decode current monitor wallpaper(s) in background AND generate the cached blurred
+    // backdrop image ONCE from the active monitor's current wallpaper (zero per-frame blur cost).
     let predecoded_old_slot: Arc<Mutex<Option<PredecodedOldMonitors>>> = Arc::new(Mutex::new(None));
+    let (blur_tx, blur_rx) = mpsc::channel::<RgbaImage>();
     {
         let slot = predecoded_old_slot.clone();
         let mon_rects: Vec<RECT> = all_monitors.iter().map(|m| m.bounds).collect();
+        let active_bounds = mon.bounds;
+        let want_blur = cfg.background_blur;
         std::thread::spawn(move || {
             init_dpi_and_com();
             let mut decoded = Vec::with_capacity(mon_rects.len());
+            let mut sent_blur = false;
             for r in mon_rects {
                 if let Some(p) = get_wallpaper_for_monitor(r) {
                     if let Some(img) = decode_image_file_wic(&p, max_mon_w) {
+                        if want_blur
+                            && !sent_blur
+                            && r.left == active_bounds.left
+                            && r.top == active_bounds.top
+                        {
+                            let blurred = blur_wallpaper_for_backdrop(&img);
+                            let _ = blur_tx.send(blurred);
+                            sent_blur = true;
+                        }
                         decoded.push((r, img));
                     }
+                }
+            }
+            if want_blur && !sent_blur {
+                if let Some((_, first_img)) = decoded.first() {
+                    let _ = blur_tx.send(blur_wallpaper_for_backdrop(first_img));
                 }
             }
             if let Ok(mut guard) = slot.lock() {
@@ -554,7 +657,6 @@ fn run_picker_loop(
     let Some((dev, ctx, factory)) = create_d3d11_device() else {
         return PickerExitAction::None;
     };
-
     let Ok(shaders) = get_shader_bytecodes() else {
         return PickerExitAction::None;
     };
@@ -632,7 +734,7 @@ fn run_picker_loop(
             return PickerExitAction::None;
         };
 
-        // Calm placeholder texture (#17191E) rendered while a card's thumbnail is decoding.
+        // Calm #17191E placeholder surface while individual thumbnails stream in.
         let placeholder_img = RgbaImage {
             width: 1,
             height: 1,
@@ -673,6 +775,11 @@ fn run_picker_loop(
         ) else {
             return PickerExitAction::None;
         };
+
+        // True per-monitor DPI scaling.
+        let dpi = window_dpi_scale(hwnd);
+        let radius_card = 16.0 * dpi;
+        let radius_ctrl = 10.0 * dpi;
 
         let shared = Arc::new(SharedEvents {
             queue: Mutex::new(Vec::new()),
@@ -758,12 +865,20 @@ fn run_picker_loop(
             return PickerExitAction::None;
         };
 
-        let (Ok(brush_pill), Ok(brush_hint_pill), Ok(brush_text), Ok(brush_muted), Ok(brush_accent)) = (
-            d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.04, g: 0.045, b: 0.068, a: 0.80 }, None),
-            d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.04, g: 0.045, b: 0.068, a: 0.68 }, None),
-            d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.96, g: 0.97, b: 1.0, a: 0.96 }, None),
-            d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.72, g: 0.76, b: 0.84, a: 0.88 }, None),
-            d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.24 }, None),
+        let (
+            Ok(brush_surface),
+            Ok(brush_border),
+            Ok(brush_text),
+            Ok(brush_muted),
+            Ok(brush_accent),
+            Ok(brush_accent_fill),
+        ) = (
+            d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: RGB_SURFACE.0, g: RGB_SURFACE.1, b: RGB_SURFACE.2, a: 0.88 }, None),
+            d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: RGB_BORDER.0, g: RGB_BORDER.1, b: RGB_BORDER.2, a: 0.95 }, None),
+            d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: RGB_TEXT.0, g: RGB_TEXT.1, b: RGB_TEXT.2, a: 0.98 }, None),
+            d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: RGB_MUTED.0, g: RGB_MUTED.1, b: RGB_MUTED.2, a: 0.90 }, None),
+            d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: DEFAULT_ACCENT[0], g: DEFAULT_ACCENT[1], b: DEFAULT_ACCENT[2], a: 0.90 }, None),
+            d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: DEFAULT_ACCENT[0], g: DEFAULT_ACCENT[1], b: DEFAULT_ACCENT[2], a: 0.20 }, None),
         ) else {
             let _ = DestroyWindow(hwnd);
             return PickerExitAction::None;
@@ -774,15 +889,51 @@ fn run_picker_loop(
             let _ = DestroyWindow(hwnd);
             return PickerExitAction::None;
         };
-        let font_name = to_wide_null("Segoe UI");
+        let font_segoe = to_wide_null("Segoe UI");
+        let font_light = to_wide_null("Segoe UI Light");
         let locale = to_wide_null("");
-        let Ok(fmt_title): Result<IDWriteTextFormat, _> = dwrite.CreateTextFormat(
-            PCWSTR(font_name.as_ptr()),
+
+        let wf = w as f32;
+        let hf = h as f32;
+        let day_px = (34.0 * dpi).min(hf * 0.044);
+
+        let Ok(fmt_day): Result<IDWriteTextFormat, _> = dwrite.CreateTextFormat(
+            PCWSTR(font_light.as_ptr()),
             None,
-            DWRITE_FONT_WEIGHT_BOLD,
+            DWRITE_FONT_WEIGHT_LIGHT,
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
-            14.5,
+            day_px,
+            PCWSTR(locale.as_ptr()),
+        ) else {
+            let _ = DestroyWindow(hwnd);
+            return PickerExitAction::None;
+        };
+        let _ = fmt_day.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        let _ = fmt_day.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        let Ok(fmt_date): Result<IDWriteTextFormat, _> = dwrite.CreateTextFormat(
+            PCWSTR(font_segoe.as_ptr()),
+            None,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            11.5 * dpi,
+            PCWSTR(locale.as_ptr()),
+        ) else {
+            let _ = DestroyWindow(hwnd);
+            return PickerExitAction::None;
+        };
+        let _ = fmt_date.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        let _ = fmt_date.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        let Ok(fmt_title): Result<IDWriteTextFormat, _> = dwrite.CreateTextFormat(
+            PCWSTR(font_segoe.as_ptr()),
+            None,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            14.5 * dpi,
             PCWSTR(locale.as_ptr()),
         ) else {
             let _ = DestroyWindow(hwnd);
@@ -791,13 +942,43 @@ fn run_picker_loop(
         let _ = fmt_title.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         let _ = fmt_title.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
+        let Ok(fmt_body): Result<IDWriteTextFormat, _> = dwrite.CreateTextFormat(
+            PCWSTR(font_segoe.as_ptr()),
+            None,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            13.0 * dpi,
+            PCWSTR(locale.as_ptr()),
+        ) else {
+            let _ = DestroyWindow(hwnd);
+            return PickerExitAction::None;
+        };
+        let _ = fmt_body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        let _ = fmt_body.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        let Ok(fmt_search): Result<IDWriteTextFormat, _> = dwrite.CreateTextFormat(
+            PCWSTR(font_segoe.as_ptr()),
+            None,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            13.0 * dpi,
+            PCWSTR(locale.as_ptr()),
+        ) else {
+            let _ = DestroyWindow(hwnd);
+            return PickerExitAction::None;
+        };
+        let _ = fmt_search.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        let _ = fmt_search.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
         let Ok(fmt_hint): Result<IDWriteTextFormat, _> = dwrite.CreateTextFormat(
-            PCWSTR(font_name.as_ptr()),
+            PCWSTR(font_segoe.as_ptr()),
             None,
             DWRITE_FONT_WEIGHT_MEDIUM,
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
-            12.0,
+            11.5 * dpi,
             PCWSTR(locale.as_ptr()),
         ) else {
             let _ = DestroyWindow(hwnd);
@@ -810,7 +991,7 @@ fn run_picker_loop(
         let _ = SetForegroundWindow(hwnd);
         SetCursor(arrow);
 
-        // Source channel + on-demand local thumbnail decoder pool (streaming, no 250 cap!)
+        // Source channel + windowed streaming thumbnail workers
         let source_gen = Arc::new(AtomicU64::new(1));
         let (src_tx, src_rx) = mpsc::channel::<SourceMsg>();
         let (thumb_job_tx, thumb_res_rx) = spawn_local_thumb_workers(source_gen.clone());
@@ -833,13 +1014,14 @@ fn run_picker_loop(
         let mut active_gen = start_source_load(cfg, None, &source_gen, &src_tx);
         let mut load_state = LoadState::Loading;
 
+        let mut blurred_backdrop: Option<(ID3D11ShaderResourceView, u32, u32)> = None;
+
         let mut all_items: Vec<PickerItem> = Vec::new();
         let mut filtered_indices: Vec<usize> = Vec::new();
         let mut favorites_only = false;
         let mut is_searching = false;
         let mut search_query = String::new();
 
-        // In-picker Wallhaven download progress & failure state (never hides picker until ready!)
         let mut download_rx: Option<Receiver<DownloadMsg>> = None;
         let mut download_status: Option<String> = None;
 
@@ -865,14 +1047,86 @@ fn run_picker_loop(
         let mut last_focus_idx: Option<usize> = None;
 
         let mut drawn_slots: Vec<DrawnSlot> = Vec::with_capacity(POOL_SIZE);
+        let mut state_btn_hit: Option<(D2D_RECT_F, StateAction)> = None;
 
         let open_time = Instant::now();
         let mut last_frame = Instant::now();
+        let mut last_clock_poll = Instant::now() - Duration::from_secs(2);
+        let mut clock_header = format_clock_header();
+
         let mut chosen_local: Option<PathBuf> = None;
         let mut chosen_random = false;
         let mut chosen_settings = false;
         let mut running = true;
         let mut msg = MSG::default();
+
+        // Compute static responsive chrome rects scaled by DPI.
+        let cx = wf * 0.5;
+        let header_top = (hf * 0.052).clamp(24.0 * dpi, 76.0 * dpi);
+        let day_rect = D2D_RECT_F {
+            left: cx - 320.0 * dpi,
+            top: header_top,
+            right: cx + 320.0 * dpi,
+            bottom: header_top + day_px * 1.28,
+        };
+        let date_rect = D2D_RECT_F {
+            left: cx - 180.0 * dpi,
+            top: day_rect.bottom + 2.0 * dpi,
+            right: cx + 180.0 * dpi,
+            bottom: day_rect.bottom + 20.0 * dpi,
+        };
+        let time_rect = D2D_RECT_F {
+            left: cx - 180.0 * dpi,
+            top: date_rect.bottom,
+            right: cx + 180.0 * dpi,
+            bottom: date_rect.bottom + 18.0 * dpi,
+        };
+
+        let search_w = (320.0 * dpi).min(wf * 0.44);
+        let search_h = 38.0 * dpi;
+        let search_rect = D2D_RECT_F {
+            left: cx - search_w * 0.5,
+            top: time_rect.bottom + 14.0 * dpi,
+            right: cx + search_w * 0.5,
+            bottom: time_rect.bottom + 14.0 * dpi + search_h,
+        };
+
+        // Top-right clickable Local / Wallhaven segmented toggle
+        let seg_h = 38.0 * dpi;
+        let seg_local_w = 78.0 * dpi;
+        let seg_wh_w = 104.0 * dpi;
+        let seg_pad = 3.0 * dpi;
+        let seg_total_w = seg_local_w + seg_wh_w + seg_pad * 2.0;
+        let seg_right = wf - 28.0 * dpi;
+        let seg_top = 24.0 * dpi;
+        let seg_outer = D2D_RECT_F {
+            left: seg_right - seg_total_w,
+            top: seg_top,
+            right: seg_right,
+            bottom: seg_top + seg_h,
+        };
+        let seg_local_rect = D2D_RECT_F {
+            left: seg_outer.left + seg_pad,
+            top: seg_outer.top + seg_pad,
+            right: seg_outer.left + seg_pad + seg_local_w,
+            bottom: seg_outer.bottom - seg_pad,
+        };
+        let seg_wh_rect = D2D_RECT_F {
+            left: seg_local_rect.right,
+            top: seg_outer.top + seg_pad,
+            right: seg_outer.right - seg_pad,
+            bottom: seg_outer.bottom - seg_pad,
+        };
+
+        // Quiet bottom metadata + keycap hint bar
+        let bottom_meta_top = hf - 82.0 * dpi;
+        let bottom_hints_top = hf - 42.0 * dpi;
+
+        // Vertical stage region strictly between search box and bottom metadata (never overlaps!)
+        let stage_top = search_rect.bottom + 18.0 * dpi;
+        let stage_bottom = bottom_meta_top - 18.0 * dpi;
+        let stage_avail_h = (stage_bottom - stage_top).max(200.0);
+        let cy = (stage_top + stage_bottom) * 0.5;
 
         let rebuild_filter = |all: &[PickerItem],
                               cfg: &AppConfig,
@@ -880,12 +1134,12 @@ fn run_picker_loop(
                               query: &str,
                               out: &mut Vec<usize>| {
             out.clear();
-            let q = query.trim().to_ascii_lowercase();
+            let q = query.trim().to_lowercase();
             for (i, item) in all.iter().enumerate() {
                 if !item.is_online && fav_only && !cfg.is_favorite(&item.full_path.to_string_lossy()) {
                     continue;
                 }
-                if !q.is_empty() && !item.is_online && !item.name.to_ascii_lowercase().contains(&q) {
+                if !q.is_empty() && !item.is_online && !item.name.to_lowercase().contains(&q) {
                     continue;
                 }
                 out.push(i);
@@ -915,12 +1169,6 @@ fn run_picker_loop(
             });
         };
 
-        let wf = w as f32;
-        let hf = h as f32;
-        let cx = wf * 0.5;
-        let cy = hf * 0.48;
-        let ui_scale = (wf / 1920.0).clamp(0.78, 1.32);
-
         let hit_test_slot = |slots: &[DrawnSlot], mx: f32, my: f32| -> Option<usize> {
             let mut best: Option<(usize, i32)> = None;
             for (i, s) in slots.iter().enumerate() {
@@ -945,6 +1193,21 @@ fn run_picker_loop(
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+
+            // Refresh clock header once per second.
+            if last_clock_poll.elapsed() >= Duration::from_secs(1) {
+                clock_header = format_clock_header();
+                last_clock_poll = Instant::now();
+            }
+
+            // Upload cached blurred wallpaper backdrop once when ready (zero per-frame blur cost).
+            if cfg.background_blur && blurred_backdrop.is_none() {
+                if let Ok(blurred_img) = blur_rx.try_recv() {
+                    if let Some(srv) = create_texture_srv(&dev, &blurred_img) {
+                        blurred_backdrop = Some((srv, blurred_img.width, blurred_img.height));
+                    }
+                }
             }
 
             // 1. Poll active Wallhaven full-image download progress / completion / errors.
@@ -1066,16 +1329,16 @@ fn run_picker_loop(
                             }
                         }
                     }
-                    SourceMsg::Error { gen_id, message } if gen_id == active_gen => {
+                    SourceMsg::Error { gen_id, message, missing_folder } if gen_id == active_gen => {
                         all_items.clear();
                         filtered_indices.clear();
-                        load_state = LoadState::Error(message);
+                        load_state = LoadState::Error { message, missing_folder };
                     }
                     _ => {}
                 }
             }
 
-            // 3. Stream decoded local thumbnails as they finish (up to 6 uploads per frame).
+            // 3. Stream decoded local thumbnails as they finish (up to 6 GPU uploads per frame).
             for _ in 0..6 {
                 match thumb_res_rx.try_recv() {
                     Ok(res) if res.gen_id == active_gen => {
@@ -1104,7 +1367,7 @@ fn run_picker_loop(
                 }
             }
 
-            // 4. Windowed on-demand local thumbnail scheduling + VRAM eviction for large folders!
+            // 4. Windowed on-demand local thumbnail scheduling + VRAM eviction for large folders.
             if cfg.source_mode == SourceMode::Local && !filtered_indices.is_empty() {
                 let count = filtered_indices.len();
                 let center = wrap_mod(target_index.round() as i32, count);
@@ -1138,7 +1401,6 @@ fn run_picker_loop(
                     }
                 }
 
-                // Evict far GPU SRVs when folder is large (>120 images) to keep VRAM bounded.
                 if count > 120 {
                     for (pos, &item_idx) in filtered_indices.iter().enumerate() {
                         if all_items[item_idx].srv.is_some() {
@@ -1193,6 +1455,9 @@ fn run_picker_loop(
                 }
             }
 
+            // Helper closure for switching source cleanly.
+            let mut switch_source_to: Option<SourceMode> = None;
+
             let events: Vec<PickerEvent> = {
                 let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
                 std::mem::take(&mut *q)
@@ -1211,10 +1476,10 @@ fn run_picker_loop(
                                 drag_moved = true;
                             }
                             if drag_moved {
-                                let delta_idx = -dx / 185.0;
+                                let delta_idx = -dx / (175.0 * dpi);
                                 target_index += delta_idx;
                                 smooth_index += delta_idx;
-                                scroll_vel = (delta_idx * 42.0).clamp(-16.0, 16.0);
+                                scroll_vel = (delta_idx * 38.0).clamp(-14.0, 14.0);
                             }
                             drag_last_x = mx;
                         }
@@ -1222,18 +1487,63 @@ fn run_picker_loop(
                     PickerEvent::MouseDown(mx, my) => {
                         mouse_x = mx;
                         mouse_y = my;
-                        drag_active = true;
-                        drag_moved = false;
-                        drag_start_x = mx;
-                        drag_last_x = mx;
+                        if !rect_contains(search_rect, mx, my)
+                            && !rect_contains(seg_outer, mx, my)
+                            && state_btn_hit.map(|(r, _)| !rect_contains(r, mx, my)).unwrap_or(true)
+                        {
+                            drag_active = true;
+                            drag_moved = false;
+                            drag_start_x = mx;
+                            drag_last_x = mx;
+                        }
                     }
                     PickerEvent::MouseUp(mx, my) => {
                         let was_drag = drag_moved;
                         drag_active = false;
                         drag_moved = false;
                         if was_drag {
-                            target_index = (target_index + scroll_vel * 0.05).round();
+                            target_index = (target_index + scroll_vel * 0.04).round();
+                        } else if rect_contains(search_rect, mx, my) {
+                            is_searching = true;
+                        } else if rect_contains(seg_local_rect, mx, my) {
+                            is_searching = false;
+                            if cfg.source_mode != SourceMode::Local {
+                                switch_source_to = Some(SourceMode::Local);
+                            }
+                        } else if rect_contains(seg_wh_rect, mx, my) {
+                            is_searching = false;
+                            if cfg.source_mode != SourceMode::Wallhaven {
+                                switch_source_to = Some(SourceMode::Wallhaven);
+                            }
+                        } else if let Some((btn_r, act)) = state_btn_hit {
+                            if rect_contains(btn_r, mx, my) {
+                                match act {
+                                    StateAction::OpenSettings => {
+                                        chosen_settings = true;
+                                        running = false;
+                                    }
+                                    StateAction::Retry => {
+                                        load_state = LoadState::Loading;
+                                        active_gen = start_source_load(cfg, None, &source_gen, &src_tx);
+                                    }
+                                    StateAction::ClearSearch => {
+                                        is_searching = false;
+                                        search_query.clear();
+                                        rebuild_filter(&all_items, cfg, favorites_only, "", &mut filtered_indices);
+                                    }
+                                    StateAction::SwitchSource => {
+                                        let next = match cfg.source_mode {
+                                            SourceMode::Local => SourceMode::Wallhaven,
+                                            SourceMode::Wallhaven => SourceMode::Local,
+                                        };
+                                        switch_source_to = Some(next);
+                                    }
+                                }
+                            } else if download_rx.is_none() {
+                                running = false;
+                            }
                         } else if let Some(slot_i) = hit_test_slot(&drawn_slots, mx, my) {
+                            is_searching = false;
                             let ds = &drawn_slots[slot_i];
                             if ds.pose.is_hero {
                                 if download_rx.is_none() {
@@ -1255,6 +1565,8 @@ fn run_picker_loop(
                                 let base_anchor = (smooth_index + 0.5).floor();
                                 target_index = base_anchor + ds.rel_step as f32;
                             }
+                        } else if is_searching {
+                            is_searching = false;
                         } else if download_rx.is_none() {
                             running = false;
                         }
@@ -1283,208 +1595,228 @@ fn run_picker_loop(
                         if !filtered_indices.is_empty() {
                             let notches = -(delta as f32 / 120.0);
                             target_index = (target_index + notches).round();
-                            scroll_vel += notches * 4.0;
                         }
                     }
-                    PickerEvent::KeyDown(vk, shift) => {
-                        match vk {
-                            0x1B => {
-                                if is_searching {
-                                    is_searching = false;
-                                    search_query.clear();
-                                    rebuild_filter(&all_items, cfg, favorites_only, "", &mut filtered_indices);
-                                } else {
-                                    running = false;
-                                }
+                    PickerEvent::KeyDown(vk, shift) => match vk {
+                        0x1B => {
+                            if is_searching || !search_query.is_empty() {
+                                is_searching = false;
+                                search_query.clear();
+                                rebuild_filter(&all_items, cfg, favorites_only, "", &mut filtered_indices);
+                            } else {
+                                running = false;
                             }
-                            0x0D | 0x20 if !is_searching || vk == 0x0D => {
-                                if is_searching && cfg.source_mode == SourceMode::Wallhaven && !search_query.trim().is_empty() {
-                                    let q = search_query.trim().to_string();
-                                    cfg.wallhaven_query = q.clone();
-                                    cfg.save_diff(baseline_cfg);
-                                    is_searching = false;
-                                    search_query.clear();
-                                    all_items.clear();
-                                    filtered_indices.clear();
-                                    target_index = 0.0;
-                                    smooth_index = 0.0;
-                                    scroll_vel = 0.0;
-                                    load_state = LoadState::Loading;
-                                    active_gen = start_source_load(cfg, Some(q.clone()), &source_gen, &src_tx);
-                                    toast_text = format!("Wallhaven · \"{q}\"");
-                                    toast_until = Instant::now() + Duration::from_millis(1400);
-                                } else if !filtered_indices.is_empty() && download_rx.is_none() {
-                                    let ci = wrap_mod(target_index.round() as i32, filtered_indices.len());
-                                    let it = &all_items[filtered_indices[ci]];
-                                    if it.is_online {
-                                        begin_online_download(
-                                            it.wh_id.clone(),
-                                            it.wh_full_url.clone(),
-                                            cfg.wallhaven_download_folder.clone(),
-                                            &mut download_rx,
-                                            &mut download_status,
-                                        );
-                                    } else {
-                                        chosen_local = Some(it.full_path.clone());
-                                        running = false;
-                                    }
-                                }
-                            }
-                            0x08 if is_searching => {
-                                if search_query.pop().is_none() {
-                                    is_searching = false;
-                                }
-                                rebuild_filter(&all_items, cfg, favorites_only, &search_query, &mut filtered_indices);
+                        }
+                        0x0D | 0x20 if !is_searching || vk == 0x0D => {
+                            if is_searching
+                                && cfg.source_mode == SourceMode::Wallhaven
+                                && !search_query.trim().is_empty()
+                            {
+                                let q = search_query.trim().to_string();
+                                cfg.wallhaven_query = q.clone();
+                                cfg.save_diff(baseline_cfg);
+                                is_searching = false;
+                                all_items.clear();
+                                filtered_indices.clear();
                                 target_index = 0.0;
                                 smooth_index = 0.0;
-                            }
-                            0x27 | 0x28 | 0x44 if !is_searching || vk != 0x44 => {
-                                if !filtered_indices.is_empty() {
-                                    target_index = target_index.round() + 1.0;
-                                    scroll_vel += 2.6;
-                                }
-                            }
-                            0x25 | 0x26 | 0x41 if !is_searching || vk != 0x41 => {
-                                if !filtered_indices.is_empty() {
-                                    target_index = target_index.round() - 1.0;
-                                    scroll_vel -= 2.6;
-                                }
-                            }
-                            0x21 if !filtered_indices.is_empty() => {
-                                target_index = target_index.round() - 5.0;
-                                scroll_vel -= 6.5;
-                            }
-                            0x22 if !filtered_indices.is_empty() => {
-                                target_index = target_index.round() + 5.0;
-                                scroll_vel += 6.5;
-                            }
-                            0x24 if !filtered_indices.is_empty() => {
-                                target_index = 0.0;
-                            }
-                            0x23 if !filtered_indices.is_empty() => {
-                                target_index = (filtered_indices.len() - 1) as f32;
-                            }
-                            _ if !is_searching => match vk {
-                                0x53 => {
-                                    prev_style = cfg.picker_style;
-                                    cfg.picker_style = if shift {
-                                        cfg.picker_style.prev()
-                                    } else {
-                                        cfg.picker_style.next()
-                                    };
-                                    style_morph_start = Instant::now();
-                                    cfg.save_diff(baseline_cfg);
-                                    toast_text = format!("Style · {}", cfg.picker_style.name());
-                                    toast_until = Instant::now() + Duration::from_millis(1200);
-                                }
-                                0x54 => {
-                                    cfg.transition = if shift { cfg.transition.prev() } else { cfg.transition.next() };
-                                    cfg.save_diff(baseline_cfg);
-                                    toast_text = format!("Transition · {}", cfg.transition.name());
-                                    toast_until = Instant::now() + Duration::from_millis(1200);
-                                }
-                                0x57 => {
-                                    cfg.source_mode = match cfg.source_mode {
-                                        SourceMode::Local => SourceMode::Wallhaven,
-                                        SourceMode::Wallhaven => SourceMode::Local,
-                                    };
-                                    cfg.save_diff(baseline_cfg);
-                                    all_items.clear();
-                                    filtered_indices.clear();
-                                    target_index = 0.0;
-                                    smooth_index = 0.0;
-                                    scroll_vel = 0.0;
-                                    download_rx = None;
-                                    download_status = None;
-                                    load_state = LoadState::Loading;
-                                    active_gen = start_source_load(cfg, None, &source_gen, &src_tx);
-                                    toast_text = match cfg.source_mode {
-                                        SourceMode::Local => "Source · Local".into(),
-                                        SourceMode::Wallhaven => format!("Source · Wallhaven ({})", cfg.wallhaven_sorting),
-                                    };
-                                    toast_until = Instant::now() + Duration::from_millis(1300);
-                                }
-                                0x4F if cfg.source_mode == SourceMode::Wallhaven => {
-                                    let idx = WH_SORTS.iter().position(|&s| s == cfg.wallhaven_sorting).unwrap_or(0);
-                                    cfg.wallhaven_sorting = WH_SORTS[(idx + 1) % WH_SORTS.len()].into();
-                                    cfg.save_diff(baseline_cfg);
-                                    all_items.clear();
-                                    filtered_indices.clear();
-                                    target_index = 0.0;
-                                    smooth_index = 0.0;
-                                    scroll_vel = 0.0;
-                                    load_state = LoadState::Loading;
-                                    active_gen = start_source_load(cfg, None, &source_gen, &src_tx);
-                                    toast_text = format!("Wallhaven · {}", cfg.wallhaven_sorting);
-                                    toast_until = Instant::now() + Duration::from_millis(1200);
-                                }
-                                0x4D if mon_count > 1 => {
-                                    let mut next = cfg.target_monitor + 1;
-                                    if next >= mon_count as i32 {
-                                        next = -1;
-                                    }
-                                    cfg.target_monitor = next;
-                                    cfg.save_diff(baseline_cfg);
-                                    toast_text = if next < 0 {
-                                        "Target · All Monitors".into()
-                                    } else {
-                                        format!("Target · Monitor {}", next + 1)
-                                    };
-                                    toast_until = Instant::now() + Duration::from_millis(1200);
-                                }
-                                0x56 if cfg.source_mode == SourceMode::Local && !filtered_indices.is_empty() => {
-                                    let ci = wrap_mod(target_index.round() as i32, filtered_indices.len());
-                                    let p = all_items[filtered_indices[ci]].full_path.to_string_lossy().into_owned();
-                                    let now_fav = cfg.toggle_favorite(&p, baseline_cfg);
-                                    toast_text = if now_fav { "★ Added to Favorites".into() } else { "Removed ★ Favorite".into() };
-                                    toast_until = Instant::now() + Duration::from_millis(1100);
-                                    if favorites_only {
-                                        rebuild_filter(&all_items, cfg, favorites_only, &search_query, &mut filtered_indices);
-                                    }
-                                }
-                                0x51 if cfg.source_mode == SourceMode::Local => {
-                                    favorites_only = !favorites_only;
-                                    rebuild_filter(&all_items, cfg, favorites_only, &search_query, &mut filtered_indices);
-                                    if favorites_only && filtered_indices.is_empty() {
-                                        favorites_only = false;
-                                        rebuild_filter(&all_items, cfg, false, &search_query, &mut filtered_indices);
-                                        toast_text = "No ★ Favorites yet (press V)".into();
-                                    } else {
-                                        toast_text = if favorites_only {
-                                            format!("★ Favorites ({})", filtered_indices.len())
-                                        } else {
-                                            "All Wallpapers".into()
-                                        };
-                                    }
-                                    toast_until = Instant::now() + Duration::from_millis(1200);
-                                }
-                                // R: Retry on error, or Random Wallpaper when ready
-                                0x52 => {
-                                    if matches!(load_state, LoadState::Error(_)) {
-                                        load_state = LoadState::Loading;
-                                        active_gen = start_source_load(cfg, None, &source_gen, &src_tx);
-                                    } else {
-                                        chosen_random = true;
-                                        running = false;
-                                    }
-                                }
-                                0x43 => {
-                                    chosen_settings = true;
+                                scroll_vel = 0.0;
+                                load_state = LoadState::Loading;
+                                active_gen = start_source_load(cfg, Some(q.clone()), &source_gen, &src_tx);
+                                toast_text = format!("Wallhaven · \"{q}\"");
+                                toast_until = Instant::now() + Duration::from_millis(1400);
+                            } else if !filtered_indices.is_empty() && download_rx.is_none() {
+                                let ci = wrap_mod(target_index.round() as i32, filtered_indices.len());
+                                let it = &all_items[filtered_indices[ci]];
+                                if it.is_online {
+                                    begin_online_download(
+                                        it.wh_id.clone(),
+                                        it.wh_full_url.clone(),
+                                        cfg.wallhaven_download_folder.clone(),
+                                        &mut download_rx,
+                                        &mut download_status,
+                                    );
+                                } else {
+                                    chosen_local = Some(it.full_path.clone());
                                     running = false;
                                 }
-                                0xBF => {
-                                    is_searching = true;
-                                    search_query.clear();
-                                }
-                                _ => {}
-                            },
-                            _ => {}
+                            }
                         }
-                    }
+                        0x08 if is_searching => {
+                            if search_query.pop().is_none() {
+                                is_searching = false;
+                            }
+                            rebuild_filter(&all_items, cfg, favorites_only, &search_query, &mut filtered_indices);
+                            target_index = 0.0;
+                            smooth_index = 0.0;
+                            scroll_vel = 0.0;
+                        }
+                        0x27 | 0x28 | 0x44 if !is_searching || vk != 0x44 => {
+                            if !filtered_indices.is_empty() {
+                                target_index = target_index.round() + 1.0;
+                            }
+                        }
+                        0x25 | 0x26 | 0x41 if !is_searching || vk != 0x41 => {
+                            if !filtered_indices.is_empty() {
+                                target_index = target_index.round() - 1.0;
+                            }
+                        }
+                        0x21 if !filtered_indices.is_empty() => {
+                            target_index = target_index.round() - 5.0;
+                        }
+                        0x22 if !filtered_indices.is_empty() => {
+                            target_index = target_index.round() + 5.0;
+                        }
+                        0x24 if !filtered_indices.is_empty() => {
+                            target_index = 0.0;
+                        }
+                        0x23 if !filtered_indices.is_empty() => {
+                            target_index = (filtered_indices.len() - 1) as f32;
+                        }
+                        _ if !is_searching => match vk {
+                            0x53 => {
+                                prev_style = cfg.picker_style;
+                                cfg.picker_style = if shift {
+                                    cfg.picker_style.prev()
+                                } else {
+                                    cfg.picker_style.next()
+                                };
+                                style_morph_start = Instant::now();
+                                cfg.save_diff(baseline_cfg);
+                                toast_text = format!("Style · {}", cfg.picker_style.name());
+                                toast_until = Instant::now() + Duration::from_millis(1200);
+                            }
+                            0x54 => {
+                                cfg.transition = if shift {
+                                    cfg.transition.prev()
+                                } else {
+                                    cfg.transition.next()
+                                };
+                                cfg.save_diff(baseline_cfg);
+                                toast_text = format!("Transition · {}", cfg.transition.name());
+                                toast_until = Instant::now() + Duration::from_millis(1200);
+                            }
+                            0x57 => {
+                                let next = match cfg.source_mode {
+                                    SourceMode::Local => SourceMode::Wallhaven,
+                                    SourceMode::Wallhaven => SourceMode::Local,
+                                };
+                                switch_source_to = Some(next);
+                            }
+                            0x4F if cfg.source_mode == SourceMode::Wallhaven => {
+                                let idx = WH_SORTS
+                                    .iter()
+                                    .position(|&s| s == cfg.wallhaven_sorting)
+                                    .unwrap_or(0);
+                                cfg.wallhaven_sorting = WH_SORTS[(idx + 1) % WH_SORTS.len()].into();
+                                cfg.save_diff(baseline_cfg);
+                                all_items.clear();
+                                filtered_indices.clear();
+                                target_index = 0.0;
+                                smooth_index = 0.0;
+                                scroll_vel = 0.0;
+                                load_state = LoadState::Loading;
+                                active_gen = start_source_load(cfg, None, &source_gen, &src_tx);
+                                toast_text = format!("Wallhaven · {}", cfg.wallhaven_sorting);
+                                toast_until = Instant::now() + Duration::from_millis(1200);
+                            }
+                            0x4D if mon_count > 1 => {
+                                let mut next = cfg.target_monitor + 1;
+                                if next >= mon_count as i32 {
+                                    next = -1;
+                                }
+                                cfg.target_monitor = next;
+                                cfg.save_diff(baseline_cfg);
+                                toast_text = if next < 0 {
+                                    "Monitor · All".into()
+                                } else {
+                                    format!("Monitor · {}", next + 1)
+                                };
+                                toast_until = Instant::now() + Duration::from_millis(1200);
+                            }
+                            0x56 if cfg.source_mode == SourceMode::Local
+                                && !filtered_indices.is_empty() =>
+                            {
+                                let ci = wrap_mod(target_index.round() as i32, filtered_indices.len());
+                                let p = all_items[filtered_indices[ci]]
+                                    .full_path
+                                    .to_string_lossy()
+                                    .into_owned();
+                                let now_fav = cfg.toggle_favorite(&p, baseline_cfg);
+                                toast_text = if now_fav {
+                                    "Added to favorites".into()
+                                } else {
+                                    "Removed from favorites".into()
+                                };
+                                toast_until = Instant::now() + Duration::from_millis(1100);
+                                if favorites_only {
+                                    rebuild_filter(
+                                        &all_items,
+                                        cfg,
+                                        favorites_only,
+                                        &search_query,
+                                        &mut filtered_indices,
+                                    );
+                                }
+                            }
+                            0x51 if cfg.source_mode == SourceMode::Local => {
+                                favorites_only = !favorites_only;
+                                rebuild_filter(
+                                    &all_items,
+                                    cfg,
+                                    favorites_only,
+                                    &search_query,
+                                    &mut filtered_indices,
+                                );
+                                if favorites_only && filtered_indices.is_empty() {
+                                    favorites_only = false;
+                                    rebuild_filter(
+                                        &all_items,
+                                        cfg,
+                                        false,
+                                        &search_query,
+                                        &mut filtered_indices,
+                                    );
+                                    toast_text = "No favorites yet (press V)".into();
+                                } else {
+                                    toast_text = if favorites_only {
+                                        format!("Favorites ({})", filtered_indices.len())
+                                    } else {
+                                        "All wallpapers".into()
+                                    };
+                                }
+                                toast_until = Instant::now() + Duration::from_millis(1200);
+                            }
+                            0x52 => {
+                                if matches!(load_state, LoadState::Error { .. }) {
+                                    load_state = LoadState::Loading;
+                                    active_gen = start_source_load(cfg, None, &source_gen, &src_tx);
+                                } else {
+                                    chosen_random = true;
+                                    running = false;
+                                }
+                            }
+                            0x43 => {
+                                chosen_settings = true;
+                                running = false;
+                            }
+                            0xBF => {
+                                is_searching = true;
+                            }
+                            _ => {}
+                        },
+                        _ => {}
+                    },
                     PickerEvent::Char(ch) if is_searching && !ch.is_control() && ch != '/' => {
                         search_query.push(ch);
                         if cfg.source_mode == SourceMode::Local {
-                            rebuild_filter(&all_items, cfg, favorites_only, &search_query, &mut filtered_indices);
+                            rebuild_filter(
+                                &all_items,
+                                cfg,
+                                favorites_only,
+                                &search_query,
+                                &mut filtered_indices,
+                            );
                             target_index = 0.0;
                             smooth_index = 0.0;
                             scroll_vel = 0.0;
@@ -1494,26 +1826,38 @@ fn run_picker_loop(
                 }
             }
 
+            if let Some(new_source) = switch_source_to {
+                cfg.source_mode = new_source;
+                cfg.save_diff(baseline_cfg);
+                all_items.clear();
+                filtered_indices.clear();
+                search_query.clear();
+                target_index = 0.0;
+                smooth_index = 0.0;
+                scroll_vel = 0.0;
+                download_rx = None;
+                download_status = None;
+                load_state = LoadState::Loading;
+                active_gen = start_source_load(cfg, None, &source_gen, &src_tx);
+                toast_text = match new_source {
+                    SourceMode::Local => "Source · Local".into(),
+                    SourceMode::Wallhaven => format!("Source · Wallhaven ({})", cfg.wallhaven_sorting),
+                };
+                toast_until = Instant::now() + Duration::from_millis(1200);
+            }
+
             let now = Instant::now();
             let dt = (now - last_frame).as_secs_f32().clamp(0.001, 0.033);
             last_frame = now;
 
-            let open_t = (open_time.elapsed().as_secs_f32() / 0.14).clamp(0.0, 1.0);
+            let open_t = (open_time.elapsed().as_secs_f32() / 0.16).clamp(0.0, 1.0);
             let open_ease = 1.0 - (1.0 - open_t).powi(3);
 
             if !drag_active {
-                let stiffness = 205.0f32;
-                let damping = 28.0f32;
-                let force = (target_index - smooth_index) * stiffness - scroll_vel * damping;
-                scroll_vel += force * dt;
-                smooth_index += scroll_vel * dt;
-                if (target_index - smooth_index).abs() < 0.0004 && scroll_vel.abs() < 0.001 {
-                    smooth_index = target_index;
-                    scroll_vel = 0.0;
-                }
+                step_critically_damped_spring(&mut smooth_index, &mut scroll_vel, target_index, 18.5, dt);
             }
 
-            let morph_raw = (style_morph_start.elapsed().as_secs_f32() / 0.24).clamp(0.0, 1.0);
+            let morph_raw = (style_morph_start.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
             let morph_t = 1.0 - (1.0 - morph_raw).powi(3);
 
             let count = filtered_indices.len();
@@ -1555,8 +1899,9 @@ fn run_picker_loop(
                         cx,
                         cy,
                         wf,
-                        hf,
-                        ui_scale,
+                        stage_avail_h,
+                        dpi,
+                        radius_card,
                     );
                     let mut pose = if morph_t < 0.999 && prev_style != cfg.picker_style {
                         let old_pose = compute_style_pose(
@@ -1565,8 +1910,9 @@ fn run_picker_loop(
                             cx,
                             cy,
                             wf,
-                            hf,
-                            ui_scale,
+                            stage_avail_h,
+                            dpi,
+                            radius_card,
                         );
                         CardPose::lerp(old_pose, cur_pose, morph_t)
                     } else {
@@ -1579,9 +1925,9 @@ fn run_picker_loop(
                         let dx = mouse_x - pose.x - (mouse_y - pose.y) * pose.skew_x;
                         let dy = mouse_y - pose.y;
                         if dx.abs() <= hw && dy.abs() <= hh {
-                            pose.scale *= 1.035;
+                            pose.scale *= 1.03;
                             pose.depth_dim = (pose.depth_dim + 0.14).min(1.0);
-                            pose.opacity = (pose.opacity + 0.14).min(1.0);
+                            pose.opacity = (pose.opacity + 0.12).min(1.0);
                         }
                     }
 
@@ -1612,8 +1958,32 @@ fn run_picker_loop(
             ctx.VSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
             ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
 
-            let bg_dim = cfg.dim_opacity.clamp(0.18, 0.72);
-            if bg_dim > 0.005 {
+            // Backdrop Pass: cached blurred current wallpaper (when enabled) OR quiet dimmed desktop (#0B0C0F).
+            if let Some((ref blur_srv, bw, bh)) = blurred_backdrop.as_ref().filter(|_| cfg.background_blur) {
+                let uv_sc = uv_scale_uniform_to_fill(w, h, *bw, *bh);
+                let bg_cb = CardCB {
+                    viewport_size: [wf, hf],
+                    center_px: [cx, cy],
+                    half_size_px: [wf * 0.5, hf * 0.5],
+                    uv_scale: uv_sc,
+                    rotation_rad: 0.0,
+                    skew_x: 0.0,
+                    tilt_y: 0.0,
+                    corner_rad_px: 0.0,
+                    opacity: open_ease,
+                    border_px: 0.0,
+                    depth_dim: 1.0,
+                    shadow_strength: 0.0,
+                    border_color: [0.0; 4],
+                    pass_mode: 2.0,
+                    backdrop_dim: 0.52,
+                    pad0: 0.0,
+                    pad1: 0.0,
+                };
+                ctx.UpdateSubresource(&cb, 0, None, &bg_cb as *const _ as *const _, 0, 0);
+                ctx.PSSetShaderResources(0, Some(&[Some(blur_srv.clone())]));
+                ctx.Draw(4, 0);
+            } else {
                 let bg_cb = CardCB {
                     viewport_size: [wf, hf],
                     center_px: [cx, cy],
@@ -1623,7 +1993,7 @@ fn run_picker_loop(
                     skew_x: 0.0,
                     tilt_y: 0.0,
                     corner_rad_px: 0.0,
-                    opacity: bg_dim * open_ease,
+                    opacity: 0.58 * open_ease,
                     border_px: 0.0,
                     depth_dim: 1.0,
                     shadow_strength: 0.0,
@@ -1638,10 +2008,11 @@ fn run_picker_loop(
                 ctx.Draw(4, 0);
             }
 
+            // Card Pass: center-cropped (UniformToFill, never stretched), subtle dynamic accent on hero border only.
             for ds in &drawn_slots {
                 let it = &all_items[ds.item_idx];
                 let p = ds.pose;
-                let final_scale = p.scale * (0.94 + 0.06 * open_ease);
+                let final_scale = p.scale * (0.95 + 0.05 * open_ease);
                 let half_w = (p.w * final_scale * 0.5).max(8.0);
                 let half_h = (p.h * final_scale * 0.5).max(8.0);
 
@@ -1657,11 +2028,10 @@ fn run_picker_loop(
                     (placeholder_srv.clone(), [1.0, 1.0])
                 };
 
-                // Subtle dynamic accent (fallback #7AA2F7) ONLY on the hero card border. No glow.
                 let border_col = if p.is_hero {
                     [cur_accent[0], cur_accent[1], cur_accent[2], 0.78]
                 } else {
-                    [0.149, 0.165, 0.196, 0.55]
+                    [RGB_BORDER.0, RGB_BORDER.1, RGB_BORDER.2, 0.45]
                 };
 
                 let card_cb = CardCB {
@@ -1676,7 +2046,7 @@ fn run_picker_loop(
                     opacity: p.opacity * open_ease,
                     border_px: p.border_px,
                     depth_dim: p.depth_dim,
-                    shadow_strength: if p.is_hero { 0.42 } else { 0.24 },
+                    shadow_strength: if p.is_hero { 0.40 } else { 0.22 },
                     border_color: border_col,
                     pass_mode: 0.0,
                     backdrop_dim: 0.0,
@@ -1691,140 +2061,365 @@ fn run_picker_loop(
             ctx.OMSetRenderTargets(None, None);
             ctx.Flush();
 
-            brush_pill.SetColor(&D2D1_COLOR_F { r: 0.04, g: 0.045, b: 0.068, a: 0.82 * open_ease });
-            brush_hint_pill.SetColor(&D2D1_COLOR_F { r: 0.04, g: 0.045, b: 0.068, a: 0.68 * open_ease });
-            brush_text.SetColor(&D2D1_COLOR_F { r: 0.96, g: 0.97, b: 1.0, a: 0.96 * open_ease });
-            brush_muted.SetColor(&D2D1_COLOR_F { r: 0.72, g: 0.76, b: 0.84, a: 0.88 * open_ease });
-            brush_accent.SetColor(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.22 * open_ease });
+            // Direct2D / DirectWrite crisp chrome pass (exact palette, DPI scaled, measured layouts)
+            brush_surface.SetColor(&D2D1_COLOR_F { r: RGB_SURFACE.0, g: RGB_SURFACE.1, b: RGB_SURFACE.2, a: 0.84 * open_ease });
+            brush_border.SetColor(&D2D1_COLOR_F { r: RGB_BORDER.0, g: RGB_BORDER.1, b: RGB_BORDER.2, a: 0.92 * open_ease });
+            brush_text.SetColor(&D2D1_COLOR_F { r: RGB_TEXT.0, g: RGB_TEXT.1, b: RGB_TEXT.2, a: 0.96 * open_ease });
+            brush_muted.SetColor(&D2D1_COLOR_F { r: RGB_MUTED.0, g: RGB_MUTED.1, b: RGB_MUTED.2, a: 0.86 * open_ease });
+            brush_accent.SetColor(&D2D1_COLOR_F { r: cur_accent[0], g: cur_accent[1], b: cur_accent[2], a: 0.88 * open_ease });
+            brush_accent_fill.SetColor(&D2D1_COLOR_F { r: cur_accent[0], g: cur_accent[1], b: cur_accent[2], a: 0.22 * open_ease });
 
             d2d_rt.BeginDraw();
 
-            let caption = if let Some(ref dl) = download_status {
-                dl.clone()
+            // 1. Centered top clock header: large spaced day name, date, time.
+            let day_w: Vec<u16> = clock_header.0.encode_utf16().collect();
+            let date_w: Vec<u16> = clock_header.1.encode_utf16().collect();
+            let time_w: Vec<u16> = clock_header.2.encode_utf16().collect();
+            d2d_rt.DrawText(&day_w, &fmt_day, &day_rect, &brush_text, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            d2d_rt.DrawText(&date_w, &fmt_date, &date_rect, &brush_text, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            d2d_rt.DrawText(&time_w, &fmt_hint, &time_rect, &brush_muted, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+
+            // 2. Clickable search box under the clock.
+            let search_rr = D2D1_ROUNDED_RECT { rect: search_rect, radiusX: radius_ctrl, radiusY: radius_ctrl };
+            d2d_rt.FillRoundedRectangle(&search_rr, &brush_surface);
+            d2d_rt.DrawRoundedRectangle(
+                &search_rr,
+                if is_searching { &brush_accent } else { &brush_border },
+                if is_searching { 1.4 * dpi } else { 1.0 * dpi },
+                None,
+            );
+            let search_display = if is_searching {
+                format!("{search_query}|")
+            } else if !search_query.is_empty() {
+                search_query.clone()
+            } else if cfg.source_mode == SourceMode::Wallhaven {
+                "Search Wallhaven... (Enter)".into()
+            } else {
+                "Search wallpapers...".into()
+            };
+            let search_inner = D2D_RECT_F {
+                left: search_rect.left + 14.0 * dpi,
+                top: search_rect.top,
+                right: search_rect.right - 14.0 * dpi,
+                bottom: search_rect.bottom,
+            };
+            let search_w_u16: Vec<u16> = search_display.encode_utf16().collect();
+            d2d_rt.DrawText(
+                &search_w_u16,
+                &fmt_search,
+                &search_inner,
+                if is_searching || !search_query.is_empty() { &brush_text } else { &brush_muted },
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+
+            // 3. Clickable Local / Wallhaven segmented toggle (top-right).
+            let seg_rr = D2D1_ROUNDED_RECT { rect: seg_outer, radiusX: radius_ctrl, radiusY: radius_ctrl };
+            d2d_rt.FillRoundedRectangle(&seg_rr, &brush_surface);
+            d2d_rt.DrawRoundedRectangle(&seg_rr, &brush_border, 1.0 * dpi, None);
+            let active_seg_rect = match cfg.source_mode {
+                SourceMode::Local => seg_local_rect,
+                SourceMode::Wallhaven => seg_wh_rect,
+            };
+            let active_seg_rr = D2D1_ROUNDED_RECT {
+                rect: active_seg_rect,
+                radiusX: (radius_ctrl - 2.0 * dpi).max(4.0),
+                radiusY: (radius_ctrl - 2.0 * dpi).max(4.0),
+            };
+            d2d_rt.FillRoundedRectangle(&active_seg_rr, &brush_accent_fill);
+            d2d_rt.DrawRoundedRectangle(&active_seg_rr, &brush_accent, 1.0 * dpi, None);
+
+            let local_u16: Vec<u16> = "Local".encode_utf16().collect();
+            let wh_u16: Vec<u16> = "Wallhaven".encode_utf16().collect();
+            d2d_rt.DrawText(
+                &local_u16,
+                &fmt_hint,
+                &seg_local_rect,
+                if cfg.source_mode == SourceMode::Local { &brush_text } else { &brush_muted },
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+            d2d_rt.DrawText(
+                &wh_u16,
+                &fmt_hint,
+                &seg_wh_rect,
+                if cfg.source_mode == SourceMode::Wallhaven { &brush_text } else { &brush_muted },
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+
+            // 4. Unified calm Loading / Empty / Error state card when count == 0.
+            state_btn_hit = None;
+            if count == 0 {
+                let (st_title, st_sub, st_btn_label, st_action): (&str, String, &str, StateAction) = match &load_state {
+                    LoadState::Loading => (
+                        "Loading wallpapers",
+                        match cfg.source_mode {
+                            SourceMode::Local => "Scanning your wallpaper folder...".into(),
+                            SourceMode::Wallhaven => format!("Fetching Wallhaven ({})...", cfg.wallhaven_sorting),
+                        },
+                        match cfg.source_mode {
+                            SourceMode::Local => "Switch to Wallhaven",
+                            SourceMode::Wallhaven => "Switch to Local",
+                        },
+                        StateAction::SwitchSource,
+                    ),
+                    LoadState::Error { message, missing_folder } => (
+                        "Could not load wallpapers",
+                        message.clone(),
+                        if *missing_folder { "Open Settings" } else { "Retry" },
+                        if *missing_folder { StateAction::OpenSettings } else { StateAction::Retry },
+                    ),
+                    LoadState::Empty | LoadState::Ready => {
+                        if !search_query.is_empty() {
+                            (
+                                "No matching wallpapers",
+                                format!("No wallpapers matched \"{}\".", search_query),
+                                "Clear Search",
+                                StateAction::ClearSearch,
+                            )
+                        } else if cfg.source_mode == SourceMode::Local {
+                            (
+                                "No wallpapers found",
+                                "Choose a folder containing images in Settings.".into(),
+                                "Open Settings",
+                                StateAction::OpenSettings,
+                            )
+                        } else {
+                            (
+                                "No results",
+                                "Wallhaven returned no wallpapers for the current filters.".into(),
+                                "Retry",
+                                StateAction::Retry,
+                            )
+                        }
+                    }
+                };
+
+                let card_w = (440.0 * dpi).min(wf - 48.0 * dpi);
+                let card_h = 184.0 * dpi;
+                let card_r = D2D_RECT_F {
+                    left: cx - card_w * 0.5,
+                    top: cy - card_h * 0.5,
+                    right: cx + card_w * 0.5,
+                    bottom: cy + card_h * 0.5,
+                };
+                let card_rr = D2D1_ROUNDED_RECT { rect: card_r, radiusX: radius_card, radiusY: radius_card };
+                d2d_rt.FillRoundedRectangle(&card_rr, &brush_surface);
+                d2d_rt.DrawRoundedRectangle(&card_rr, &brush_border, 1.0 * dpi, None);
+
+                let title_r = D2D_RECT_F {
+                    left: card_r.left + 20.0 * dpi,
+                    top: card_r.top + 22.0 * dpi,
+                    right: card_r.right - 20.0 * dpi,
+                    bottom: card_r.top + 48.0 * dpi,
+                };
+                let sub_r = D2D_RECT_F {
+                    left: card_r.left + 24.0 * dpi,
+                    top: card_r.top + 52.0 * dpi,
+                    right: card_r.right - 24.0 * dpi,
+                    bottom: card_r.top + 104.0 * dpi,
+                };
+                let t_u16: Vec<u16> = st_title.encode_utf16().collect();
+                d2d_rt.DrawText(&t_u16, &fmt_title, &title_r, &brush_text, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                if let Some((sub_layout, _)) = create_text_layout(
+                    &dwrite,
+                    &fmt_body,
+                    &st_sub,
+                    sub_r.right - sub_r.left,
+                    sub_r.bottom - sub_r.top,
+                    true,
+                ) {
+                    d2d_rt.DrawTextLayout(
+                        D2D_POINT_2F { x: sub_r.left, y: sub_r.top },
+                        &sub_layout,
+                        &brush_muted,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                }
+
+                let btn_w = 176.0 * dpi;
+                let btn_h = 44.0 * dpi;
+                let btn_r = D2D_RECT_F {
+                    left: cx - btn_w * 0.5,
+                    top: card_r.bottom - btn_h - 22.0 * dpi,
+                    right: cx + btn_w * 0.5,
+                    bottom: card_r.bottom - 22.0 * dpi,
+                };
+                let btn_rr = D2D1_ROUNDED_RECT { rect: btn_r, radiusX: radius_ctrl, radiusY: radius_ctrl };
+                d2d_rt.FillRoundedRectangle(&btn_rr, &brush_accent_fill);
+                d2d_rt.DrawRoundedRectangle(&btn_rr, &brush_accent, 1.1 * dpi, None);
+                let b_u16: Vec<u16> = st_btn_label.encode_utf16().collect();
+                d2d_rt.DrawText(&b_u16, &fmt_body, &btn_r, &brush_text, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                state_btn_hit = Some((btn_r, st_action));
+            }
+
+            // 5. Quiet bottom metadata (name, position, resolution) or download progress.
+            if let Some(ref dl) = download_status {
+                if let Some((layout, m)) = create_text_layout(&dwrite, &fmt_body, dl, wf - 64.0 * dpi, 28.0 * dpi, false) {
+                    let pill_w = (m.width + 36.0 * dpi).clamp(180.0 * dpi, wf - 48.0 * dpi);
+                    let pill_r = D2D_RECT_F {
+                        left: cx - pill_w * 0.5,
+                        top: bottom_meta_top,
+                        right: cx + pill_w * 0.5,
+                        bottom: bottom_meta_top + 30.0 * dpi,
+                    };
+                    let rr = D2D1_ROUNDED_RECT { rect: pill_r, radiusX: radius_ctrl, radiusY: radius_ctrl };
+                    d2d_rt.FillRoundedRectangle(&rr, &brush_surface);
+                    d2d_rt.DrawRoundedRectangle(&rr, &brush_accent, 1.0 * dpi, None);
+                    let _ = layout.SetMaxWidth(pill_w - 20.0 * dpi);
+                    let _ = layout.SetMaxHeight(30.0 * dpi);
+                    d2d_rt.DrawTextLayout(
+                        D2D_POINT_2F { x: pill_r.left + 10.0 * dpi, y: pill_r.top },
+                        &layout,
+                        &brush_text,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                }
             } else if count > 0 {
                 let ci = wrap_mod(target_index.round() as i32, count);
                 let it = &all_items[filtered_indices[ci]];
-                let star = if !it.is_online && cfg.is_favorite(&it.full_path.to_string_lossy()) { "★ " } else { "" };
-                if it.resolution_label.is_empty() {
-                    format!("{}{}  ·  {} / {}", star, it.name, ci + 1, count)
+                let star = if !it.is_online && cfg.is_favorite(&it.full_path.to_string_lossy()) {
+                    "★ "
                 } else {
-                    format!("{}{}  ·  {}  ·  {} / {}", star, it.name, it.resolution_label, ci + 1, count)
+                    ""
+                };
+                let meta_line = if it.resolution_label.is_empty() {
+                    format!("{}{}   ·   {} / {}", star, it.name, ci + 1, count)
+                } else {
+                    format!("{}{}   ·   {} / {}   ·   {}", star, it.name, ci + 1, count, it.resolution_label)
+                };
+                if let Some((layout, _)) = create_text_layout(
+                    &dwrite,
+                    &fmt_body,
+                    &meta_line,
+                    wf - 96.0 * dpi,
+                    26.0 * dpi,
+                    false,
+                ) {
+                    d2d_rt.DrawTextLayout(
+                        D2D_POINT_2F { x: 48.0 * dpi, y: bottom_meta_top + 2.0 * dpi },
+                        &layout,
+                        &brush_text,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
                 }
-            } else {
-                match &load_state {
-                    LoadState::Loading => match cfg.source_mode {
-                        SourceMode::Local => "Loading wallpapers...".into(),
-                        SourceMode::Wallhaven => format!("Loading Wallhaven ({})...", cfg.wallhaven_sorting),
-                    },
-                    LoadState::Error(msg) => format!("{msg}  ·  R Retry · C Settings"),
-                    LoadState::Empty | LoadState::Ready => {
-                        if !search_query.is_empty() {
-                            "No matching wallpapers — press Esc to clear search".into()
-                        } else {
-                            "No wallpapers found — press C to choose a folder".into()
-                        }
-                    }
+            }
+
+            // 6. Quiet bottom keycap hints measured exactly with DirectWrite.
+            let style_lbl = cfg.picker_style.name();
+            let trans_lbl = cfg.transition.name();
+            let mut keycaps: Vec<(&str, &str)> = vec![
+                ("← →", "Browse"),
+                ("Enter", "Apply"),
+                ("S", style_lbl),
+                ("T", trans_lbl),
+                ("W", "Source"),
+                ("C", "Settings"),
+                ("Esc", "Close"),
+            ];
+            if mon_count > 1 {
+                keycaps.insert(5, ("M", if cfg.target_monitor < 0 { "All" } else { "Monitor" }));
+            }
+
+            let cap_h = 22.0 * dpi;
+            let cap_pad_x = 7.0 * dpi;
+            let key_label_gap = 5.0 * dpi;
+            let item_gap = 14.0 * dpi;
+            let mut measured_caps = Vec::with_capacity(keycaps.len());
+            let mut total_hints_w = 0.0f32;
+            for (k, lbl) in &keycaps {
+                if let (Some((kl, km)), Some((ll, lm))) = (
+                    create_text_layout(&dwrite, &fmt_hint, k, 120.0 * dpi, cap_h, false),
+                    create_text_layout(&dwrite, &fmt_hint, lbl, 140.0 * dpi, cap_h, false),
+                ) {
+                    let kw = km.width + cap_pad_x * 2.0;
+                    let lw = lm.width;
+                    let item_w = kw + key_label_gap + lw;
+                    total_hints_w += item_w;
+                    measured_caps.push((kl, kw, ll, lw));
                 }
-            };
+            }
+            if measured_caps.len() > 1 {
+                total_hints_w += item_gap * (measured_caps.len() - 1) as f32;
+            }
+            let mut x_cur = (cx - total_hints_w * 0.5).max(16.0 * dpi);
+            let cap_r_px = 6.0 * dpi;
+            for (kl, kw, ll, lw) in measured_caps {
+                if x_cur + kw + key_label_gap + lw > wf - 16.0 * dpi {
+                    break;
+                }
+                let kr = D2D_RECT_F {
+                    left: x_cur,
+                    top: bottom_hints_top,
+                    right: x_cur + kw,
+                    bottom: bottom_hints_top + cap_h,
+                };
+                let krr = D2D1_ROUNDED_RECT { rect: kr, radiusX: cap_r_px, radiusY: cap_r_px };
+                d2d_rt.FillRoundedRectangle(&krr, &brush_surface);
+                d2d_rt.DrawRoundedRectangle(&krr, &brush_border, 1.0 * dpi, None);
+                let _ = kl.SetMaxWidth(kw);
+                let _ = kl.SetMaxHeight(cap_h);
+                d2d_rt.DrawTextLayout(
+                    D2D_POINT_2F { x: kr.left, y: kr.top },
+                    &kl,
+                    &brush_text,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                );
 
-            let cap_top = match cfg.picker_style {
-                PickerStyle::Orbit => (cy + hf * 0.28 + 34.0).min(hf - 92.0),
-                PickerStyle::Cards => (cy + hf * 0.19 + 34.0).min(hf - 92.0),
-                PickerStyle::Coverflow => (cy + hf * 0.23 + 34.0).min(hf - 92.0),
-            };
+                let _ = ll.SetMaxWidth(lw + 2.0);
+                let _ = ll.SetMaxHeight(cap_h);
+                d2d_rt.DrawTextLayout(
+                    D2D_POINT_2F { x: kr.right + key_label_gap, y: kr.top },
+                    &ll,
+                    &brush_muted,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                );
+                x_cur += kw + key_label_gap + lw + item_gap;
+            }
 
-            let cap_chars = caption.chars().count();
-            let cap_w = (cap_chars as f32 * 8.4 + 44.0).clamp(220.0, (wf - 48.0).min(760.0));
-            let cap_rect = D2D_RECT_F {
-                left: cx - cap_w * 0.5,
-                top: cap_top,
-                right: cx + cap_w * 0.5,
-                bottom: cap_top + 32.0,
-            };
-            d2d_rt.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT { rect: cap_rect, radiusX: 11.0, radiusY: 11.0 },
-                &brush_pill,
-            );
-            d2d_rt.DrawRoundedRectangle(
-                &D2D1_ROUNDED_RECT { rect: cap_rect, radiusX: 11.0, radiusY: 11.0 },
-                &brush_accent,
-                1.0,
-                None,
-            );
-            let cap_wide: Vec<u16> = caption.encode_utf16().collect();
-            d2d_rt.DrawText(
-                &cap_wide,
-                &fmt_title,
-                &cap_rect,
-                &brush_text,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
-
-            let src_lbl = match cfg.source_mode {
-                SourceMode::Local => "Local",
-                SourceMode::Wallhaven => "Wallhaven",
-            };
-            let mon_hint = if mon_count > 1 {
-                if cfg.target_monitor < 0 { "  ·  M All" } else { "  ·  M Single" }
-            } else {
-                ""
-            };
-            let hint_str = format!(
-                "← → browse  ·  Enter set  ·  T {}  ·  S {}  ·  W {}{}  ·  V ★  ·  C Settings  ·  Esc",
-                cfg.transition.name(),
-                cfg.picker_style.name(),
-                src_lbl,
-                mon_hint
-            );
-            let hint_w = (hint_str.chars().count() as f32 * 6.6 + 32.0).clamp(480.0, wf - 40.0);
-            let hint_rect = D2D_RECT_F {
-                left: cx - hint_w * 0.5,
-                top: cap_top + 40.0,
-                right: cx + hint_w * 0.5,
-                bottom: cap_top + 66.0,
-            };
-            d2d_rt.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT { rect: hint_rect, radiusX: 9.0, radiusY: 9.0 },
-                &brush_hint_pill,
-            );
-            let hint_wide: Vec<u16> = hint_str.encode_utf16().collect();
-            d2d_rt.DrawText(
-                &hint_wide,
-                &fmt_hint,
-                &hint_rect,
-                &brush_muted,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
-
-            if is_searching {
-                let s_txt = format!("⌕  {}  (Enter)", search_query);
-                let sw = (s_txt.chars().count() as f32 * 8.6 + 48.0).clamp(220.0, 520.0);
-                let sr = D2D_RECT_F { left: cx - sw * 0.5, top: 32.0, right: cx + sw * 0.5, bottom: 66.0 };
-                d2d_rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sr, radiusX: 15.0, radiusY: 15.0 }, &brush_pill);
-                d2d_rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sr, radiusX: 15.0, radiusY: 15.0 }, &brush_accent, 1.3, None);
-                let s_w: Vec<u16> = s_txt.encode_utf16().collect();
-                d2d_rt.DrawText(&s_w, &fmt_title, &sr, &brush_text, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-            } else if now < toast_until && !toast_text.is_empty() {
-                let tw = (toast_text.chars().count() as f32 * 8.6 + 42.0).clamp(160.0, (wf - 64.0).min(620.0));
-                let tr = D2D_RECT_F { left: cx - tw * 0.5, top: 32.0, right: cx + tw * 0.5, bottom: 64.0 };
-                d2d_rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tr, radiusX: 14.0, radiusY: 14.0 }, &brush_pill);
-                d2d_rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tr, radiusX: 14.0, radiusY: 14.0 }, &brush_accent, 1.1, None);
-                let t_w: Vec<u16> = toast_text.encode_utf16().collect();
-                d2d_rt.DrawText(&t_w, &fmt_title, &tr, &brush_text, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+            // 7. Quiet transient toast (top-left, never covers clock or search box).
+            if now < toast_until && !toast_text.is_empty() {
+                if let Some((tl, tm)) = create_text_layout(
+                    &dwrite,
+                    &fmt_body,
+                    &toast_text,
+                    (wf * 0.42).max(200.0 * dpi),
+                    34.0 * dpi,
+                    false,
+                ) {
+                    let tw = tm.width + 28.0 * dpi;
+                    let tr = D2D_RECT_F {
+                        left: 28.0 * dpi,
+                        top: 24.0 * dpi,
+                        right: 28.0 * dpi + tw,
+                        bottom: 24.0 * dpi + 38.0 * dpi,
+                    };
+                    let trr = D2D1_ROUNDED_RECT { rect: tr, radiusX: radius_ctrl, radiusY: radius_ctrl };
+                    d2d_rt.FillRoundedRectangle(&trr, &brush_surface);
+                    d2d_rt.DrawRoundedRectangle(&trr, &brush_border, 1.0 * dpi, None);
+                    let _ = tl.SetMaxWidth(tw);
+                    let _ = tl.SetMaxHeight(38.0 * dpi);
+                    d2d_rt.DrawTextLayout(
+                        D2D_POINT_2F { x: tr.left, y: tr.top },
+                        &tl,
+                        &brush_text,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                }
             }
 
             let _ = d2d_rt.EndDraw(None, None);
             let _ = swap.Present(1, DXGI_PRESENT(0));
         }
 
-        // Cancel background workers cleanly before dropping picker GPU resources.
+        // Cancel background workers cleanly before releasing picker resources.
         source_gen.fetch_add(1, Ordering::AcqRel);
         let _ = ShowWindow(hwnd, SW_HIDE);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = DestroyWindow(hwnd);
 
+        drop(blurred_backdrop);
         drop(all_items);
         drop(d2d_rt);
         drop(dxgi_surface);
@@ -1865,6 +2460,28 @@ fn run_picker_loop(
     }
 }
 
+/// Analytical frame-rate-independent critically damped spring (zero overshoot at any Hz).
+pub fn step_critically_damped_spring(
+    pos: &mut f32,
+    vel: &mut f32,
+    target: f32,
+    omega: f32,
+    dt: f32,
+) {
+    let x = *pos - target;
+    let e = (-omega * dt).exp();
+    let v_plus_wx = *vel + omega * x;
+    let new_x = (x + v_plus_wx * dt) * e;
+    let new_v = (*vel - omega * v_plus_wx * dt) * e;
+    if new_x.abs() < 0.0003 && new_v.abs() < 0.001 {
+        *pos = target;
+        *vel = 0.0;
+    } else {
+        *pos = target + new_x;
+        *vel = new_v;
+    }
+}
+
 fn wrap_mod(val: i32, m: usize) -> usize {
     if m == 0 {
         return 0;
@@ -1883,33 +2500,36 @@ fn slot_to_rel_step(slot: usize) -> i32 {
 
 fn visible_slot_count(style: PickerStyle, count: usize) -> usize {
     let desired = match style {
-        PickerStyle::Orbit => 7,
-        PickerStyle::Cards => 9,
         PickerStyle::Coverflow => 11,
+        PickerStyle::Cards => 5,
+        PickerStyle::Orbit => 7,
     };
     POOL_SIZE.min(desired).min(count.max(1))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_style_pose(
     style: PickerStyle,
     offset: f32,
     cx: f32,
     cy: f32,
     stage_w: f32,
-    stage_h: f32,
-    s: f32,
+    stage_avail_h: f32,
+    dpi: f32,
+    radius_card: f32,
 ) -> CardPose {
     let abs_off = offset.abs();
-    let focus = (-(offset * offset) * 2.35).exp();
+    let focus = (-(offset * offset) * 2.4).exp();
     let is_hero = abs_off < 0.48;
 
     match style {
+        // Default: wide row of tall, slanted cards (1 center hero + 5 each side) matching reference layout.
         PickerStyle::Coverflow => {
-            let hero_w = (stage_w * 0.145).clamp(185.0, 340.0);
-            let hero_h = (stage_h * 0.42).clamp(320.0, 560.0);
-            let step_x = hero_w * 0.78;
-            let scale = (1.0 - abs_off * 0.085).clamp(0.54, 1.0);
-            let op = (1.0 - (abs_off - 2.6).max(0.0) * 0.24).clamp(0.18, 1.0);
+            let hero_h = (stage_avail_h * 0.84).clamp(240.0, 560.0 * dpi);
+            let hero_w = (hero_h * 0.56).min(stage_w * 0.148).max(120.0);
+            let step_x = (stage_w * 0.84 / 10.6).min(hero_w * 0.76);
+            let scale = (0.91 - abs_off * 0.068 + 0.09 * focus).clamp(0.54, 1.0);
+            let op = (1.0 - (abs_off - 2.2).max(0.0) * 0.23).clamp(0.18, 1.0);
             CardPose {
                 x: cx + offset * step_x,
                 y: cy,
@@ -1919,47 +2539,50 @@ fn compute_style_pose(
                 rot: 0.0,
                 skew_x: -0.15,
                 tilt_y: 0.0,
-                corner_rad: 16.0 * s,
-                border_px: if is_hero { 1.8 } else { 0.8 },
+                corner_rad: radius_card,
+                border_px: if is_hero { 1.8 * dpi } else { 0.0 },
                 opacity: op,
-                depth_dim: (0.42 + 0.58 * (-abs_off * 0.42).exp()).clamp(0.34, 1.0),
+                depth_dim: (0.34 + 0.66 * (-abs_off * 0.34).exp()).clamp(0.28, 1.0),
                 z: 220 - (abs_off * 30.0) as i32,
                 is_hero,
             }
         }
+        // Cards: centered 16:9 hero with two smaller fading cards each side.
         PickerStyle::Cards => {
-            let hero_w = (stage_w * 0.355).clamp(480.0, 920.0);
-            let slice_w = (stage_w * 0.056).clamp(76.0, 145.0);
-            let gap = 12.0 * s;
-            let h = (stage_h * 0.355).clamp(320.0, 520.0);
+            let hero_w = (stage_w * 0.44).min(stage_avail_h * 0.86 * (16.0 / 9.0)).max(320.0);
+            let hero_h = hero_w * (9.0 / 16.0);
+            let step_x = hero_w * 0.54;
+            let scale = (0.78 - abs_off * 0.10 + 0.22 * focus).clamp(0.46, 1.0);
+            let op = (1.0 - abs_off * 0.32).clamp(0.16, 1.0);
             CardPose {
-                x: cx + offset * (slice_w + gap) + (hero_w - slice_w) * 0.5 * (offset * 1.75).tanh(),
+                x: cx + offset * step_x,
                 y: cy,
-                w: slice_w + (hero_w - slice_w) * focus,
-                h,
-                scale: 1.0,
+                w: hero_w,
+                h: hero_h,
+                scale,
                 rot: 0.0,
                 skew_x: 0.0,
                 tilt_y: 0.0,
-                corner_rad: 16.0 * s,
-                border_px: if is_hero { 1.8 } else { 0.8 },
-                opacity: (1.0 - (abs_off - 3.5).max(0.0) * 0.35).clamp(0.25, 1.0),
-                depth_dim: (0.64 + 0.36 * focus).clamp(0.62, 1.0),
-                z: 200 - (abs_off * 20.0) as i32,
+                corner_rad: radius_card,
+                border_px: if is_hero { 1.8 * dpi } else { 0.8 * dpi },
+                opacity: op,
+                depth_dim: (0.52 + 0.48 * focus).clamp(0.45, 1.0),
+                z: 220 - (abs_off * 30.0) as i32,
                 is_hero,
             }
         }
+        // Orbit: upright cards arranged on a subtle arc, clean without any neon glass frame.
         PickerStyle::Orbit => {
-            let hero_w = (stage_w * 0.178).clamp(240.0, 460.0);
-            let hero_h = (stage_h * 0.54).clamp(420.0, 790.0);
-            let theta = offset * 0.58;
+            let hero_h = (stage_avail_h * 0.88).clamp(260.0, 580.0 * dpi);
+            let hero_w = (hero_h * 0.54).min(stage_w * 0.175).max(140.0);
+            let theta = offset * 0.56;
             let cos_t = theta.cos().max(0.0);
             let sin_t = theta.sin();
-            let scale = (0.70 + 0.30 * cos_t.powf(0.85)).clamp(0.62, 1.0);
+            let scale = (0.68 + 0.32 * cos_t.powf(0.85)).clamp(0.60, 1.0);
             let op = if abs_off < 1.35 {
-                (1.0 - (abs_off * 0.08)).clamp(0.82, 1.0)
+                (1.0 - abs_off * 0.08).clamp(0.80, 1.0)
             } else {
-                (1.0 - (abs_off - 1.0) * 0.62).clamp(0.0, 0.82)
+                (1.0 - (abs_off - 1.0) * 0.58).clamp(0.0, 0.80)
             };
             CardPose {
                 x: cx + sin_t * (hero_w * 1.62),
@@ -1970,10 +2593,10 @@ fn compute_style_pose(
                 rot: 0.0,
                 skew_x: 0.0,
                 tilt_y: 0.0,
-                corner_rad: 16.0 * s,
-                border_px: if is_hero { 1.8 } else { 0.0 },
+                corner_rad: radius_card,
+                border_px: if is_hero { 1.8 * dpi } else { 0.0 },
                 opacity: op,
-                depth_dim: (0.48 + 0.52 * cos_t.powf(1.3)).clamp(0.45, 1.0),
+                depth_dim: (0.46 + 0.54 * cos_t.powf(1.25)).clamp(0.42, 1.0),
                 z: 200 - (abs_off * 40.0) as i32,
                 is_hero,
             }
@@ -2149,6 +2772,13 @@ pub fn self_test_directcomposition() -> Result<[u8; 4], String> {
             return Err(format!("Outside card was not transparent BGRA={corner_bgra:?}"));
         }
 
+        // Also test cached blurred backdrop pass (PassMode = 2.0) on offscreen texture!
+        let blurred = blur_wallpaper_for_backdrop(&test_img);
+        if blurred.width < 16 || blurred.height < 16 {
+            return Err(format!("Blurred backdrop size unexpected: {}x{}", blurred.width, blurred.height));
+        }
+        let blur_srv = create_texture_srv(&dev, &blurred).ok_or("blur SRV failed")?;
+
         let cls = to_wide_null("WallFlowRustSelfTestDComp");
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let arrow = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
@@ -2240,6 +2870,11 @@ pub fn self_test_directcomposition() -> Result<[u8; 4], String> {
             .CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)
             .map_err(|e| format!("CreateSolidColorBrush: {e}"))?;
 
+        let blur_cb = CardCB {
+            pass_mode: 2.0,
+            backdrop_dim: 0.52,
+            ..card_cb
+        };
         for _ in 0..2 {
             ctx.ClearRenderTargetView(&rtv, &clear);
             ctx.RSSetViewports(Some(&[vp]));
@@ -2251,6 +2886,10 @@ pub fn self_test_directcomposition() -> Result<[u8; 4], String> {
             ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
             ctx.VSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
             ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
+            ctx.UpdateSubresource(&cb, 0, None, &blur_cb as *const _ as *const _, 0, 0);
+            ctx.PSSetShaderResources(0, Some(&[Some(blur_srv.clone())]));
+            ctx.Draw(4, 0);
+            ctx.UpdateSubresource(&cb, 0, None, &card_cb as *const _ as *const _, 0, 0);
             ctx.PSSetShaderResources(0, Some(&[Some(test_srv.clone())]));
             ctx.Draw(4, 0);
             ctx.OMSetRenderTargets(None, None);

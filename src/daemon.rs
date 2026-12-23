@@ -88,7 +88,7 @@ pub fn trigger_random_inprocess() {
 
 pub fn open_or_focus_settings() {
     unsafe {
-        let title = to_wide_null("WallFlow Studio — Settings");
+        let title = to_wide_null("WallFlow — Settings");
         if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) {
             if !hwnd.0.is_null() {
                 let _ = SetForegroundWindow(hwnd);
@@ -321,9 +321,9 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, flags, id, PCWSTR(w.as_ptr()));
     };
 
-    add(CMD_OPEN_PICKER, "Open WallFlow Picker  (Alt+W)", MF_STRING);
+    add(CMD_OPEN_PICKER, "Open Picker  (Alt+W)", MF_STRING);
     add(CMD_RANDOM, "Random Wallpaper  (Alt+Shift+W)", MF_STRING);
-    add(CMD_SETTINGS, "Settings Studio (API, Styles, Automation)...", MF_STRING);
+    add(CMD_SETTINGS, "Settings...", MF_STRING);
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let startup_flag = if is_startup_enabled() { MF_STRING | MF_CHECKED } else { MF_STRING | MF_UNCHECKED };
     add(CMD_STARTUP, "Start with Windows", startup_flag);

@@ -49,7 +49,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const TRANSITION_MUTEX_NAME: &str = "Local\\WallFlow_TransitionRunning_v1";
+const FIXED_FEATHER: f32 = 0.055;
+const FIXED_INTENSITY: f32 = 1.0;
+const FIXED_HOLD_MS: f32 = 420.0;
 static TRANSITION_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+fn ease_out_smooth(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
 
 /// Cross-process + cross-thread non-blocking lock. If a transition is already running,
 /// `try_acquire()` returns `None` immediately so the new request is ignored.
@@ -551,11 +559,11 @@ pub fn run_transition_fast(
                     progress,
                     mode: (resolved as u32) as f32,
                     aspect: ov.width as f32 / ov.height.max(1) as f32,
-                    feather: cfg.feather.clamp(0.005, 0.18),
+                    feather: FIXED_FEATHER,
                     origin: ov.origin,
                     old_uv_scale: ov.old_uv_scale,
                     new_uv_scale: ov.new_uv_scale,
-                    intensity: cfg.intensity.clamp(0.2, 2.0),
+                    intensity: FIXED_INTENSITY,
                     pad0: 0.0,
                 };
                 ctx.UpdateSubresource(&cb, 0, None, &data as *const _ as *const _, 0, 0);
@@ -616,7 +624,7 @@ pub fn run_transition_fast(
             }
 
             let raw_t = (start.elapsed().as_secs_f32() / dur).clamp(0.0, 1.0);
-            let eased = cfg.easing.evaluate(raw_t);
+            let eased = ease_out_smooth(raw_t);
             draw_all(eased, true);
 
             if raw_t >= 1.0 {
@@ -647,12 +655,7 @@ pub fn run_transition_fast(
         }
 
         let file_mb = fs::metadata(&ready_path).map(|m| m.len() as f32 / (1024.0 * 1024.0)).unwrap_or(1.0);
-        let base_hold = if all_are_workerw {
-            cfg.flash_hold_ms.min(550) as f32
-        } else {
-            cfg.flash_hold_ms as f32
-        };
-        let hold_ms = (base_hold + (file_mb * 28.0).min(380.0)).clamp(240.0, 2200.0) as u64;
+        let hold_ms = (FIXED_HOLD_MS + (file_mb * 28.0).min(380.0)).clamp(240.0, 900.0) as u64;
         let hold_start = Instant::now();
         while hold_start.elapsed() < Duration::from_millis(hold_ms) {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {

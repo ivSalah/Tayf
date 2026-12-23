@@ -82,70 +82,6 @@ impl TransitionKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub enum EasingKind {
-    SilkOut,
-    SmoothInOut,
-    SnappyExpo,
-    Linear,
-}
-
-impl<'de> Deserialize<'de> for EasingKind {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let val = serde_json::Value::deserialize(deserializer)?;
-        Ok(match val.as_str() {
-            Some("SilkOut") => Self::SilkOut,
-            Some("SmoothInOut") => Self::SmoothInOut,
-            Some("SnappyExpo") => Self::SnappyExpo,
-            Some("Linear") => Self::Linear,
-            _ => Self::SilkOut,
-        })
-    }
-}
-
-impl EasingKind {
-    pub const ALL: &'static [EasingKind] = &[
-        Self::SilkOut,
-        Self::SmoothInOut,
-        Self::SnappyExpo,
-        Self::Linear,
-    ];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::SilkOut => "Silk Out",
-            Self::SmoothInOut => "In-Out",
-            Self::SnappyExpo => "Snappy",
-            Self::Linear => "Linear",
-        }
-    }
-
-    pub fn evaluate(self, t: f32) -> f32 {
-        let t = t.clamp(0.0, 1.0);
-        match self {
-            Self::Linear => t,
-            Self::SmoothInOut => {
-                if t < 0.5 {
-                    4.0 * t * t * t
-                } else {
-                    1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
-                }
-            }
-            Self::SnappyExpo => {
-                if t >= 1.0 {
-                    1.0
-                } else {
-                    1.0 - 2.0f32.powf(-9.5 * t)
-                }
-            }
-            Self::SilkOut => 1.0 - (1.0 - t).powf(3.5),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum OriginKind {
     Cursor,
     Center,
@@ -186,7 +122,7 @@ impl OriginKind {
             Self::Center => "Center",
             Self::TopLeft => "Top-Left",
             Self::BottomRight => "Bottom-Right",
-            Self::RandomCorner => "Rand Corner",
+            Self::RandomCorner => "Random Corner",
         }
     }
 }
@@ -269,18 +205,15 @@ pub struct AppConfig {
     pub wallhaven_purity: String,
     pub wallhaven_query: String,
 
-    // GPU Shader Transitions
+    // Transitions
     pub transition: TransitionKind,
     pub duration_secs: f32,
-    pub easing: EasingKind,
     pub origin: OriginKind,
-    pub feather: f32,
-    pub intensity: f32,
-    pub flash_hold_ms: u32,
     pub target_monitor: i32,
 
-    // Floating Picker
+    // Picker
     pub picker_style: PickerStyle,
+    pub background_blur: bool,
     pub dynamic_accent: bool,
     pub dim_opacity: f32,
 
@@ -321,15 +254,12 @@ impl Default for AppConfig {
             wallhaven_query: String::new(),
             transition: TransitionKind::Ripple,
             duration_secs: 0.65,
-            easing: EasingKind::SilkOut,
             origin: OriginKind::Cursor,
-            feather: 0.055,
-            intensity: 1.0,
-            flash_hold_ms: 420,
             target_monitor: -1,
             picker_style: PickerStyle::Coverflow,
+            background_blur: true,
             dynamic_accent: true,
-            dim_opacity: 0.36,
+            dim_opacity: 0.56,
             auto_switch_minutes: 0,
             pause_when_fullscreen: true,
             use_day_night_folders: false,

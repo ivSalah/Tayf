@@ -1,4 +1,4 @@
-use crate::config::{AppConfig, EasingKind, OriginKind, PickerStyle, TransitionKind};
+use crate::config::{AppConfig, OriginKind, PickerStyle, TransitionKind};
 use crate::daemon::spawn_self;
 use crate::wallhaven::search_wallhaven;
 use crate::win_util::{enum_monitors, is_startup_enabled, set_startup_enabled};
@@ -8,13 +8,27 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
 
+// Design tokens (calm dark surface, quiet borders, subtle accent, no glow)
+const COL_BG: egui::Color32 = egui::Color32::from_rgb(11, 12, 15);        // #0B0C0F
+const COL_SURFACE: egui::Color32 = egui::Color32::from_rgb(23, 25, 30);   // #17191E
+const COL_SURFACE_HOVER: egui::Color32 = egui::Color32::from_rgb(31, 34, 41);
+const COL_BORDER: egui::Color32 = egui::Color32::from_rgb(38, 42, 50);    // #262A32
+const COL_TEXT: egui::Color32 = egui::Color32::from_rgb(236, 238, 242);   // #ECEEF2
+const COL_MUTED: egui::Color32 = egui::Color32::from_rgb(154, 161, 173);  // #9AA1AD
+const COL_ACCENT: egui::Color32 = egui::Color32::from_rgb(122, 162, 247); // #7AA2F7
+const COL_ACCENT_SOFT: egui::Color32 = egui::Color32::from_rgb(29, 38, 56);
+const COL_OK: egui::Color32 = egui::Color32::from_rgb(142, 208, 162);
+const COL_ERR: egui::Color32 = egui::Color32::from_rgb(235, 132, 148);
+
+const CARD_RADIUS: f32 = 16.0;
+const CONTROL_RADIUS: f32 = 10.0;
+const BTN_MIN_H: f32 = 44.0;
+
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Tab {
+    Library,
     Transitions,
-    PickerStyle,
-    Wallhaven,
-    Automation,
-    System,
+    General,
 }
 
 struct SettingsApp {
@@ -24,6 +38,7 @@ struct SettingsApp {
     startup: bool,
     monitors: Vec<String>,
     api_status: String,
+    api_ok: Option<bool>,
     api_testing: bool,
     api_rx: Option<Receiver<Result<usize, String>>>,
     cache_status: String,
@@ -34,30 +49,32 @@ pub fn run_settings_window() {
     let monitors: Vec<String> = enum_monitors()
         .iter()
         .enumerate()
-        .map(|(i, m)| format!("Monitor {} ({}×{})", i + 1, m.width(), m.height()))
+        .map(|(i, m)| format!("Monitor {} ({} × {})", i + 1, m.width(), m.height()))
         .collect();
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([880.0, 610.0])
-            .with_min_inner_size([740.0, 520.0])
-            .with_title("WallFlow Studio — Settings"),
+            .with_min_inner_size([760.0, 520.0])
+            .with_title("WallFlow — Settings"),
         ..Default::default()
     };
 
     let _ = eframe::run_native(
-        "WallFlow Studio",
+        "WallFlow — Settings",
         native_options,
         Box::new(move |cc| {
-            apply_obsidian_theme(&cc.egui_ctx);
+            configure_fonts(&cc.egui_ctx);
+            apply_calm_theme(&cc.egui_ctx);
             let baseline_cfg = cfg.clone();
             Ok(Box::new(SettingsApp {
                 cfg,
                 baseline_cfg,
-                tab: Tab::Wallhaven,
+                tab: Tab::Library,
                 startup: is_startup_enabled(),
                 monitors,
                 api_status: String::new(),
+                api_ok: None,
                 api_testing: false,
                 api_rx: None,
                 cache_status: String::new(),
@@ -66,27 +83,60 @@ pub fn run_settings_window() {
     );
 }
 
-fn apply_obsidian_theme(ctx: &egui::Context) {
+fn configure_fonts(ctx: &egui::Context) {
+    let segoe_path = Path::new("C:\\Windows\\Fonts\\segoeui.ttf");
+    if let Ok(bytes) = fs::read(segoe_path) {
+        let mut fonts = egui::FontDefinitions::default();
+        fonts
+            .font_data
+            .insert("segoe_ui".into(), egui::FontData::from_owned(bytes));
+        if let Some(prop) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+            prop.insert(0, "segoe_ui".into());
+        }
+        ctx.set_fonts(fonts);
+    }
+}
+
+fn apply_calm_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = egui::Color32::from_rgb(13, 14, 23);
-    visuals.panel_fill = egui::Color32::from_rgb(13, 14, 23);
-    visuals.extreme_bg_color = egui::Color32::from_rgb(9, 10, 17);
-    visuals.faint_bg_color = egui::Color32::from_rgb(20, 22, 34);
-    visuals.selection.bg_fill = egui::Color32::from_rgb(137, 180, 250);
-    visuals.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(10, 11, 18));
-    visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(22, 24, 38);
-    visuals.widgets.noninteractive.fg_stroke.color = egui::Color32::from_rgb(205, 214, 244);
-    visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(28, 31, 48);
-    visuals.widgets.inactive.rounding = egui::Rounding::same(8.0);
-    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(44, 49, 74);
-    visuals.widgets.hovered.rounding = egui::Rounding::same(8.0);
-    visuals.widgets.active.bg_fill = egui::Color32::from_rgb(137, 180, 250);
-    visuals.widgets.active.rounding = egui::Rounding::same(8.0);
+    visuals.window_fill = COL_BG;
+    visuals.panel_fill = COL_BG;
+    visuals.extreme_bg_color = COL_BG;
+    visuals.faint_bg_color = COL_SURFACE;
+    visuals.override_text_color = Some(COL_TEXT);
+
+    visuals.selection.bg_fill = COL_ACCENT_SOFT;
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, COL_ACCENT);
+
+    visuals.widgets.noninteractive.bg_fill = COL_SURFACE;
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, COL_BORDER);
+    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, COL_TEXT);
+    visuals.widgets.noninteractive.rounding = egui::Rounding::same(CONTROL_RADIUS);
+
+    visuals.widgets.inactive.bg_fill = COL_SURFACE;
+    visuals.widgets.inactive.weak_bg_fill = COL_SURFACE;
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, COL_BORDER);
+    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, COL_TEXT);
+    visuals.widgets.inactive.rounding = egui::Rounding::same(CONTROL_RADIUS);
+
+    visuals.widgets.hovered.bg_fill = COL_SURFACE_HOVER;
+    visuals.widgets.hovered.weak_bg_fill = COL_SURFACE_HOVER;
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, COL_ACCENT);
+    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, COL_TEXT);
+    visuals.widgets.hovered.rounding = egui::Rounding::same(CONTROL_RADIUS);
+
+    visuals.widgets.active.bg_fill = COL_ACCENT_SOFT;
+    visuals.widgets.active.weak_bg_fill = COL_ACCENT_SOFT;
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, COL_ACCENT);
+    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, COL_TEXT);
+    visuals.widgets.active.rounding = egui::Rounding::same(CONTROL_RADIUS);
+
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(8.0, 9.0);
-    style.spacing.button_padding = egui::vec2(12.0, 6.0);
+    style.spacing.item_spacing = egui::vec2(10.0, 12.0);
+    style.spacing.button_padding = egui::vec2(14.0, 10.0);
+    style.spacing.interact_size.y = BTN_MIN_H;
     ctx.set_style(style);
 }
 
@@ -94,16 +144,18 @@ impl eframe::App for SettingsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let mut dirty = false;
 
-        // Poll background Wallhaven API test without blocking the UI thread.
+        // Poll background Wallhaven API test without blocking UI frames.
         if let Some(ref rx) = self.api_rx {
             match rx.try_recv() {
                 Ok(Ok(n)) => {
-                    self.api_status = format!("Connected. Fetched {n} wallpapers.");
+                    self.api_status = format!("Connected. Found {n} wallpapers.");
+                    self.api_ok = Some(true);
                     self.api_testing = false;
                     self.api_rx = None;
                 }
                 Ok(Err(e)) => {
-                    self.api_status = format!("Error: {e}");
+                    self.api_status = e;
+                    self.api_ok = Some(false);
                     self.api_testing = false;
                     self.api_rx = None;
                 }
@@ -117,99 +169,98 @@ impl eframe::App for SettingsApp {
             }
         }
 
-        // Sleek Left Sidebar
+        // Quiet left sidebar (Library, Transitions, General)
         egui::SidePanel::left("sidebar")
             .resizable(false)
-            .exact_width(205.0)
+            .exact_width(212.0)
             .frame(
                 egui::Frame::none()
-                    .fill(egui::Color32::from_rgb(10, 11, 18))
-                    .inner_margin(egui::Margin::same(14.0)),
+                    .fill(COL_BG)
+                    .stroke(egui::Stroke::new(1.0_f32, COL_BORDER))
+                    .inner_margin(egui::Margin::same(16.0)),
             )
             .show(ctx, |ui| {
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("WALLFLOW")
-                            .strong()
-                            .size(17.0)
-                            .color(egui::Color32::from_rgb(137, 180, 250)),
-                    );
-                    ui.label(
-                        egui::RichText::new("v3.0")
-                            .size(11.0)
-                            .color(egui::Color32::from_rgb(203, 166, 247)),
-                    );
-                });
                 ui.label(
-                    egui::RichText::new("Rust · DX11 · DirectComposition")
-                        .size(10.5)
-                        .color(egui::Color32::from_rgb(130, 138, 168)),
+                    egui::RichText::new("WallFlow")
+                        .strong()
+                        .size(19.0)
+                        .color(COL_TEXT),
                 );
-                ui.add_space(16.0);
+                ui.label(
+                    egui::RichText::new("Settings")
+                        .size(12.5)
+                        .color(COL_MUTED),
+                );
+                ui.add_space(18.0);
 
                 let nav_items = [
-                    (Tab::Wallhaven, "Wallhaven & Folders"),
+                    (Tab::Library, "Library"),
                     (Tab::Transitions, "Transitions"),
-                    (Tab::PickerStyle, "Picker Style"),
-                    (Tab::Automation, "Automation"),
-                    (Tab::System, "System"),
+                    (Tab::General, "General"),
                 ];
 
                 for (t, label) in nav_items {
                     let selected = self.tab == t;
-                    let btn = egui::Button::new(
-                        egui::RichText::new(label).size(13.0).color(if selected {
-                            egui::Color32::from_rgb(10, 11, 18)
-                        } else {
-                            egui::Color32::from_rgb(205, 214, 244)
-                        }),
-                    )
-                    .fill(if selected {
-                        egui::Color32::from_rgb(137, 180, 250)
+                    let fill = if selected {
+                        COL_ACCENT_SOFT
                     } else {
                         egui::Color32::TRANSPARENT
-                    })
-                    .min_size(egui::vec2(176.0, 34.0));
+                    };
+                    let stroke = if selected {
+                        egui::Stroke::new(1.0_f32, COL_ACCENT)
+                    } else {
+                        egui::Stroke::NONE
+                    };
+                    let text_col = if selected { COL_TEXT } else { COL_MUTED };
+                    let btn = egui::Button::new(
+                        egui::RichText::new(label).size(14.0).color(text_col),
+                    )
+                    .fill(fill)
+                    .stroke(stroke)
+                    .rounding(egui::Rounding::same(CONTROL_RADIUS))
+                    .min_size(egui::vec2(180.0, BTN_MIN_H));
                     if ui.add(btn).clicked() {
                         self.tab = t;
                     }
                 }
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                    ui.add_space(4.0);
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new("▶  Open Picker (Alt+W)")
-                                    .strong()
-                                    .color(egui::Color32::from_rgb(10, 11, 18)),
-                            )
-                            .fill(egui::Color32::from_rgb(203, 166, 247))
-                            .min_size(egui::vec2(176.0, 34.0)),
-                        )
-                        .clicked()
-                    {
+                    ui.add_space(2.0);
+                    let open_btn = egui::Button::new(
+                        egui::RichText::new("Open Picker (Alt+W)")
+                            .size(13.5)
+                            .color(COL_BG)
+                            .strong(),
+                    )
+                    .fill(COL_ACCENT)
+                    .rounding(egui::Rounding::same(CONTROL_RADIUS))
+                    .min_size(egui::vec2(180.0, BTN_MIN_H));
+                    if ui.add(open_btn).clicked() {
                         self.cfg.save_diff(&mut self.baseline_cfg);
                         spawn_self("--picker");
                     }
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("Changes save automatically")
+                            .size(11.5)
+                            .color(COL_MUTED),
+                    );
                 });
             });
 
-        // Main Scrollable Content
+        // Main scrollable content panel
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
-                    .fill(egui::Color32::from_rgb(15, 17, 27))
-                    .inner_margin(egui::Margin::same(22.0)),
+                    .fill(COL_BG)
+                    .inner_margin(egui::Margin::same(24.0)),
             )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
-                    Tab::Wallhaven => dirty |= self.ui_wallhaven(ui),
+                    Tab::Library => dirty |= self.ui_library(ui),
                     Tab::Transitions => dirty |= self.ui_transitions(ui),
-                    Tab::PickerStyle => dirty |= self.ui_picker(ui),
-                    Tab::Automation => dirty |= self.ui_automation(ui),
-                    Tab::System => dirty |= self.ui_system(ui),
+                    Tab::General => dirty |= self.ui_general(ui),
                 });
             });
 
@@ -222,100 +273,167 @@ impl eframe::App for SettingsApp {
 impl SettingsApp {
     fn card_frame() -> egui::Frame {
         egui::Frame::none()
-            .fill(egui::Color32::from_rgb(22, 25, 39))
-            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(44, 49, 72)))
-            .rounding(egui::Rounding::same(12.0))
-            .inner_margin(egui::Margin::same(15.0))
+            .fill(COL_SURFACE)
+            .stroke(egui::Stroke::new(1.0_f32, COL_BORDER))
+            .rounding(egui::Rounding::same(CARD_RADIUS))
+            .inner_margin(egui::Margin::same(18.0))
     }
 
-    fn section_title(ui: &mut egui::Ui, title: &str) {
+    fn section_heading(ui: &mut egui::Ui, title: &str, subtitle: &str) {
         ui.label(
             egui::RichText::new(title)
-                .size(11.0)
+                .size(20.0)
                 .strong()
-                .color(egui::Color32::from_rgb(137, 180, 250)),
+                .color(COL_TEXT),
+        );
+        ui.label(egui::RichText::new(subtitle).size(13.0).color(COL_MUTED));
+        ui.add_space(8.0);
+    }
+
+    fn card_label(ui: &mut egui::Ui, title: &str) {
+        ui.label(
+            egui::RichText::new(title)
+                .size(13.0)
+                .strong()
+                .color(COL_TEXT),
         );
         ui.add_space(4.0);
     }
 
-    fn ui_wallhaven(&mut self, ui: &mut egui::Ui) -> bool {
-        let mut dirty = false;
-        ui.heading("Wallhaven API & Folders");
-        ui.label("Choose your local folder, custom Wallhaven save path, and optional API key.");
-        ui.add_space(8.0);
+    fn action_button(ui: &mut egui::Ui, label: &str, min_w: f32) -> egui::Response {
+        ui.add(
+            egui::Button::new(egui::RichText::new(label).size(13.5).color(COL_TEXT))
+                .fill(COL_BG)
+                .stroke(egui::Stroke::new(1.0_f32, COL_BORDER))
+                .rounding(egui::Rounding::same(CONTROL_RADIUS))
+                .min_size(egui::vec2(min_w, BTN_MIN_H)),
+        )
+    }
 
-        // Local Folder
+    fn choice_chip(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
+        let fill = if selected { COL_ACCENT_SOFT } else { COL_BG };
+        let stroke = if selected {
+            egui::Stroke::new(1.0_f32, COL_ACCENT)
+        } else {
+            egui::Stroke::new(1.0_f32, COL_BORDER)
+        };
+        let color = if selected { COL_TEXT } else { COL_MUTED };
+        ui.add(
+            egui::Button::new(egui::RichText::new(label).size(13.5).color(color))
+                .fill(fill)
+                .stroke(stroke)
+                .rounding(egui::Rounding::same(CONTROL_RADIUS))
+                .min_size(egui::vec2(88.0, BTN_MIN_H)),
+        )
+    }
+
+    fn text_field(ui: &mut egui::Ui, value: &mut String, hint: &str, width: f32) -> egui::Response {
+        ui.add(
+            egui::TextEdit::singleline(value)
+                .hint_text(hint)
+                .desired_width(width)
+                .min_size(egui::vec2(width, BTN_MIN_H))
+                .vertical_align(egui::Align::Center)
+                .margin(egui::Margin::symmetric(12.0, 10.0)),
+        )
+    }
+
+    fn ui_library(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut dirty = false;
+        Self::section_heading(
+            ui,
+            "Library",
+            "Choose your wallpaper folders and Wallhaven browse options.",
+        );
+
+        // Local wallpapers folder
         Self::card_frame().show(ui, |ui| {
-            Self::section_title(ui, "LOCAL WALLPAPERS FOLDER");
+            Self::card_label(ui, "Local folder");
             ui.horizontal(|ui| {
-                if ui
-                    .add(egui::TextEdit::singleline(&mut self.cfg.wallpaper_folder).desired_width(410.0))
-                    .changed()
+                if Self::text_field(
+                    ui,
+                    &mut self.cfg.wallpaper_folder,
+                    "Select a folder with images...",
+                    380.0,
+                )
+                .changed()
                 {
                     dirty = true;
                 }
-                if ui.button("📁 Browse").clicked() {
+                if Self::action_button(ui, "Browse", 90.0).clicked() {
                     if let Some(p) = rfd::FileDialog::new().pick_folder() {
                         self.cfg.wallpaper_folder = p.to_string_lossy().into_owned();
                         dirty = true;
                     }
                 }
-                if ui.button("Open").clicked() {
+                if Self::action_button(ui, "Open", 76.0).clicked() {
                     open_in_explorer(&self.cfg.wallpaper_folder);
                 }
             });
         });
 
-        // Wallhaven Download Path (User's Choice!)
+        // Wallhaven download folder
         Self::card_frame().show(ui, |ui| {
-            Self::section_title(ui, "WALLHAVEN DOWNLOAD SAVE PATH (YOUR CHOICE)");
+            Self::card_label(ui, "Wallhaven download folder");
+            ui.label(
+                egui::RichText::new("Downloaded Wallhaven wallpapers are saved to this folder.")
+                    .size(12.5)
+                    .color(COL_MUTED),
+            );
             ui.horizontal(|ui| {
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.cfg.wallhaven_download_folder)
-                            .desired_width(410.0),
-                    )
-                    .changed()
+                if Self::text_field(
+                    ui,
+                    &mut self.cfg.wallhaven_download_folder,
+                    "Choose where downloaded wallpapers go...",
+                    380.0,
+                )
+                .changed()
                 {
                     dirty = true;
                 }
-                if ui.button("📁 Choose Path").clicked() {
+                if Self::action_button(ui, "Browse", 90.0).clicked() {
                     if let Some(p) = rfd::FileDialog::new().pick_folder() {
                         self.cfg.wallhaven_download_folder = p.to_string_lossy().into_owned();
                         dirty = true;
                     }
                 }
-                if ui.button("Open").clicked() {
+                if Self::action_button(ui, "Open", 76.0).clicked() {
                     open_in_explorer(&self.cfg.wallhaven_download_folder);
                 }
             });
         });
 
-        // Wallhaven API Key + Categories + Sort
+        // Wallhaven API key, sorting & categories
         Self::card_frame().show(ui, |ui| {
-            Self::section_title(ui, "WALLHAVEN API KEY (OPTIONAL)");
+            Self::card_label(ui, "Wallhaven API key");
             ui.label(
-                egui::RichText::new("Public SFW works with no key. Paste your wallhaven.cc API key for higher limits & purity options.")
-                    .size(11.5)
-                    .color(egui::Color32::from_rgb(150, 158, 186)),
+                egui::RichText::new("Optional. Public SFW search works without a key.")
+                    .size(12.5)
+                    .color(COL_MUTED),
             );
             ui.horizontal(|ui| {
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.cfg.wallhaven_api_key)
-                            .hint_text("Paste your Wallhaven API key here...")
-                            .desired_width(440.0),
-                    )
-                    .changed()
+                if Self::text_field(
+                    ui,
+                    &mut self.cfg.wallhaven_api_key,
+                    "Paste API key (optional)",
+                    445.0,
+                )
+                .changed()
                 {
                     dirty = true;
                 }
-                let test_btn = ui.add_enabled(
-                    !self.api_testing,
-                    egui::Button::new(if self.api_testing { "Testing..." } else { "Test API" }),
-                );
-                if test_btn.clicked() {
+                let btn = egui::Button::new(
+                    egui::RichText::new(if self.api_testing { "Testing..." } else { "Test API" })
+                        .size(13.5)
+                        .color(COL_TEXT),
+                )
+                .fill(COL_BG)
+                .stroke(egui::Stroke::new(1.0_f32, COL_BORDER))
+                .rounding(egui::Rounding::same(CONTROL_RADIUS))
+                .min_size(egui::vec2(106.0, BTN_MIN_H));
+                if ui.add_enabled(!self.api_testing, btn).clicked() {
                     self.api_testing = true;
+                    self.api_ok = None;
                     self.api_status = "Testing connection...".into();
                     let (tx, rx) = mpsc::channel();
                     let q = self.cfg.wallhaven_query.clone();
@@ -333,29 +451,32 @@ impl SettingsApp {
             });
 
             if !self.api_status.is_empty() {
-                let col = if self.api_status.starts_with("Connected") {
-                    egui::Color32::from_rgb(166, 227, 161)
-                } else if self.api_status.starts_with("Error") {
-                    egui::Color32::from_rgb(243, 139, 168)
-                } else {
-                    egui::Color32::from_rgb(154, 161, 173)
+                let col = match self.api_ok {
+                    Some(true) => COL_OK,
+                    Some(false) => COL_ERR,
+                    None => COL_MUTED,
                 };
-                ui.label(egui::RichText::new(&self.api_status).color(col));
+                ui.label(egui::RichText::new(&self.api_status).size(12.5).color(col));
             }
 
             ui.add_space(6.0);
-            Self::section_title(ui, "DEFAULT SORTING");
+            Self::card_label(ui, "Sorting");
             ui.horizontal_wrapped(|ui| {
-                for s in ["toplist", "hot", "views", "random"] {
-                    if ui.selectable_label(self.cfg.wallhaven_sorting == s, s).clicked() {
-                        self.cfg.wallhaven_sorting = s.into();
+                for (id, label) in [
+                    ("toplist", "Toplist"),
+                    ("hot", "Hot"),
+                    ("views", "Views"),
+                    ("random", "Random"),
+                ] {
+                    if Self::choice_chip(ui, self.cfg.wallhaven_sorting == id, label).clicked() {
+                        self.cfg.wallhaven_sorting = id.into();
                         dirty = true;
                     }
                 }
             });
 
-            ui.add_space(4.0);
-            Self::section_title(ui, "CATEGORIES");
+            ui.add_space(6.0);
+            Self::card_label(ui, "Categories");
             let chars: Vec<char> = if self.cfg.wallhaven_categories.len() == 3 {
                 self.cfg.wallhaven_categories.chars().collect()
             } else {
@@ -364,19 +485,34 @@ impl SettingsApp {
             let mut g = chars[0] == '1';
             let mut a = chars[1] == '1';
             let mut p = chars[2] == '1';
+            let mut cat_changed = false;
             ui.horizontal(|ui| {
-                if ui.checkbox(&mut g, "General").changed() { dirty = true; }
-                if ui.checkbox(&mut a, "Anime").changed() { dirty = true; }
-                if ui.checkbox(&mut p, "People").changed() { dirty = true; }
+                if Self::choice_chip(ui, g, "General").clicked() {
+                    g = !g;
+                    cat_changed = true;
+                }
+                if Self::choice_chip(ui, a, "Anime").clicked() {
+                    a = !a;
+                    cat_changed = true;
+                }
+                if Self::choice_chip(ui, p, "People").clicked() {
+                    p = !p;
+                    cat_changed = true;
+                }
             });
-            if dirty {
-                if !g && !a && !p { g = true; a = true; p = true; }
+            if cat_changed {
+                if !g && !a && !p {
+                    g = true;
+                    a = true;
+                    p = true;
+                }
                 self.cfg.wallhaven_categories = format!(
                     "{}{}{}",
                     if g { '1' } else { '0' },
                     if a { '1' } else { '0' },
                     if p { '1' } else { '0' }
                 );
+                dirty = true;
             }
         });
 
@@ -386,21 +522,43 @@ impl SettingsApp {
     fn ui_transitions(&mut self, ui: &mut egui::Ui) -> bool {
         let mut dirty = false;
         ui.horizontal(|ui| {
-            ui.heading("Transitions");
+            ui.vertical(|ui| {
+                ui.label(
+                    egui::RichText::new("Transitions")
+                        .size(20.0)
+                        .strong()
+                        .color(COL_TEXT),
+                );
+                ui.label(
+                    egui::RichText::new("Choose how wallpapers change on your desktop.")
+                        .size(13.0)
+                        .color(COL_MUTED),
+                );
+            });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Preview Transition").clicked() {
+                let preview = egui::Button::new(
+                    egui::RichText::new("Preview")
+                        .size(13.5)
+                        .strong()
+                        .color(COL_BG),
+                )
+                .fill(COL_ACCENT)
+                .rounding(egui::Rounding::same(CONTROL_RADIUS))
+                .min_size(egui::vec2(116.0, BTN_MIN_H));
+                if ui.add(preview).clicked() {
                     self.cfg.save_diff(&mut self.baseline_cfg);
                     spawn_self("--random");
                 }
             });
         });
-        ui.add_space(6.0);
+        ui.add_space(8.0);
 
+        // Effect
         Self::card_frame().show(ui, |ui| {
-            Self::section_title(ui, "TRANSITION SHADER (press T in Picker)");
+            Self::card_label(ui, "Effect");
             ui.horizontal_wrapped(|ui| {
                 for &tr in TransitionKind::ALL {
-                    if ui.selectable_label(self.cfg.transition == tr, tr.name()).clicked() {
+                    if Self::choice_chip(ui, self.cfg.transition == tr, tr.name()).clicked() {
                         self.cfg.transition = tr;
                         dirty = true;
                     }
@@ -408,66 +566,46 @@ impl SettingsApp {
             });
         });
 
+        // Speed (0.4 / 0.65 / 1.0 s)
         Self::card_frame().show(ui, |ui| {
-            Self::section_title(ui, "SHADER TUNING & ANTI-FLASH");
-            if ui
-                .add(egui::Slider::new(&mut self.cfg.duration_secs, 0.20..=1.80).text("Duration (s)"))
-                .changed()
-            {
-                dirty = true;
-            }
-            if ui
-                .add(egui::Slider::new(&mut self.cfg.feather, 0.01..=0.16).text("Edge Softness (Feather)"))
-                .changed()
-            {
-                dirty = true;
-            }
-            if ui
-                .add(egui::Slider::new(&mut self.cfg.intensity, 0.3..=1.8).text("Effect Intensity"))
-                .changed()
-            {
-                dirty = true;
-            }
-            if ui
-                .add(egui::Slider::new(&mut self.cfg.flash_hold_ms, 400..=2200).text("Anti-Flash Hold (ms)"))
-                .changed()
-            {
-                dirty = true;
-            }
-        });
-
-        Self::card_frame().show(ui, |ui| {
-            Self::section_title(ui, "EASING CURVE");
-            ui.horizontal_wrapped(|ui| {
-                for &e in EasingKind::ALL {
-                    if ui.selectable_label(self.cfg.easing == e, e.name()).clicked() {
-                        self.cfg.easing = e;
+            Self::card_label(ui, "Speed");
+            ui.horizontal(|ui| {
+                for (secs, label) in [
+                    (0.40_f32, "Fast (0.4 s)"),
+                    (0.65_f32, "Balanced (0.65 s)"),
+                    (1.00_f32, "Calm (1.0 s)"),
+                ] {
+                    let selected = (self.cfg.duration_secs - secs).abs() < 0.08;
+                    if Self::choice_chip(ui, selected, label).clicked() {
+                        self.cfg.duration_secs = secs;
                         dirty = true;
                     }
                 }
             });
-            ui.add_space(4.0);
-            Self::section_title(ui, "ORIGIN POINT");
+        });
+
+        // Start point & monitor
+        Self::card_frame().show(ui, |ui| {
+            Self::card_label(ui, "Start point");
             ui.horizontal_wrapped(|ui| {
                 for &o in OriginKind::ALL {
-                    if ui.selectable_label(self.cfg.origin == o, o.name()).clicked() {
+                    if Self::choice_chip(ui, self.cfg.origin == o, o.name()).clicked() {
                         self.cfg.origin = o;
                         dirty = true;
                     }
                 }
             });
-            ui.add_space(4.0);
-            Self::section_title(ui, "TARGET MONITOR");
+
+            ui.add_space(8.0);
+            Self::card_label(ui, "Monitor");
             ui.horizontal_wrapped(|ui| {
-                if ui
-                    .selectable_label(self.cfg.target_monitor < 0, format!("All Monitors ({})", self.monitors.len()))
-                    .clicked()
-                {
+                let all_lbl = format!("All Monitors ({})", self.monitors.len().max(1));
+                if Self::choice_chip(ui, self.cfg.target_monitor < 0, &all_lbl).clicked() {
                     self.cfg.target_monitor = -1;
                     dirty = true;
                 }
                 for (i, label) in self.monitors.iter().enumerate() {
-                    if ui.selectable_label(self.cfg.target_monitor == i as i32, label).clicked() {
+                    if Self::choice_chip(ui, self.cfg.target_monitor == i as i32, label).clicked() {
                         self.cfg.target_monitor = i as i32;
                         dirty = true;
                     }
@@ -478,133 +616,147 @@ impl SettingsApp {
         dirty
     }
 
-    fn ui_picker(&mut self, ui: &mut egui::Ui) -> bool {
+    fn ui_general(&mut self, ui: &mut egui::Ui) -> bool {
         let mut dirty = false;
-        ui.heading("Picker Style");
-        ui.add_space(6.0);
+        Self::section_heading(
+            ui,
+            "General",
+            "Picker appearance, startup behavior, automation, and cache.",
+        );
 
+        // Picker style & backdrop
         Self::card_frame().show(ui, |ui| {
-            Self::section_title(ui, "STYLE (press S in Picker)");
-            ui.horizontal_wrapped(|ui| {
+            Self::card_label(ui, "Picker layout");
+            ui.horizontal(|ui| {
                 for &st in PickerStyle::ALL {
-                    if ui.selectable_label(self.cfg.picker_style == st, st.name()).clicked() {
+                    if Self::choice_chip(ui, self.cfg.picker_style == st, st.name()).clicked() {
                         self.cfg.picker_style = st;
                         dirty = true;
                     }
                 }
             });
-        });
-
-        Self::card_frame().show(ui, |ui| {
-            Self::section_title(ui, "APPEARANCE");
+            ui.add_space(6.0);
             if ui
-                .checkbox(&mut self.cfg.dynamic_accent, "Subtle dynamic accent on active card border")
+                .checkbox(
+                    &mut self.cfg.background_blur,
+                    "Background blur (blurred current wallpaper behind picker)",
+                )
                 .changed()
             {
                 dirty = true;
             }
             if ui
-                .add(egui::Slider::new(&mut self.cfg.dim_opacity, 0.05..=0.75).text("Backdrop Dimness"))
+                .checkbox(
+                    &mut self.cfg.dynamic_accent,
+                    "Match selected card border to wallpaper color",
+                )
                 .changed()
             {
                 dirty = true;
             }
         });
 
-        dirty
-    }
-
-    fn ui_automation(&mut self, ui: &mut egui::Ui) -> bool {
-        let mut dirty = false;
-        ui.heading("Smart Automation");
-        ui.label("Runs inside the tiny <10MB background daemon with 0.0% idle CPU.");
-        ui.add_space(6.0);
-
+        // Startup & auto-switch
         Self::card_frame().show(ui, |ui| {
-            Self::section_title(ui, "AUTO-SWITCH INTERVAL");
+            Self::card_label(ui, "Startup & auto-switch");
+            if ui
+                .checkbox(&mut self.startup, "Start silently in the tray with Windows")
+                .changed()
+            {
+                set_startup_enabled(self.startup);
+            }
+            if ui
+                .checkbox(
+                    &mut self.cfg.pause_when_fullscreen,
+                    "Pause auto-switch while an app is fullscreen",
+                )
+                .changed()
+            {
+                dirty = true;
+            }
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new("Change wallpaper automatically")
+                    .size(12.5)
+                    .color(COL_MUTED),
+            );
             ui.horizontal_wrapped(|ui| {
-                for (m, lbl) in [(0, "Off"), (5, "5 min"), (15, "15 min"), (30, "30 min"), (60, "1 hr"), (180, "3 hr")] {
-                    if ui.selectable_label(self.cfg.auto_switch_minutes == m, lbl).clicked() {
+                for (m, lbl) in [
+                    (0, "Off"),
+                    (5, "5 min"),
+                    (15, "15 min"),
+                    (30, "30 min"),
+                    (60, "1 hr"),
+                    (180, "3 hr"),
+                ] {
+                    if Self::choice_chip(ui, self.cfg.auto_switch_minutes == m, lbl).clicked() {
                         self.cfg.auto_switch_minutes = m;
                         dirty = true;
                     }
                 }
             });
-            ui.add_space(6.0);
+        });
+
+        // Day / Night folders
+        Self::card_frame().show(ui, |ui| {
+            Self::card_label(ui, "Day and night folders");
             if ui
-                .checkbox(&mut self.cfg.pause_when_fullscreen, "Pause automatically during fullscreen games or movies")
+                .checkbox(
+                    &mut self.cfg.use_day_night_folders,
+                    "Use different folders for daytime (6 AM – 6 PM) and nighttime",
+                )
                 .changed()
             {
                 dirty = true;
             }
-        });
-
-        Self::card_frame().show(ui, |ui| {
-            Self::section_title(ui, "DAY / NIGHT FOLDERS");
-            if ui
-                .checkbox(&mut self.cfg.use_day_night_folders, "Separate Daytime (6AM–6PM) & Nighttime (6PM–6AM) folders")
-                .changed()
-            {
-                dirty = true;
-            }
-            ui.horizontal(|ui| {
-                ui.label("☀ Day:  ");
-                if ui.add(egui::TextEdit::singleline(&mut self.cfg.day_folder).desired_width(380.0)).changed() {
-                    dirty = true;
-                }
-                if ui.button("Browse").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                        self.cfg.day_folder = p.to_string_lossy().into_owned();
+            if self.cfg.use_day_night_folders {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add_sized([52.0, BTN_MIN_H], egui::Label::new("Day"));
+                    if Self::text_field(ui, &mut self.cfg.day_folder, "Daytime folder...", 390.0)
+                        .changed()
+                    {
                         dirty = true;
                     }
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label("☾ Night:");
-                if ui.add(egui::TextEdit::singleline(&mut self.cfg.night_folder).desired_width(380.0)).changed() {
-                    dirty = true;
-                }
-                if ui.button("Browse").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                        self.cfg.night_folder = p.to_string_lossy().into_owned();
+                    if Self::action_button(ui, "Browse", 90.0).clicked() {
+                        if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                            self.cfg.day_folder = p.to_string_lossy().into_owned();
+                            dirty = true;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.add_sized([52.0, BTN_MIN_H], egui::Label::new("Night"));
+                    if Self::text_field(
+                        ui,
+                        &mut self.cfg.night_folder,
+                        "Nighttime folder...",
+                        390.0,
+                    )
+                    .changed()
+                    {
                         dirty = true;
                     }
-                }
-            });
-        });
-
-        dirty
-    }
-
-    fn ui_system(&mut self, ui: &mut egui::Ui) -> bool {
-        ui.heading("System & Memory");
-        ui.add_space(6.0);
-
-        Self::card_frame().show(ui, |ui| {
-            Self::section_title(ui, "STARTUP & ARCHITECTURE");
-            if ui.checkbox(&mut self.startup, "Launch WallFlow automatically with Windows").changed() {
-                set_startup_enabled(self.startup);
+                    if Self::action_button(ui, "Browse", 90.0).clicked() {
+                        if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                            self.cfg.night_folder = p.to_string_lossy().into_owned();
+                            dirty = true;
+                        }
+                    }
+                });
             }
-            ui.add_space(6.0);
-            ui.label("• Background Tray Daemon: pure native Win32 Rust (~5–8 MB RAM, 0.0% idle CPU)");
-            ui.label("• Floating Picker & Transitions: Direct3D 11 + DirectComposition (144Hz–240Hz GPU)");
-            ui.label("• GPU & egui memory is 100% freed back to Windows immediately when Picker/Settings close!");
         });
 
+        // Cache & config
         Self::card_frame().show(ui, |ui| {
-            Self::section_title(ui, "SHORTCUTS (Works in English & Arabic Keyboards)");
-            ui.monospace("Alt + W             Toggle Picker\nAlt + Shift + W     Random Wallpaper\nWheel / Drag / A D  Scroll Wallpapers\nS / Shift+S         Cycle Style (Coverflow, Cards, Orbit)\nT / Shift+T         Cycle Transition (7 effects)\nW                   Switch Local <-> Wallhaven\nV / Q               Star Favorite / Favorites Only\n/                   Search\nC                   Open Settings");
-        });
-
-        Self::card_frame().show(ui, |ui| {
-            Self::section_title(ui, "CACHE & CONFIG");
+            Self::card_label(ui, "Cache and files");
             ui.horizontal(|ui| {
-                if ui.button("🧹 Clear Thumbnail Cache").clicked() {
+                if Self::action_button(ui, "Clear thumbnail cache", 180.0).clicked() {
                     let dir = AppConfig::cache_dir().join("ThumbCache");
                     let _ = fs::remove_dir_all(&dir);
-                    self.cache_status = "✓ Thumbnail cache cleared.".into();
+                    self.cache_status = "Thumbnail cache cleared.".into();
                 }
-                if ui.button("📄 Open config.json").clicked() {
+                if Self::action_button(ui, "Open config.json", 150.0).clicked() {
                     self.cfg.save_diff(&mut self.baseline_cfg);
                     let _ = Command::new("cmd")
                         .args(["/C", "start", "", &AppConfig::config_path().to_string_lossy()])
@@ -612,11 +764,15 @@ impl SettingsApp {
                 }
             });
             if !self.cache_status.is_empty() {
-                ui.label(&self.cache_status);
+                ui.label(
+                    egui::RichText::new(&self.cache_status)
+                        .size(12.5)
+                        .color(COL_OK),
+                );
             }
         });
 
-        false
+        dirty
     }
 }
 

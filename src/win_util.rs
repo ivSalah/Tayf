@@ -23,7 +23,7 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::HiDpi::{
-    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Shell::{
     DesktopWallpaper, IDesktopWallpaper, SHQueryUserNotificationState, QUNS_BUSY,
@@ -622,6 +622,137 @@ pub fn prepare_wallpaper_for_windows(src: &Path) -> PathBuf {
 }
 
 pub const DEFAULT_ACCENT: [f32; 4] = [0.478, 0.635, 0.969, 1.0]; // #7AA2F7
+
+pub fn window_dpi_scale(hwnd: HWND) -> f32 {
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if (72..=480).contains(&dpi) {
+        (dpi as f32 / 96.0).clamp(0.75, 3.0)
+    } else {
+        1.0
+    }
+}
+
+/// Generates a downsampled, 3-pass separable box-blurred copy (~160px wide) of a wallpaper
+/// once on picker open so the GPU renders the blurred backdrop at zero per-frame blur cost.
+pub fn blur_wallpaper_for_backdrop(img: &RgbaImage) -> RgbaImage {
+    let sw = img.width as usize;
+    let sh = img.height as usize;
+    if sw == 0 || sh == 0 || img.pixels.len() < sw * sh * 4 {
+        return RgbaImage {
+            width: 1,
+            height: 1,
+            orig_width: 1,
+            orig_height: 1,
+            pixels: vec![11, 12, 15, 255],
+        };
+    }
+
+    let dw = sw.clamp(16, 160);
+    let dh = ((sh as f32 * dw as f32 / sw as f32).round() as usize).clamp(16, 120);
+
+    // 1. Area-box downsample to dw x dh.
+    let mut buf = vec![0u8; dw * dh * 4];
+    for dy in 0..dh {
+        let y0 = (dy * sh) / dh;
+        let y1 = (((dy + 1) * sh) / dh).max(y0 + 1).min(sh);
+        for dx in 0..dw {
+            let x0 = (dx * sw) / dw;
+            let x1 = (((dx + 1) * sw) / dw).max(x0 + 1).min(sw);
+            let mut r = 0u32;
+            let mut g = 0u32;
+            let mut b = 0u32;
+            let mut n = 0u32;
+            for sy in y0..y1 {
+                let row = sy * sw * 4;
+                for sx in x0..x1 {
+                    let i = row + sx * 4;
+                    r += u32::from(img.pixels[i]);
+                    g += u32::from(img.pixels[i + 1]);
+                    b += u32::from(img.pixels[i + 2]);
+                    n += 1;
+                }
+            }
+            let di = (dy * dw + dx) * 4;
+            let n = n.max(1);
+            buf[di] = (r / n) as u8;
+            buf[di + 1] = (g / n) as u8;
+            buf[di + 2] = (b / n) as u8;
+            buf[di + 3] = 255;
+        }
+    }
+
+    // 2. Three-pass separable box blur (closely approximates a wide Gaussian blur).
+    let mut tmp = vec![0u8; dw * dh * 4];
+    let radius = 6i32;
+    let diam = (radius * 2 + 1) as u32;
+    for _ in 0..3 {
+        // Horizontal pass: buf -> tmp
+        for y in 0..dh {
+            let row = y * dw * 4;
+            let mut sr = 0u32;
+            let mut sg = 0u32;
+            let mut sb = 0u32;
+            for k in -radius..=radius {
+                let cx = k.clamp(0, dw as i32 - 1) as usize;
+                let i = row + cx * 4;
+                sr += u32::from(buf[i]);
+                sg += u32::from(buf[i + 1]);
+                sb += u32::from(buf[i + 2]);
+            }
+            for x in 0..dw {
+                let di = row + x * 4;
+                tmp[di] = (sr / diam) as u8;
+                tmp[di + 1] = (sg / diam) as u8;
+                tmp[di + 2] = (sb / diam) as u8;
+                tmp[di + 3] = 255;
+
+                let old_x = (x as i32 - radius).clamp(0, dw as i32 - 1) as usize;
+                let new_x = (x as i32 + radius + 1).clamp(0, dw as i32 - 1) as usize;
+                let oi = row + old_x * 4;
+                let ni = row + new_x * 4;
+                sr = sr + u32::from(buf[ni]) - u32::from(buf[oi]);
+                sg = sg + u32::from(buf[ni + 1]) - u32::from(buf[oi + 1]);
+                sb = sb + u32::from(buf[ni + 2]) - u32::from(buf[oi + 2]);
+            }
+        }
+        // Vertical pass: tmp -> buf
+        for x in 0..dw {
+            let mut sr = 0u32;
+            let mut sg = 0u32;
+            let mut sb = 0u32;
+            for k in -radius..=radius {
+                let cy = k.clamp(0, dh as i32 - 1) as usize;
+                let i = (cy * dw + x) * 4;
+                sr += u32::from(tmp[i]);
+                sg += u32::from(tmp[i + 1]);
+                sb += u32::from(tmp[i + 2]);
+            }
+            for y in 0..dh {
+                let di = (y * dw + x) * 4;
+                buf[di] = (sr / diam) as u8;
+                buf[di + 1] = (sg / diam) as u8;
+                buf[di + 2] = (sb / diam) as u8;
+                buf[di + 3] = 255;
+
+                let old_y = (y as i32 - radius).clamp(0, dh as i32 - 1) as usize;
+                let new_y = (y as i32 + radius + 1).clamp(0, dh as i32 - 1) as usize;
+                let oi = (old_y * dw + x) * 4;
+                let ni = (new_y * dw + x) * 4;
+                sr = sr + u32::from(tmp[ni]) - u32::from(tmp[oi]);
+                sg = sg + u32::from(tmp[ni + 1]) - u32::from(tmp[oi + 1]);
+                sb = sb + u32::from(tmp[ni + 2]) - u32::from(tmp[oi + 2]);
+            }
+        }
+    }
+
+    RgbaImage {
+        width: dw as u32,
+        height: dh as u32,
+        orig_width: img.orig_width,
+        orig_height: img.orig_height,
+        pixels: buf,
+    }
+}
 
 pub fn extract_vibrant_accent(img: &RgbaImage) -> [f32; 4] {
     let (w, h) = (img.width as usize, img.height as usize);
