@@ -1,0 +1,2269 @@
+use crate::config::{AppConfig, PickerStyle, SourceMode};
+use crate::daemon::open_or_focus_settings;
+use crate::shaders::get_shader_bytecodes;
+use crate::transition::{
+    create_d3d11_device, create_texture_srv, run_random_transition, run_transition_fast,
+    uv_scale_uniform_to_fill, PredecodedTransition,
+};
+use crate::wallhaven::{download_bytes, download_to_folder, search_wallhaven};
+use crate::win_util::{
+    decode_image_file_wic, decode_image_bytes_wic, enum_monitors, extract_vibrant_accent,
+    get_wallpaper_for_monitor, init_dpi_and_com, list_local_wallpapers, load_or_build_cached_thumb,
+    monitor_at_cursor, prepare_wallpaper_for_windows, to_wide_null, trim_working_set, MonitorRect,
+    RgbaImage,
+};
+use rayon::prelude::*;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use windows::core::{Interface, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1Factory, ID2D1RenderTarget, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT,
+};
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
+    ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
+    ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA,
+    D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL,
+    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC,
+    D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
+};
+use windows::Win32::Graphics::DirectComposition::{DCompositionCreateDevice, IDCompositionDevice};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
+    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_CENTER,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    IDXGIDevice, IDXGIFactory2, IDXGISurface, DXGI_PRESENT, DXGI_SCALING_STRETCH,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW,
+    LoadCursorW, PeekMessageW, RegisterClassW, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
+    ShowWindow, TranslateMessage, CS_DBLCLKS, GWLP_USERDATA, IDC_ARROW, MSG, PM_REMOVE, SW_HIDE,
+    SW_SHOW, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETCURSOR, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CardCB {
+    viewport_size: [f32; 2],
+    center_px: [f32; 2],
+    half_size_px: [f32; 2],
+    uv_scale: [f32; 2],
+
+    rotation_rad: f32,
+    skew_x: f32,
+    tilt_y: f32,
+    corner_rad_px: f32,
+
+    opacity: f32,
+    border_px: f32,
+    glow_strength: f32,
+    shape_kind: f32,
+
+    border_color: [f32; 4],
+
+    wedge_pivot_px: [f32; 2],
+    wedge_center_rad: f32,
+    wedge_half_rad: f32,
+
+    hub_radius_px: f32,
+    pass_mode: f32,
+    velocity: f32,
+    depth_dim: f32,
+
+    rgb_split: f32,
+    shadow_strength: f32,
+    flip_v: f32,
+    tunnel_mode: f32,
+}
+
+struct PickerItem {
+    name: String,
+    full_path: PathBuf,
+    is_online: bool,
+    wh_id: String,
+    wh_full_url: String,
+    img_w: u32,
+    img_h: u32,
+    accent: [f32; 4],
+    srv: ID3D11ShaderResourceView,
+}
+
+struct LoadedRawItem {
+    name: String,
+    full_path: PathBuf,
+    is_online: bool,
+    wh_id: String,
+    wh_full_url: String,
+    img: RgbaImage,
+    accent: [f32; 4],
+}
+
+#[derive(Clone, Copy, Default)]
+struct CardPose {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    scale: f32,
+    rot: f32,
+    skew_x: f32,
+    tilt_y: f32,
+    corner_rad: f32,
+    border_px: f32,
+    glow: f32,
+    opacity: f32,
+    depth_dim: f32,
+    z: i32,
+    shape: f32,
+    wedge_center: f32,
+    wedge_half: f32,
+    is_hero: bool,
+}
+
+impl CardPose {
+    fn lerp(a: Self, b: Self, t: f32) -> Self {
+        let u = 1.0 - t;
+        Self {
+            x: a.x * u + b.x * t,
+            y: a.y * u + b.y * t,
+            w: a.w * u + b.w * t,
+            h: a.h * u + b.h * t,
+            scale: a.scale * u + b.scale * t,
+            rot: a.rot * u + b.rot * t,
+            skew_x: a.skew_x * u + b.skew_x * t,
+            tilt_y: a.tilt_y * u + b.tilt_y * t,
+            corner_rad: a.corner_rad * u + b.corner_rad * t,
+            border_px: a.border_px * u + b.border_px * t,
+            glow: a.glow * u + b.glow * t,
+            opacity: a.opacity * u + b.opacity * t,
+            depth_dim: a.depth_dim * u + b.depth_dim * t,
+            z: if t < 0.5 { a.z } else { b.z },
+            shape: if t < 0.5 { a.shape } else { b.shape },
+            wedge_center: a.wedge_center * u + b.wedge_center * t,
+            wedge_half: a.wedge_half * u + b.wedge_half * t,
+            is_hero: b.is_hero,
+        }
+    }
+}
+
+struct DrawnSlot {
+    pose: CardPose,
+    item_idx: usize,
+    rel_step: i32,
+}
+
+const POOL_SIZE: usize = 19;
+
+const HEX_COORDS: [(i32, i32); 19] = [
+    (0, 0),
+    (1, 0), (1, -1), (0, -1), (-1, 0), (-1, 1), (0, 1),
+    (2, 0), (2, -1), (2, -2), (1, -2), (0, -2), (-1, -1),
+    (-2, 0), (-2, 1), (-2, 2), (-1, 2), (0, 2), (1, 1),
+];
+
+const WH_SORTS: [&str; 4] = ["toplist", "hot", "views", "random"];
+
+enum PickerEvent {
+    Wheel(i32),
+    KeyDown(u32, bool),
+    Char(char),
+    MouseMove(f32, f32),
+    MouseDown(f32, f32),
+    MouseUp(f32, f32),
+    DoubleClick(f32, f32),
+    LostFocus,
+    CloseRequested,
+}
+
+struct SharedEvents {
+    queue: Mutex<Vec<PickerEvent>>,
+    opened_at: Instant,
+}
+
+enum PickerExitAction {
+    None,
+    ApplyLocal {
+        path: PathBuf,
+        d3d: (ID3D11Device, ID3D11DeviceContext, IDXGIFactory2),
+        predecoded_new: Option<PredecodedTransition>,
+        predecoded_old: Option<Vec<(RECT, RgbaImage)>>,
+    },
+    ApplyOnline {
+        id: String,
+        url: String,
+        d3d: (ID3D11Device, ID3D11DeviceContext, IDXGIFactory2),
+        predecoded_old: Option<Vec<(RECT, RgbaImage)>>,
+    },
+    Random,
+    OpenSettings,
+}
+
+static PICKER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn is_picker_active() -> bool {
+    PICKER_ACTIVE.load(Ordering::Acquire)
+}
+
+unsafe extern "system" fn picker_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_SETCURSOR {
+        if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
+            SetCursor(arrow);
+            return LRESULT(1);
+        }
+    }
+
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const SharedEvents;
+    if !ptr.is_null() {
+        let evs = &*ptr;
+        match msg {
+            WM_CLOSE => {
+                if let Ok(mut q) = evs.queue.lock() {
+                    q.push(PickerEvent::CloseRequested);
+                }
+                return LRESULT(0);
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) as i16) as i32;
+                if let Ok(mut q) = evs.queue.lock() {
+                    q.push(PickerEvent::Wheel(delta));
+                }
+                return LRESULT(0);
+            }
+            WM_KEYDOWN => {
+                let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                if let Ok(mut q) = evs.queue.lock() {
+                    q.push(PickerEvent::KeyDown(wparam.0 as u32, shift));
+                }
+                return LRESULT(0);
+            }
+            WM_CHAR => {
+                if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                    if let Ok(mut q) = evs.queue.lock() {
+                        q.push(PickerEvent::Char(ch));
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE => {
+                let x = (lparam.0 & 0xFFFF) as i16 as f32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                if let Ok(mut q) = evs.queue.lock() {
+                    q.push(PickerEvent::MouseMove(x, y));
+                }
+                return LRESULT(0);
+            }
+            WM_LBUTTONDOWN => {
+                let x = (lparam.0 & 0xFFFF) as i16 as f32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                if let Ok(mut q) = evs.queue.lock() {
+                    q.push(PickerEvent::MouseDown(x, y));
+                }
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP => {
+                let x = (lparam.0 & 0xFFFF) as i16 as f32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                if let Ok(mut q) = evs.queue.lock() {
+                    q.push(PickerEvent::MouseUp(x, y));
+                }
+                return LRESULT(0);
+            }
+            WM_LBUTTONDBLCLK => {
+                let x = (lparam.0 & 0xFFFF) as i16 as f32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                if let Ok(mut q) = evs.queue.lock() {
+                    q.push(PickerEvent::DoubleClick(x, y));
+                }
+                return LRESULT(0);
+            }
+            WM_KILLFOCUS => {
+                if evs.opened_at.elapsed().as_millis() > 350 {
+                    if let Ok(mut q) = evs.queue.lock() {
+                        q.push(PickerEvent::LostFocus);
+                    }
+                }
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+pub fn run_picker() {
+    if PICKER_ACTIVE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    init_dpi_and_com();
+
+    let mut cfg = AppConfig::load();
+    let monitors = enum_monitors();
+    if monitors.is_empty() {
+        PICKER_ACTIVE.store(false, Ordering::Release);
+        return;
+    }
+    let mon = monitor_at_cursor(&monitors);
+    let action = run_picker_loop(&mut cfg, mon, &monitors);
+    PICKER_ACTIVE.store(false, Ordering::Release);
+
+    // Execute chosen action with ZERO latency (reusing already-alive D3D11 device & pre-decoded bitmaps!)
+    match action {
+        PickerExitAction::None => {
+            trim_working_set();
+        }
+        PickerExitAction::ApplyLocal { path, d3d, predecoded_new, predecoded_old } => {
+            run_transition_fast(&mut cfg, &path, Some(d3d), predecoded_new, predecoded_old);
+        }
+        PickerExitAction::ApplyOnline { id, url, d3d, predecoded_old } => {
+            if let Ok(local) = download_to_folder(&id, &url, &cfg.wallhaven_download_folder) {
+                run_transition_fast(&mut cfg, &local, Some(d3d), None, predecoded_old);
+            } else {
+                drop(d3d);
+                trim_working_set();
+            }
+        }
+        PickerExitAction::Random => {
+            run_random_transition(&mut cfg);
+        }
+        PickerExitAction::OpenSettings => {
+            trim_working_set();
+            open_or_focus_settings();
+        }
+    }
+}
+
+fn spawn_local_loader(folder: String, thumb_w: u32) -> Receiver<LoadedRawItem> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let files = list_local_wallpapers(&folder);
+        let loaded: Vec<LoadedRawItem> = files
+            .into_par_iter()
+            .filter_map(|path| {
+                let (img, accent) = load_or_build_cached_thumb(&path, thumb_w)?;
+                let name = path
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                Some(LoadedRawItem {
+                    name,
+                    full_path: path,
+                    is_online: false,
+                    wh_id: String::new(),
+                    wh_full_url: String::new(),
+                    img,
+                    accent,
+                })
+            })
+            .collect();
+        for item in loaded {
+            if tx.send(item).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+fn spawn_wallhaven_loader(cfg: &AppConfig, query_override: Option<String>) -> Receiver<LoadedRawItem> {
+    let (tx, rx) = mpsc::channel();
+    let q = query_override.unwrap_or_else(|| cfg.wallhaven_query.clone());
+    let sort = cfg.wallhaven_sorting.clone();
+    let cats = cfg.wallhaven_categories.clone();
+    let pur = cfg.wallhaven_purity.clone();
+    let key = cfg.wallhaven_api_key.clone();
+
+    std::thread::spawn(move || {
+        if let Ok(entries) = search_wallhaven(&q, &sort, &cats, &pur, &key, 1) {
+            entries.into_par_iter().for_each(|e| {
+                if let Ok(bytes) = download_bytes(&e.thumb_url) {
+                    if let Some(img) = decode_image_bytes_wic(&bytes, 800) {
+                        let accent = extract_vibrant_accent(&img);
+                        let _ = tx.send(LoadedRawItem {
+                            name: format!("wallhaven-{} ({})", e.id, e.resolution),
+                            full_path: PathBuf::new(),
+                            is_online: true,
+                            wh_id: e.id,
+                            wh_full_url: e.full_url,
+                            img,
+                            accent,
+                        });
+                    }
+                }
+            });
+        }
+    });
+    rx
+}
+
+fn run_picker_loop(cfg: &mut AppConfig, mon: MonitorRect, all_monitors: &[MonitorRect]) -> PickerExitAction {
+    let mon_count = all_monitors.len();
+    let area = mon.work;
+    let w = (area.right - area.left).max(320) as u32;
+    let h = (area.bottom - area.top).max(240) as u32;
+    let max_mon_w = all_monitors.iter().map(|m| m.width() as u32).max().unwrap_or(1920).clamp(1280, 3840);
+
+    // Pre-decode current monitor wallpaper(s) in background immediately on open -> 0ms old-image decode on Apply!
+    let predecoded_old_slot: Arc<Mutex<Option<Vec<(RECT, RgbaImage)>>>> = Arc::new(Mutex::new(None));
+    {
+        let slot = predecoded_old_slot.clone();
+        let mon_rects: Vec<RECT> = all_monitors.iter().map(|m| m.bounds).collect();
+        std::thread::spawn(move || {
+            init_dpi_and_com();
+            let mut decoded = Vec::with_capacity(mon_rects.len());
+            for r in mon_rects {
+                if let Some(p) = get_wallpaper_for_monitor(r) {
+                    if let Some(img) = decode_image_file_wic(&p, max_mon_w) {
+                        decoded.push((r, img));
+                    }
+                }
+            }
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(decoded);
+            }
+        });
+    }
+
+    // 1-slot predictive focus pre-decoder -> 0ms new-image decode on Enter/Click!
+    let predecoded_new_slot: Arc<Mutex<Option<PredecodedTransition>>> = Arc::new(Mutex::new(None));
+    let predecode_gen = Arc::new(AtomicU64::new(0));
+
+    let Some((dev, ctx, factory)) = create_d3d11_device() else {
+        return PickerExitAction::None;
+    };
+
+    let Ok(shaders) = get_shader_bytecodes() else {
+        return PickerExitAction::None;
+    };
+
+    unsafe {
+        let mut vs: Option<ID3D11VertexShader> = None;
+        let mut ps: Option<ID3D11PixelShader> = None;
+        if dev.CreateVertexShader(&shaders.picker_vs, None, Some(&mut vs)).is_err()
+            || dev.CreatePixelShader(&shaders.picker_ps, None, Some(&mut ps)).is_err()
+        {
+            return PickerExitAction::None;
+        }
+        let vs = vs.unwrap();
+        let ps = ps.unwrap();
+
+        let samp_desc = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            ..Default::default()
+        };
+        let mut sampler: Option<ID3D11SamplerState> = None;
+        if dev.CreateSamplerState(&samp_desc, Some(&mut sampler)).is_err() {
+            return PickerExitAction::None;
+        }
+        let sampler = sampler.unwrap();
+
+        let blend_desc = D3D11_BLEND_DESC {
+            RenderTarget: [D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: true.into(),
+                SrcBlend: D3D11_BLEND_ONE,
+                DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+                BlendOp: D3D11_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D11_BLEND_ONE,
+                DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+                BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            }; 8],
+            ..Default::default()
+        };
+        let mut blend: Option<ID3D11BlendState> = None;
+        if dev.CreateBlendState(&blend_desc, Some(&mut blend)).is_err() {
+            return PickerExitAction::None;
+        }
+        let blend = blend.unwrap();
+
+        let cb_desc = D3D11_BUFFER_DESC {
+            ByteWidth: std::mem::size_of::<CardCB>() as u32,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            ..Default::default()
+        };
+        let mut cb: Option<ID3D11Buffer> = None;
+        if dev.CreateBuffer(&cb_desc, None, Some(&mut cb)).is_err() {
+            return PickerExitAction::None;
+        }
+        let cb = cb.unwrap();
+
+        let dummy_img = RgbaImage { width: 1, height: 1, pixels: vec![255, 255, 255, 255] };
+        let Some(dummy_srv) = create_texture_srv(&dev, &dummy_img) else {
+            return PickerExitAction::None;
+        };
+
+        let cls = to_wide_null("WallFlowRustPickerStage");
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let arrow = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(picker_wndproc),
+            hInstance: hinst.into(),
+            hCursor: arrow,
+            lpszClassName: PCWSTR(cls.as_ptr()),
+            style: CS_DBLCLKS,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            PCWSTR(cls.as_ptr()),
+            PCWSTR::null(),
+            WS_POPUP,
+            area.left,
+            area.top,
+            w as i32,
+            h as i32,
+            None,
+            None,
+            hinst,
+            None,
+        ) else {
+            return PickerExitAction::None;
+        };
+
+        let shared = Arc::new(SharedEvents {
+            queue: Mutex::new(Vec::new()),
+            opened_at: Instant::now(),
+        });
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Arc::as_ptr(&shared) as isize);
+
+        let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: w,
+            Height: h,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+            ..Default::default()
+        };
+        let Ok(swap) = factory.CreateSwapChainForComposition(&dev, &sc_desc, None) else {
+            let _ = DestroyWindow(hwnd);
+            return PickerExitAction::None;
+        };
+
+        let dxgi_dev: IDXGIDevice = dev.cast().unwrap();
+        let Ok(dcomp): Result<IDCompositionDevice, _> = DCompositionCreateDevice(&dxgi_dev) else {
+            let _ = DestroyWindow(hwnd);
+            return PickerExitAction::None;
+        };
+        let Ok(dcomp_target) = dcomp.CreateTargetForHwnd(hwnd, true) else {
+            let _ = DestroyWindow(hwnd);
+            return PickerExitAction::None;
+        };
+        let Ok(dcomp_visual) = dcomp.CreateVisual() else {
+            let _ = DestroyWindow(hwnd);
+            return PickerExitAction::None;
+        };
+        let _ = dcomp_visual.SetContent(&swap);
+        let _ = dcomp_target.SetRoot(&dcomp_visual);
+        let _ = dcomp.Commit();
+
+        let back: ID3D11Texture2D = swap.GetBuffer(0).unwrap();
+        let mut rtv: Option<ID3D11RenderTargetView> = None;
+        if dev.CreateRenderTargetView(&back, None, Some(&mut rtv)).is_err() || rtv.is_none() {
+            let _ = DestroyWindow(hwnd);
+            return PickerExitAction::None;
+        }
+        let rtv = rtv.unwrap();
+
+        let d2d_factory: ID2D1Factory =
+            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).unwrap();
+        let dxgi_surface: IDXGISurface = back.cast().unwrap();
+        let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            ..Default::default()
+        };
+        let d2d_rt: ID2D1RenderTarget = d2d_factory
+            .CreateDxgiSurfaceRenderTarget(&dxgi_surface, &rt_props)
+            .unwrap();
+
+        let brush_pill = d2d_rt
+            .CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.04, g: 0.045, b: 0.068, a: 0.80 }, None)
+            .unwrap();
+        let brush_hint_pill = d2d_rt
+            .CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.04, g: 0.045, b: 0.068, a: 0.68 }, None)
+            .unwrap();
+        let brush_text = d2d_rt
+            .CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.96, g: 0.97, b: 1.0, a: 0.96 }, None)
+            .unwrap();
+        let brush_muted = d2d_rt
+            .CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.72, g: 0.76, b: 0.84, a: 0.88 }, None)
+            .unwrap();
+        let brush_accent = d2d_rt
+            .CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.24 }, None)
+            .unwrap();
+
+        let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
+        let font_name = to_wide_null("Segoe UI");
+        let locale = to_wide_null("en-us");
+        let fmt_title: IDWriteTextFormat = dwrite
+            .CreateTextFormat(
+                PCWSTR(font_name.as_ptr()),
+                None,
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                14.5,
+                PCWSTR(locale.as_ptr()),
+            )
+            .unwrap();
+        let _ = fmt_title.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        let _ = fmt_title.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        let fmt_hint: IDWriteTextFormat = dwrite
+            .CreateTextFormat(
+                PCWSTR(font_name.as_ptr()),
+                None,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                12.0,
+                PCWSTR(locale.as_ptr()),
+            )
+            .unwrap();
+        let _ = fmt_hint.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        let _ = fmt_hint.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        let fmt_dial_big: IDWriteTextFormat = dwrite
+            .CreateTextFormat(
+                PCWSTR(font_name.as_ptr()),
+                None,
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                30.0,
+                PCWSTR(locale.as_ptr()),
+            )
+            .unwrap();
+        let _ = fmt_dial_big.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        let _ = fmt_dial_big.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        SetCursor(arrow);
+
+        // High-res thumbnails (960px) so Full-Screen Radial Fan & Orbit look crystal sharp!
+        let mut rx_loader = match cfg.source_mode {
+            SourceMode::Local => spawn_local_loader(cfg.wallpaper_folder.clone(), 960),
+            SourceMode::Wallhaven => spawn_wallhaven_loader(cfg, None),
+        };
+
+        let mut all_items: Vec<PickerItem> = Vec::new();
+        let mut filtered_indices: Vec<usize> = Vec::new();
+        let mut jumped_active = false;
+        let mut favorites_only = false;
+        let mut is_searching = false;
+        let mut search_query = String::new();
+
+        // Ultra-smooth critically-damped harmonic spring physics!
+        let mut target_index: f32 = 0.0;
+        let mut smooth_index: f32 = 0.0;
+        let mut scroll_vel: f32 = 0.0;
+
+        let mut prev_style = cfg.picker_style;
+        let mut style_morph_start = Instant::now() - Duration::from_secs(2);
+
+        let mut cur_accent = [0.54f32, 0.71, 0.98, 1.0];
+        let mut mouse_x = -1000.0f32;
+        let mut mouse_y = -1000.0f32;
+        let mut drag_active = false;
+        let mut drag_moved = false;
+        let mut drag_start_x = 0.0f32;
+        let mut drag_last_x = 0.0f32;
+        let mut toast_text = String::new();
+        let mut toast_until = Instant::now();
+
+        let mut last_predecoded_path = PathBuf::new();
+        let mut focus_changed_at = Instant::now();
+        let mut last_focus_idx: Option<usize> = None;
+
+        let mut drawn_slots: Vec<DrawnSlot> = Vec::with_capacity(POOL_SIZE);
+
+        let open_time = Instant::now();
+        let mut last_frame = Instant::now();
+        let mut chosen_local: Option<PathBuf> = None;
+        let mut chosen_online: Option<(String, String)> = None;
+        let mut chosen_random = false;
+        let mut chosen_settings = false;
+        let mut running = true;
+        let mut msg = MSG::default();
+
+        let rebuild_filter = |all: &[PickerItem],
+                              cfg: &AppConfig,
+                              fav_only: bool,
+                              query: &str,
+                              out: &mut Vec<usize>| {
+            out.clear();
+            let q = query.trim().to_ascii_lowercase();
+            for (i, item) in all.iter().enumerate() {
+                if !item.is_online && fav_only && !cfg.is_favorite(&item.full_path.to_string_lossy()) {
+                    continue;
+                }
+                if !q.is_empty() && !item.is_online && !item.name.to_ascii_lowercase().contains(&q) {
+                    continue;
+                }
+                out.push(i);
+            }
+        };
+
+        let wf = w as f32;
+        let hf = h as f32;
+        let cx = wf * 0.5;
+        let cy = hf * 0.48;
+        let ui_scale = (wf / 1920.0).clamp(0.78, 1.32);
+        let radial_pivot_x = wf;
+        let radial_pivot_y = hf * 0.5;
+        let radial_hub_r = 92.0 * ui_scale;
+
+        let hit_test_slot = |slots: &[DrawnSlot], style: PickerStyle, mx: f32, my: f32| -> Option<usize> {
+            if style == PickerStyle::Radial {
+                let vx = mx - radial_pivot_x;
+                let vy = my - radial_pivot_y;
+                let r = vx.hypot(vy);
+                if r < radial_hub_r {
+                    return None;
+                }
+                let ang = vy.atan2(vx);
+                let mut best: Option<(usize, f32)> = None;
+                for (i, s) in slots.iter().enumerate() {
+                    let rel = (ang - s.pose.wedge_center).sin().atan2((ang - s.pose.wedge_center).cos()).abs();
+                    if rel <= s.pose.wedge_half {
+                        if best.map(|(_, d)| rel < d).unwrap_or(true) {
+                            best = Some((i, rel));
+                        }
+                    }
+                }
+                return best.map(|(i, _)| i);
+            }
+
+            let mut best: Option<(usize, i32)> = None;
+            for (i, s) in slots.iter().enumerate() {
+                if s.pose.opacity < 0.06 {
+                    continue;
+                }
+                let hw = s.pose.w * s.pose.scale * 0.5;
+                let hh = s.pose.h * s.pose.scale * 0.5;
+                let dx = mx - s.pose.x - (my - s.pose.y) * s.pose.skew_x;
+                let dy = my - s.pose.y;
+                if dx.abs() <= hw && dy.abs() <= hh {
+                    if best.map(|(_, z)| s.pose.z >= z).unwrap_or(true) {
+                        best = Some((i, s.pose.z));
+                    }
+                }
+            }
+            best.map(|(i, _)| i)
+        };
+
+        while running {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            // Stream decoded GPU textures smoothly (up to 6 per frame -> 144Hz-240Hz locked!)
+            let mut added_any = false;
+            for _ in 0..6 {
+                match rx_loader.try_recv() {
+                    Ok(raw) => {
+                        if let Some(srv) = create_texture_srv(&dev, &raw.img) {
+                            all_items.push(PickerItem {
+                                name: raw.name,
+                                full_path: raw.full_path,
+                                is_online: raw.is_online,
+                                wh_id: raw.wh_id,
+                                wh_full_url: raw.wh_full_url,
+                                img_w: raw.img.width,
+                                img_h: raw.img.height,
+                                accent: raw.accent,
+                                srv,
+                            });
+                            added_any = true;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            if added_any {
+                rebuild_filter(&all_items, cfg, favorites_only, &search_query, &mut filtered_indices);
+                if !jumped_active && cfg.source_mode == SourceMode::Local && !cfg.last_wallpaper.is_empty() {
+                    if let Some(pos) = filtered_indices.iter().position(|&idx| {
+                        all_items[idx].full_path.to_string_lossy().eq_ignore_ascii_case(&cfg.last_wallpaper)
+                    }) {
+                        target_index = pos as f32;
+                        smooth_index = pos as f32;
+                        scroll_vel = 0.0;
+                        jumped_active = true;
+                    }
+                }
+            }
+
+            // Predictive 1-slot pre-decode of currently focused local wallpaper -> <10ms Apply latency!
+            if !filtered_indices.is_empty() {
+                let ci = wrap_mod(target_index.round() as i32, filtered_indices.len());
+                let cur_item_idx = filtered_indices[ci];
+                if last_focus_idx != Some(cur_item_idx) {
+                    last_focus_idx = Some(cur_item_idx);
+                    focus_changed_at = Instant::now();
+                } else if focus_changed_at.elapsed() >= Duration::from_millis(55) {
+                    let item = &all_items[cur_item_idx];
+                    if !item.is_online && item.full_path != last_predecoded_path {
+                        last_predecoded_path = item.full_path.clone();
+                        let gen_id = predecode_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                        let gen_ref = predecode_gen.clone();
+                        let slot = predecoded_new_slot.clone();
+                        let path = item.full_path.clone();
+                        std::thread::spawn(move || {
+                            init_dpi_and_com();
+                            if gen_ref.load(Ordering::Acquire) != gen_id {
+                                return;
+                            }
+                            if let Some(img) = decode_image_file_wic(&path, max_mon_w) {
+                                if gen_ref.load(Ordering::Acquire) != gen_id {
+                                    return;
+                                }
+                                let ready_path = prepare_wallpaper_for_windows(&path);
+                                if gen_ref.load(Ordering::Acquire) == gen_id {
+                                    if let Ok(mut guard) = slot.lock() {
+                                        *guard = Some(PredecodedTransition {
+                                            new_path: path,
+                                            ready_path,
+                                            new_img: img,
+                                        });
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+
+            let events: Vec<PickerEvent> = {
+                let mut q = shared.queue.lock().unwrap();
+                std::mem::take(&mut *q)
+            };
+            for ev in events {
+                match ev {
+                    PickerEvent::LostFocus | PickerEvent::CloseRequested => {
+                        running = false;
+                    }
+                    PickerEvent::MouseMove(mx, my) => {
+                        mouse_x = mx;
+                        mouse_y = my;
+                        if drag_active && !filtered_indices.is_empty() {
+                            let dx = mx - drag_last_x;
+                            if (mx - drag_start_x).abs() > 7.0 {
+                                drag_moved = true;
+                            }
+                            if drag_moved {
+                                let delta_idx = -dx / 185.0;
+                                target_index += delta_idx;
+                                smooth_index += delta_idx;
+                                scroll_vel = (delta_idx * 42.0).clamp(-16.0, 16.0);
+                            }
+                            drag_last_x = mx;
+                        }
+                    }
+                    PickerEvent::MouseDown(mx, my) => {
+                        mouse_x = mx;
+                        mouse_y = my;
+                        drag_active = true;
+                        drag_moved = false;
+                        drag_start_x = mx;
+                        drag_last_x = mx;
+                    }
+                    PickerEvent::MouseUp(mx, my) => {
+                        let was_drag = drag_moved;
+                        drag_active = false;
+                        drag_moved = false;
+                        if was_drag {
+                            target_index = (target_index + scroll_vel * 0.05).round();
+                        } else if let Some(slot_i) = hit_test_slot(&drawn_slots, cfg.picker_style, mx, my) {
+                            let ds = &drawn_slots[slot_i];
+                            if ds.pose.is_hero {
+                                let it = &all_items[ds.item_idx];
+                                if it.is_online {
+                                    chosen_online = Some((it.wh_id.clone(), it.wh_full_url.clone()));
+                                } else {
+                                    chosen_local = Some(it.full_path.clone());
+                                }
+                                running = false;
+                            } else {
+                                let base_anchor = (smooth_index + 0.5).floor();
+                                target_index = base_anchor + ds.rel_step as f32;
+                            }
+                        } else {
+                            running = false;
+                        }
+                    }
+                    PickerEvent::DoubleClick(mx, my) => {
+                        drag_active = false;
+                        if let Some(slot_i) = hit_test_slot(&drawn_slots, cfg.picker_style, mx, my) {
+                            let it = &all_items[drawn_slots[slot_i].item_idx];
+                            if it.is_online {
+                                chosen_online = Some((it.wh_id.clone(), it.wh_full_url.clone()));
+                            } else {
+                                chosen_local = Some(it.full_path.clone());
+                            }
+                            running = false;
+                        }
+                    }
+                    PickerEvent::Wheel(delta) => {
+                        if !filtered_indices.is_empty() {
+                            let notches = -(delta as f32 / 120.0);
+                            target_index = (target_index + notches).round();
+                            scroll_vel += notches * 4.0;
+                        }
+                    }
+                    PickerEvent::KeyDown(vk, shift) => {
+                        match vk {
+                            0x1B => {
+                                if is_searching {
+                                    is_searching = false;
+                                    search_query.clear();
+                                    rebuild_filter(&all_items, cfg, favorites_only, "", &mut filtered_indices);
+                                } else {
+                                    running = false;
+                                }
+                            }
+                            0x0D | 0x20 if !is_searching || vk == 0x0D => {
+                                if is_searching && cfg.source_mode == SourceMode::Wallhaven && !search_query.trim().is_empty() {
+                                    let q = search_query.trim().to_string();
+                                    cfg.wallhaven_query = q.clone();
+                                    cfg.save();
+                                    is_searching = false;
+                                    search_query.clear();
+                                    all_items.clear();
+                                    filtered_indices.clear();
+                                    target_index = 0.0;
+                                    smooth_index = 0.0;
+                                    scroll_vel = 0.0;
+                                    rx_loader = spawn_wallhaven_loader(cfg, Some(q.clone()));
+                                    toast_text = format!("Wallhaven · \"{q}\"");
+                                    toast_until = Instant::now() + Duration::from_millis(1400);
+                                } else if !filtered_indices.is_empty() {
+                                    let ci = wrap_mod(target_index.round() as i32, filtered_indices.len());
+                                    let it = &all_items[filtered_indices[ci]];
+                                    if it.is_online {
+                                        chosen_online = Some((it.wh_id.clone(), it.wh_full_url.clone()));
+                                    } else {
+                                        chosen_local = Some(it.full_path.clone());
+                                    }
+                                    running = false;
+                                }
+                            }
+                            0x08 if is_searching => {
+                                if search_query.pop().is_none() {
+                                    is_searching = false;
+                                }
+                                rebuild_filter(&all_items, cfg, favorites_only, &search_query, &mut filtered_indices);
+                                target_index = 0.0;
+                                smooth_index = 0.0;
+                            }
+                            0x27 | 0x28 | 0x44 if !is_searching || vk != 0x44 => {
+                                if !filtered_indices.is_empty() {
+                                    let step = if vk == 0x28 && cfg.picker_style == PickerStyle::Fisheye { 5.0 } else { 1.0 };
+                                    target_index = target_index.round() + step;
+                                    scroll_vel += step * 2.6;
+                                }
+                            }
+                            0x25 | 0x26 | 0x41 if !is_searching || vk != 0x41 => {
+                                if !filtered_indices.is_empty() {
+                                    let step = if vk == 0x26 && cfg.picker_style == PickerStyle::Fisheye { 5.0 } else { 1.0 };
+                                    target_index = target_index.round() - step;
+                                    scroll_vel -= step * 2.6;
+                                }
+                            }
+                            0x21 if !filtered_indices.is_empty() => {
+                                target_index = target_index.round() - 5.0;
+                                scroll_vel -= 6.5;
+                            }
+                            0x22 if !filtered_indices.is_empty() => {
+                                target_index = target_index.round() + 5.0;
+                                scroll_vel += 6.5;
+                            }
+                            0x24 if !filtered_indices.is_empty() => {
+                                target_index = 0.0;
+                            }
+                            0x23 if !filtered_indices.is_empty() => {
+                                target_index = (filtered_indices.len() - 1) as f32;
+                            }
+                            _ if !is_searching => match vk {
+                                // S: Cycle Normal Styles (Orbit, Cards, Slant, Coverflow, Liquid, Fan, Strip, Deck, Flow, Cascade)
+                                0x53 => {
+                                    prev_style = cfg.picker_style;
+                                    cfg.picker_style = if shift {
+                                        cfg.picker_style.prev_normal()
+                                    } else {
+                                        cfg.picker_style.next_normal()
+                                    };
+                                    style_morph_start = Instant::now();
+                                    cfg.save();
+                                    toast_text = format!("Style · {}", cfg.picker_style.name());
+                                    toast_until = Instant::now() + Duration::from_millis(1200);
+                                }
+                                // H: Cycle Full-Screen Styles (Radial Fan, Tunnel, Hexagons, Spiral, Fisheye!)
+                                0x48 => {
+                                    prev_style = cfg.picker_style;
+                                    cfg.picker_style = if shift {
+                                        cfg.picker_style.prev_fullscreen()
+                                    } else {
+                                        cfg.picker_style.next_fullscreen()
+                                    };
+                                    style_morph_start = Instant::now();
+                                    cfg.save();
+                                    toast_text = format!("Full-Screen · {}", cfg.picker_style.name());
+                                    toast_until = Instant::now() + Duration::from_millis(1200);
+                                }
+                                // T: Cycle 18 GPU Shaders
+                                0x54 => {
+                                    cfg.transition = if shift { cfg.transition.prev() } else { cfg.transition.next() };
+                                    cfg.save();
+                                    toast_text = format!("Shader · {}", cfg.transition.name());
+                                    toast_until = Instant::now() + Duration::from_millis(1200);
+                                }
+                                // W: Switch Local <-> Wallhaven
+                                0x57 => {
+                                    cfg.source_mode = match cfg.source_mode {
+                                        SourceMode::Local => SourceMode::Wallhaven,
+                                        SourceMode::Wallhaven => SourceMode::Local,
+                                    };
+                                    cfg.save();
+                                    all_items.clear();
+                                    filtered_indices.clear();
+                                    target_index = 0.0;
+                                    smooth_index = 0.0;
+                                    scroll_vel = 0.0;
+                                    jumped_active = false;
+                                    rx_loader = match cfg.source_mode {
+                                        SourceMode::Local => spawn_local_loader(cfg.wallpaper_folder.clone(), 960),
+                                        SourceMode::Wallhaven => spawn_wallhaven_loader(cfg, None),
+                                    };
+                                    toast_text = match cfg.source_mode {
+                                        SourceMode::Local => "Source · Local".into(),
+                                        SourceMode::Wallhaven => format!("Source · Wallhaven ({})", cfg.wallhaven_sorting),
+                                    };
+                                    toast_until = Instant::now() + Duration::from_millis(1300);
+                                }
+                                // O: Wallhaven Sort
+                                0x4F if cfg.source_mode == SourceMode::Wallhaven => {
+                                    let idx = WH_SORTS.iter().position(|&s| s == cfg.wallhaven_sorting).unwrap_or(0);
+                                    cfg.wallhaven_sorting = WH_SORTS[(idx + 1) % WH_SORTS.len()].into();
+                                    cfg.save();
+                                    all_items.clear();
+                                    filtered_indices.clear();
+                                    target_index = 0.0;
+                                    smooth_index = 0.0;
+                                    scroll_vel = 0.0;
+                                    rx_loader = spawn_wallhaven_loader(cfg, None);
+                                    toast_text = format!("Wallhaven · {}", cfg.wallhaven_sorting);
+                                    toast_until = Instant::now() + Duration::from_millis(1200);
+                                }
+                                // M: Target Monitor
+                                0x4D if mon_count > 1 => {
+                                    let mut next = cfg.target_monitor + 1;
+                                    if next >= mon_count as i32 {
+                                        next = -1;
+                                    }
+                                    cfg.target_monitor = next;
+                                    cfg.save();
+                                    toast_text = if next < 0 {
+                                        "Target · All Monitors".into()
+                                    } else {
+                                        format!("Target · Monitor {}", next + 1)
+                                    };
+                                    toast_until = Instant::now() + Duration::from_millis(1200);
+                                }
+                                // V: Toggle Favorite Star
+                                0x56 if cfg.source_mode == SourceMode::Local && !filtered_indices.is_empty() => {
+                                    let ci = wrap_mod(target_index.round() as i32, filtered_indices.len());
+                                    let p = all_items[filtered_indices[ci]].full_path.to_string_lossy().into_owned();
+                                    let now_fav = cfg.toggle_favorite(&p);
+                                    toast_text = if now_fav { "★ Added to Favorites".into() } else { "Removed ★ Favorite".into() };
+                                    toast_until = Instant::now() + Duration::from_millis(1100);
+                                    if favorites_only {
+                                        rebuild_filter(&all_items, cfg, favorites_only, &search_query, &mut filtered_indices);
+                                    }
+                                }
+                                // Q: Toggle Favorites-Only
+                                0x51 if cfg.source_mode == SourceMode::Local => {
+                                    favorites_only = !favorites_only;
+                                    rebuild_filter(&all_items, cfg, favorites_only, &search_query, &mut filtered_indices);
+                                    if favorites_only && filtered_indices.is_empty() {
+                                        favorites_only = false;
+                                        rebuild_filter(&all_items, cfg, false, &search_query, &mut filtered_indices);
+                                        toast_text = "No ★ Favorites yet (press V)".into();
+                                    } else {
+                                        toast_text = if favorites_only {
+                                            format!("★ Favorites ({})", filtered_indices.len())
+                                        } else {
+                                            "All Wallpapers".into()
+                                        };
+                                    }
+                                    toast_until = Instant::now() + Duration::from_millis(1200);
+                                }
+                                // R: Random Wallpaper
+                                0x52 => {
+                                    chosen_random = true;
+                                    running = false;
+                                }
+                                // C: Settings Studio (egui)
+                                0x43 => {
+                                    chosen_settings = true;
+                                    running = false;
+                                }
+                                // '/' Search
+                                0xBF => {
+                                    is_searching = true;
+                                    search_query.clear();
+                                }
+                                _ => {}
+                            },
+                            _ => {}
+                        }
+                    }
+                    PickerEvent::Char(ch) if is_searching => {
+                        if !ch.is_control() && ch != '/' {
+                            search_query.push(ch);
+                            if cfg.source_mode == SourceMode::Local {
+                                rebuild_filter(&all_items, cfg, favorites_only, &search_query, &mut filtered_indices);
+                                target_index = 0.0;
+                                smooth_index = 0.0;
+                                scroll_vel = 0.0;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // ---- Pure Continuous 144Hz–240Hz Spring-Damper Physics ----
+            let now = Instant::now();
+            let dt = (now - last_frame).as_secs_f32().clamp(0.001, 0.033);
+            last_frame = now;
+
+            let open_t = (open_time.elapsed().as_secs_f32() / 0.14).clamp(0.0, 1.0);
+            let open_ease = 1.0 - (1.0 - open_t).powi(3);
+
+            if !drag_active {
+                let stiffness = 205.0f32;
+                let damping = 28.0f32;
+                let force = (target_index - smooth_index) * stiffness - scroll_vel * damping;
+                scroll_vel += force * dt;
+                smooth_index += scroll_vel * dt;
+                if (target_index - smooth_index).abs() < 0.0004 && scroll_vel.abs() < 0.001 {
+                    smooth_index = target_index;
+                    scroll_vel = 0.0;
+                }
+            }
+
+            let morph_raw = (style_morph_start.elapsed().as_secs_f32() / 0.24).clamp(0.0, 1.0);
+            let morph_t = 1.0 - (1.0 - morph_raw).powi(3);
+
+            let count = filtered_indices.len();
+            let target_accent = if count > 0 && cfg.dynamic_accent {
+                let ci = wrap_mod(target_index.round() as i32, count);
+                all_items[filtered_indices[ci]].accent
+            } else {
+                [0.54, 0.71, 0.98, 1.0]
+            };
+            let c_alpha = 1.0 - (-10.0 * dt).exp();
+            for k in 0..3 {
+                cur_accent[k] += (target_accent[k] - cur_accent[k]) * c_alpha;
+            }
+
+            drawn_slots.clear();
+            if count > 0 {
+                let is_radial_transition =
+                    cfg.picker_style == PickerStyle::Radial || prev_style == PickerStyle::Radial;
+                let vis_count = visible_slot_count(cfg.picker_style, count).max(
+                    if morph_t < 0.99 && !is_radial_transition {
+                        visible_slot_count(prev_style, count)
+                    } else {
+                        0
+                    },
+                );
+                let base_anchor = (smooth_index + 0.5).floor() as i32;
+                let frac = smooth_index - base_anchor as f32;
+
+                for s in 0..vis_count {
+                    let rel = slot_to_rel_step(s);
+                    if count < vis_count && rel.unsigned_abs() as usize > count / 2 {
+                        continue;
+                    }
+                    let f_idx = wrap_mod(base_anchor + rel, count);
+                    let item_idx = filtered_indices[f_idx];
+                    let offset = rel as f32 - frac;
+
+                    let cur_pose = compute_style_pose(
+                        cfg.picker_style,
+                        s,
+                        offset,
+                        scroll_vel,
+                        cx,
+                        cy,
+                        wf,
+                        hf,
+                        ui_scale,
+                        mouse_x,
+                        mouse_y,
+                    );
+                    let mut pose = if morph_t < 0.999
+                        && prev_style != cfg.picker_style
+                        && !is_radial_transition
+                    {
+                        let old_pose = compute_style_pose(
+                            prev_style,
+                            s,
+                            offset,
+                            scroll_vel,
+                            cx,
+                            cy,
+                            wf,
+                            hf,
+                            ui_scale,
+                            mouse_x,
+                            mouse_y,
+                        );
+                        CardPose::lerp(old_pose, cur_pose, morph_t)
+                    } else {
+                        cur_pose
+                    };
+
+                    // Subtle hover lift on non-hero cards (skip Radial wedges so dividers stay locked!)
+                    if cfg.picker_style != PickerStyle::Radial && !pose.is_hero {
+                        let hw = pose.w * pose.scale * 0.5;
+                        let hh = pose.h * pose.scale * 0.5;
+                        let dx = mouse_x - pose.x - (mouse_y - pose.y) * pose.skew_x;
+                        let dy = mouse_y - pose.y;
+                        if dx.abs() <= hw && dy.abs() <= hh {
+                            pose.scale *= 1.035;
+                            pose.depth_dim = (pose.depth_dim + 0.14).min(1.0);
+                            pose.opacity = (pose.opacity + 0.14).min(1.0);
+                        }
+                    }
+
+                    drawn_slots.push(DrawnSlot { pose, item_idx, rel_step: rel });
+                }
+            }
+
+            drawn_slots.sort_by_key(|s| s.pose.z);
+
+            // ---- Direct3D 11 GPU Render Pass ----
+            let clear = [0.0f32, 0.0, 0.0, 0.0];
+            ctx.ClearRenderTargetView(&rtv, &clear);
+
+            let vp = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: wf,
+                Height: hf,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            ctx.RSSetViewports(Some(&[vp]));
+            ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            ctx.OMSetBlendState(&blend, None, 0xFFFFFFFF);
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            ctx.VSSetShader(&vs, None);
+            ctx.PSSetShader(&ps, None);
+            ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
+            ctx.VSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
+            ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
+
+            // Pass 1: ONLY Full-Screen styles dim the backdrop (Normal styles keep 100% pure live desktop!)
+            let bg_dim = if cfg.picker_style == PickerStyle::Tunnel {
+                0.58
+            } else if cfg.picker_style == PickerStyle::Radial {
+                0.28
+            } else if cfg.picker_style.is_fullscreen() {
+                cfg.dim_opacity.clamp(0.18, 0.65)
+            } else {
+                0.0
+            };
+            if bg_dim > 0.005 || cfg.picker_style == PickerStyle::Tunnel {
+                let bg_cb = CardCB {
+                    viewport_size: [wf, hf],
+                    center_px: [cx, cy],
+                    half_size_px: [wf * 0.225, hf * 0.235],
+                    uv_scale: [1.0, 1.0],
+                    rotation_rad: 0.0,
+                    skew_x: 0.0,
+                    tilt_y: 0.0,
+                    corner_rad_px: 0.0,
+                    opacity: bg_dim * open_ease,
+                    border_px: 0.0,
+                    glow_strength: 0.0,
+                    shape_kind: 0.0,
+                    border_color: [1.0, 1.0, 1.0, 1.0],
+                    wedge_pivot_px: [radial_pivot_x, radial_pivot_y],
+                    wedge_center_rad: 0.0,
+                    wedge_half_rad: 0.0,
+                    hub_radius_px: radial_hub_r,
+                    pass_mode: 1.0,
+                    velocity: 0.0,
+                    depth_dim: 1.0,
+                    rgb_split: 0.0,
+                    shadow_strength: 0.0,
+                    flip_v: 0.0,
+                    tunnel_mode: if cfg.picker_style == PickerStyle::Tunnel { 1.0 } else { 0.0 },
+                };
+                ctx.UpdateSubresource(&cb, 0, None, &bg_cb as *const _ as *const _, 0, 0);
+                ctx.PSSetShaderResources(0, Some(&[Some(dummy_srv.clone())]));
+                ctx.Draw(4, 0);
+            }
+
+            // Pass 0: Draw all cards / Full-Screen Radial Pie Wedges!
+            let liquid_split = if cfg.picker_style == PickerStyle::Liquid { 1.0 } else { 0.0 };
+            for ds in &drawn_slots {
+                let it = &all_items[ds.item_idx];
+                let p = ds.pose;
+                let final_scale = p.scale * (0.94 + 0.06 * open_ease);
+                let half_w = (p.w * final_scale * 0.5).max(8.0);
+                let half_h = (p.h * final_scale * 0.5).max(8.0);
+
+                // For Full-Screen Radial Wedges, sample UniformToFill across the ENTIRE screen!
+                let uv_sc = if p.shape > 2.5 {
+                    uv_scale_uniform_to_fill(w, h, it.img_w, it.img_h)
+                } else {
+                    uv_scale_uniform_to_fill((half_w * 2.0) as u32, (half_h * 2.0) as u32, it.img_w, it.img_h)
+                };
+
+                let border_col = if cfg.picker_style == PickerStyle::Coverflow && p.is_hero {
+                    [cur_accent[0], cur_accent[1], cur_accent[2], 0.92]
+                } else if p.is_hero {
+                    [1.0, 1.0, 1.0, 0.90]
+                } else {
+                    [1.0, 1.0, 1.0, 0.14]
+                };
+
+                // Coverflow floor mirror reflection pass right below each card!
+                if cfg.picker_style == PickerStyle::Coverflow {
+                    let refl_cb = CardCB {
+                        viewport_size: [wf, hf],
+                        center_px: [p.x, p.y + half_h * 2.0 + 4.0],
+                        half_size_px: [half_w, half_h],
+                        uv_scale: uv_sc,
+                        rotation_rad: 0.0,
+                        skew_x: 0.0,
+                        tilt_y: p.tilt_y,
+                        corner_rad_px: p.corner_rad,
+                        opacity: p.opacity * open_ease,
+                        border_px: 0.0,
+                        glow_strength: 0.0,
+                        shape_kind: 0.0,
+                        border_color: [0.0, 0.0, 0.0, 0.0],
+                        wedge_pivot_px: [0.0, 0.0],
+                        wedge_center_rad: 0.0,
+                        wedge_half_rad: 0.0,
+                        hub_radius_px: 0.0,
+                        pass_mode: 0.0,
+                        velocity: 0.0,
+                        depth_dim: p.depth_dim * 0.85,
+                        rgb_split: 0.0,
+                        shadow_strength: 0.0,
+                        flip_v: 1.0,
+                        tunnel_mode: 0.0,
+                    };
+                    ctx.UpdateSubresource(&cb, 0, None, &refl_cb as *const _ as *const _, 0, 0);
+                    ctx.PSSetShaderResources(0, Some(&[Some(it.srv.clone())]));
+                    ctx.Draw(4, 0);
+                }
+
+                let card_cb = CardCB {
+                    viewport_size: [wf, hf],
+                    center_px: [p.x, p.y],
+                    half_size_px: [half_w, half_h],
+                    uv_scale: uv_sc,
+                    rotation_rad: p.rot.to_radians(),
+                    skew_x: p.skew_x,
+                    tilt_y: p.tilt_y,
+                    corner_rad_px: p.corner_rad,
+                    opacity: p.opacity * open_ease,
+                    border_px: p.border_px,
+                    glow_strength: p.glow,
+                    shape_kind: p.shape,
+                    border_color: border_col,
+                    wedge_pivot_px: [radial_pivot_x, radial_pivot_y],
+                    wedge_center_rad: p.wedge_center,
+                    wedge_half_rad: p.wedge_half,
+                    hub_radius_px: radial_hub_r,
+                    pass_mode: 0.0,
+                    velocity: scroll_vel,
+                    depth_dim: p.depth_dim,
+                    rgb_split: liquid_split,
+                    shadow_strength: if p.shape > 2.5 {
+                        0.0
+                    } else if p.is_hero {
+                        0.45
+                    } else {
+                        0.28
+                    },
+                    flip_v: 0.0,
+                    tunnel_mode: 0.0,
+                };
+                ctx.UpdateSubresource(&cb, 0, None, &card_cb as *const _ as *const _, 0, 0);
+                ctx.PSSetShaderResources(0, Some(&[Some(it.srv.clone())]));
+                ctx.Draw(4, 0);
+            }
+
+            // Pass 2: Full-Screen Radial Fan Right-Edge Frosted Circular Dial Hub!
+            if cfg.picker_style == PickerStyle::Radial {
+                let hub_cb = CardCB {
+                    viewport_size: [wf, hf],
+                    center_px: [cx, cy],
+                    half_size_px: [wf * 0.5, hf * 0.5],
+                    uv_scale: [1.0, 1.0],
+                    rotation_rad: 0.0,
+                    skew_x: 0.0,
+                    tilt_y: 0.0,
+                    corner_rad_px: 0.0,
+                    opacity: open_ease,
+                    border_px: 0.0,
+                    glow_strength: 0.0,
+                    shape_kind: 0.0,
+                    border_color: [1.0, 1.0, 1.0, 1.0],
+                    wedge_pivot_px: [radial_pivot_x, radial_pivot_y],
+                    wedge_center_rad: 0.0,
+                    wedge_half_rad: 0.0,
+                    hub_radius_px: radial_hub_r,
+                    pass_mode: 2.0,
+                    velocity: 0.0,
+                    depth_dim: 1.0,
+                    rgb_split: 0.0,
+                    shadow_strength: 0.0,
+                    flip_v: 0.0,
+                    tunnel_mode: 0.0,
+                };
+                ctx.UpdateSubresource(&cb, 0, None, &hub_cb as *const _ as *const _, 0, 0);
+                ctx.PSSetShaderResources(0, Some(&[Some(dummy_srv.clone())]));
+                ctx.Draw(4, 0);
+            }
+
+            ctx.OMSetRenderTargets(None, None);
+            ctx.Flush();
+
+            // ---- Direct2D / DirectWrite Crisp Minimal Caption & Radial Dial Numbers ----
+            brush_pill.SetColor(&D2D1_COLOR_F { r: 0.04, g: 0.045, b: 0.068, a: 0.80 * open_ease });
+            brush_hint_pill.SetColor(&D2D1_COLOR_F { r: 0.04, g: 0.045, b: 0.068, a: 0.66 * open_ease });
+            brush_text.SetColor(&D2D1_COLOR_F { r: 0.96, g: 0.97, b: 1.0, a: 0.96 * open_ease });
+            brush_muted.SetColor(&D2D1_COLOR_F { r: 0.72, g: 0.76, b: 0.84, a: 0.88 * open_ease });
+            brush_accent.SetColor(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.22 * open_ease });
+
+            d2d_rt.BeginDraw();
+
+            // Right-edge Circular Dial counter for Full-Screen Radial Fan!
+            if cfg.picker_style == PickerStyle::Radial && count > 0 {
+                let ci = wrap_mod(target_index.round() as i32, count);
+                let num_s = format!("{}", ci + 1);
+                let tot_s = format!("{count}");
+                let num_r = D2D_RECT_F {
+                    left: radial_pivot_x - radial_hub_r + 6.0,
+                    top: radial_pivot_y - 30.0,
+                    right: radial_pivot_x - 8.0,
+                    bottom: radial_pivot_y + 10.0,
+                };
+                let tot_r = D2D_RECT_F {
+                    left: radial_pivot_x - radial_hub_r + 6.0,
+                    top: radial_pivot_y + 8.0,
+                    right: radial_pivot_x - 8.0,
+                    bottom: radial_pivot_y + 32.0,
+                };
+                let num_w: Vec<u16> = num_s.encode_utf16().collect();
+                let tot_w: Vec<u16> = tot_s.encode_utf16().collect();
+                d2d_rt.DrawText(&num_w, &fmt_dial_big, &num_r, &brush_text, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                d2d_rt.DrawText(&tot_w, &fmt_hint, &tot_r, &brush_muted, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            }
+
+            // Sleek Caption Pill anchored cleanly right below the card strip (exact reference feel!)
+            let caption = if count > 0 {
+                let ci = wrap_mod(target_index.round() as i32, count);
+                let it = &all_items[filtered_indices[ci]];
+                let star = if !it.is_online && cfg.is_favorite(&it.full_path.to_string_lossy()) { "★ " } else { "" };
+                format!("{}{}  ·  {} / {}", star, it.name, ci + 1, count)
+            } else if cfg.source_mode == SourceMode::Wallhaven {
+                format!("Loading Wallhaven ({})...", cfg.wallhaven_sorting)
+            } else {
+                "No wallpapers found — press C for Settings".into()
+            };
+
+            let cap_top = match cfg.picker_style {
+                PickerStyle::Orbit => (cy + hf * 0.28 + 34.0).min(hf - 92.0),
+                PickerStyle::Cards | PickerStyle::Slant | PickerStyle::Liquid | PickerStyle::Strip => {
+                    (cy + hf * 0.19 + 34.0).min(hf - 92.0)
+                }
+                PickerStyle::Coverflow => (cy + hf * 0.21 + 36.0).min(hf - 92.0),
+                _ => hf - 90.0,
+            };
+
+            let cap_w = (caption.len() as f32 * 8.1 + 42.0).clamp(200.0, 560.0);
+            let cap_rect = D2D_RECT_F {
+                left: cx - cap_w * 0.5,
+                top: cap_top,
+                right: cx + cap_w * 0.5,
+                bottom: cap_top + 32.0,
+            };
+            d2d_rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect: cap_rect, radiusX: 11.0, radiusY: 11.0 },
+                &brush_pill,
+            );
+            d2d_rt.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect: cap_rect, radiusX: 11.0, radiusY: 11.0 },
+                &brush_accent,
+                1.0,
+                None,
+            );
+            let cap_wide: Vec<u16> = caption.encode_utf16().collect();
+            d2d_rt.DrawText(
+                &cap_wide,
+                &fmt_title,
+                &cap_rect,
+                &brush_text,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+
+            // Compact dark rounded hint strip directly beneath the caption pill!
+            let src_lbl = match cfg.source_mode {
+                SourceMode::Local => "Local",
+                SourceMode::Wallhaven => "Wallhaven",
+            };
+            let mon_hint = if mon_count > 1 {
+                if cfg.target_monitor < 0 { "  ·  M All" } else { "  ·  M Single" }
+            } else {
+                ""
+            };
+            let hint_str = format!(
+                "← → browse  ·  Enter set  ·  T {}  ·  S {}  ·  H Fullscreen  ·  W {}{}  ·  V ★  ·  C Settings  ·  Esc",
+                cfg.transition.name(),
+                cfg.picker_style.name(),
+                src_lbl,
+                mon_hint
+            );
+            let hint_w = (hint_str.len() as f32 * 6.45 + 32.0).clamp(480.0, wf - 40.0);
+            let hint_rect = D2D_RECT_F {
+                left: cx - hint_w * 0.5,
+                top: cap_top + 40.0,
+                right: cx + hint_w * 0.5,
+                bottom: cap_top + 66.0,
+            };
+            d2d_rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect: hint_rect, radiusX: 9.0, radiusY: 9.0 },
+                &brush_hint_pill,
+            );
+            let hint_wide: Vec<u16> = hint_str.encode_utf16().collect();
+            d2d_rt.DrawText(
+                &hint_wide,
+                &fmt_hint,
+                &hint_rect,
+                &brush_muted,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+
+            if is_searching {
+                let s_txt = format!("⌕  {}  (Enter)", search_query);
+                let sw = (s_txt.len() as f32 * 8.5 + 48.0).clamp(220.0, 520.0);
+                let sr = D2D_RECT_F { left: cx - sw * 0.5, top: 32.0, right: cx + sw * 0.5, bottom: 66.0 };
+                d2d_rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sr, radiusX: 15.0, radiusY: 15.0 }, &brush_pill);
+                d2d_rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sr, radiusX: 15.0, radiusY: 15.0 }, &brush_accent, 1.3, None);
+                let s_w: Vec<u16> = s_txt.encode_utf16().collect();
+                d2d_rt.DrawText(&s_w, &fmt_title, &sr, &brush_text, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+            } else if now < toast_until && !toast_text.is_empty() {
+                let tw = (toast_text.len() as f32 * 8.5 + 42.0).clamp(160.0, 420.0);
+                let tr = D2D_RECT_F { left: cx - tw * 0.5, top: 32.0, right: cx + tw * 0.5, bottom: 64.0 };
+                d2d_rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tr, radiusX: 14.0, radiusY: 14.0 }, &brush_pill);
+                d2d_rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tr, radiusX: 14.0, radiusY: 14.0 }, &brush_accent, 1.1, None);
+                let t_w: Vec<u16> = toast_text.encode_utf16().collect();
+                d2d_rt.DrawText(&t_w, &fmt_title, &tr, &brush_text, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+            }
+
+            let _ = d2d_rt.EndDraw(None, None);
+            let _ = swap.Present(1, DXGI_PRESENT(0));
+        }
+
+        // Hide picker INSTANTLY (0.1ms) before starting GPU transition!
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        let _ = DestroyWindow(hwnd);
+
+        // Drop picker GPU swapchain/textures cleanly while keeping (dev, ctx, factory) warm for 0ms Apply!
+        drop(all_items);
+        drop(d2d_rt);
+        drop(dxgi_surface);
+        drop(d2d_factory);
+        drop(rtv);
+        drop(back);
+        drop(dcomp_visual);
+        drop(dcomp_target);
+        drop(dcomp);
+        drop(swap);
+
+        let pre_new = predecoded_new_slot.lock().ok().and_then(|mut g| g.take());
+        let pre_old = predecoded_old_slot.lock().ok().and_then(|mut g| g.take());
+
+        if let Some(path) = chosen_local {
+            PickerExitAction::ApplyLocal {
+                path,
+                d3d: (dev, ctx, factory),
+                predecoded_new: pre_new,
+                predecoded_old: pre_old,
+            }
+        } else if let Some((id, url)) = chosen_online {
+            PickerExitAction::ApplyOnline {
+                id,
+                url,
+                d3d: (dev, ctx, factory),
+                predecoded_old: pre_old,
+            }
+        } else if chosen_random {
+            drop(dev);
+            drop(ctx);
+            drop(factory);
+            PickerExitAction::Random
+        } else if chosen_settings {
+            drop(dev);
+            drop(ctx);
+            drop(factory);
+            PickerExitAction::OpenSettings
+        } else {
+            drop(dev);
+            drop(ctx);
+            drop(factory);
+            PickerExitAction::None
+        }
+    }
+}
+
+fn wrap_mod(val: i32, m: usize) -> usize {
+    if m == 0 {
+        return 0;
+    }
+    let m = m as i32;
+    (((val % m) + m) % m) as usize
+}
+
+fn slot_to_rel_step(slot: usize) -> i32 {
+    if slot == 0 {
+        return 0;
+    }
+    let k = ((slot + 1) / 2) as i32;
+    if slot % 2 == 1 { k } else { -k }
+}
+
+fn visible_slot_count(style: PickerStyle, count: usize) -> usize {
+    let desired = match style {
+        PickerStyle::Strip => 5,
+        PickerStyle::Orbit => 7,
+        PickerStyle::Fan | PickerStyle::Deck | PickerStyle::Flow | PickerStyle::Liquid | PickerStyle::Cascade => 9,
+        PickerStyle::Slant | PickerStyle::Cards | PickerStyle::Coverflow | PickerStyle::Tunnel | PickerStyle::Radial => 11,
+        PickerStyle::Spiral | PickerStyle::Fisheye => 15,
+        PickerStyle::Hexagons => 19,
+    };
+    POOL_SIZE.min(desired).min(count.max(1))
+}
+
+/// Smooth non-linear polar mapping for Full-Screen Radial Fan wedges (wide dramatic hero wedge in center!).
+fn radial_wedge_edge_angle(u: f32) -> f32 {
+    // Center wedge (-0.5..+0.5) gets ~44 deg (0.76 rad), smoothly compressing outwards to cover ±90 deg!
+    let s = u.signum();
+    let a = u.abs();
+    std::f32::consts::PI + s * (0.64 * a.powf(0.76) + 0.14 * a)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_style_pose(
+    style: PickerStyle,
+    slot_idx: usize,
+    offset: f32,
+    scroll_vel: f32,
+    cx: f32,
+    cy: f32,
+    stage_w: f32,
+    stage_h: f32,
+    s: f32,
+    mouse_x: f32,
+    mouse_y: f32,
+) -> CardPose {
+    let abs_off = offset.abs();
+    let focus = (-(offset * offset) * 2.35).exp();
+    let is_hero = abs_off < 0.48;
+
+    match style {
+        // EXACT EDITORIAL ORBIT (matching N9ZM6tRb7B.jpg: tall sharp vertical portrait cards on a cylinder,
+        // ZERO background dim, ZERO outer box, crisp center hero overlapping softly faded side panels!)
+        PickerStyle::Orbit => {
+            let hero_w = (stage_w * 0.178).clamp(240.0, 460.0);
+            let hero_h = (stage_h * 0.54).clamp(420.0, 790.0);
+            let theta = offset * 0.58;
+            let cos_t = theta.cos().max(0.0);
+            let sin_t = theta.sin();
+            let scale = (0.70 + 0.30 * cos_t.powf(0.85)).clamp(0.62, 1.0);
+            let op = if abs_off < 1.35 {
+                (1.0 - (abs_off * 0.08)).clamp(0.82, 1.0)
+            } else {
+                (1.0 - (abs_off - 1.0) * 0.62).clamp(0.0, 0.82)
+            };
+            CardPose {
+                x: cx + sin_t * (hero_w * 1.62),
+                y: cy,
+                w: hero_w,
+                h: hero_h,
+                scale,
+                rot: 0.0,
+                skew_x: 0.0,
+                tilt_y: 0.0,
+                corner_rad: 0.0,
+                border_px: 0.0,
+                glow: 0.0,
+                opacity: op,
+                depth_dim: (0.48 + 0.52 * cos_t.powf(1.3)).clamp(0.45, 1.0),
+                z: 200 - (abs_off * 40.0) as i32,
+                shape: 0.0,
+                wedge_center: 0.0,
+                wedge_half: 0.0,
+                is_hero,
+            }
+        }
+        // EXACT CALM EDGE-TO-EDGE CARDS (matching 04_cards.jpg: sleek narrow vertical slices + wide landscape hero!)
+        PickerStyle::Cards => {
+            let hero_w = (stage_w * 0.355).clamp(480.0, 920.0);
+            let slice_w = (stage_w * 0.056).clamp(76.0, 145.0);
+            let gap = 12.0 * s;
+            let h = (stage_h * 0.355).clamp(320.0, 520.0);
+            CardPose {
+                x: cx + offset * (slice_w + gap) + (hero_w - slice_w) * 0.5 * (offset * 1.75).tanh(),
+                y: cy,
+                w: slice_w + (hero_w - slice_w) * focus,
+                h,
+                scale: 1.0,
+                rot: 0.0,
+                skew_x: 0.0,
+                tilt_y: 0.0,
+                corner_rad: 12.0 * s,
+                border_px: if is_hero { 1.6 } else { 0.0 },
+                glow: 0.0,
+                opacity: (1.0 - (abs_off - 3.5).max(0.0) * 0.35).clamp(0.25, 1.0),
+                depth_dim: (0.64 + 0.36 * focus).clamp(0.62, 1.0),
+                z: 200 - (abs_off * 20.0) as i32,
+                shape: 0.0,
+                wedge_center: 0.0,
+                wedge_half: 0.0,
+                is_hero,
+            }
+        }
+        // EXACT FULL-WIDTH SLANT (matching 03_slant.png: sharp slanted parallelograms + clean thin white hero rim!)
+        PickerStyle::Slant => {
+            let hero_w = (stage_w * 0.375).clamp(500.0, 960.0);
+            let slice_w = (stage_w * 0.068).clamp(90.0, 175.0);
+            let gap = 8.0 * s;
+            let h = (stage_h * 0.355).clamp(320.0, 520.0);
+            CardPose {
+                x: cx + offset * (slice_w + gap) + (hero_w - slice_w) * 0.5 * (offset * 1.75).tanh(),
+                y: cy,
+                w: slice_w + (hero_w - slice_w) * focus,
+                h,
+                scale: 1.0,
+                rot: 0.0,
+                skew_x: -0.32,
+                tilt_y: 0.0,
+                corner_rad: 0.0,
+                border_px: if is_hero { 1.6 } else { 0.0 },
+                glow: 0.0,
+                opacity: (1.0 - (abs_off - 3.8).max(0.0) * 0.35).clamp(0.28, 1.0),
+                depth_dim: (0.62 + 0.38 * focus).clamp(0.60, 1.0),
+                z: 200 - (abs_off * 20.0) as i32,
+                shape: 0.0,
+                wedge_center: 0.0,
+                wedge_half: 0.0,
+                is_hero,
+            }
+        }
+        // EXACT COVERFLOW WITH 3D PERSPECTIVE & MIRROR REFLECTION (matching 05_coverflow.jpg!)
+        PickerStyle::Coverflow => {
+            let sign = offset.signum();
+            let hero_w = (stage_w * 0.285).clamp(420.0, 740.0);
+            let hero_h = (stage_h * 0.295).clamp(260.0, 440.0);
+            CardPose {
+                x: cx + sign * (hero_w * 0.58 * abs_off.min(1.0) + (abs_off - 1.0).max(0.0) * (hero_w * 0.24)),
+                y: cy - 18.0 * s,
+                w: hero_w * (0.48 + 0.52 * focus),
+                h: hero_h,
+                scale: 0.80 + 0.20 * (-abs_off * 0.55).exp(),
+                rot: 0.0,
+                skew_x: 0.0,
+                tilt_y: -sign * (abs_off.min(1.2) * 1.05),
+                corner_rad: 10.0 * s,
+                border_px: if is_hero { 1.8 } else { 0.0 },
+                glow: if is_hero { 0.25 } else { 0.0 },
+                opacity: (1.0 - abs_off * 0.12).clamp(0.32, 1.0),
+                depth_dim: (0.55 + 0.45 * (-abs_off * 0.65).exp()).clamp(0.50, 1.0),
+                z: 220 - (abs_off * 30.0) as i32,
+                shape: 0.0,
+                wedge_center: 0.0,
+                wedge_half: 0.0,
+                is_hero,
+            }
+        }
+        // EXACT LIQUID (matching 08_liquid.jpg: wide slanted rounded hero + translucent velocity-bent neighbors + RGB split!)
+        PickerStyle::Liquid => {
+            let vel_bend = (scroll_vel * 0.022).clamp(-0.22, 0.22);
+            let hero_w = (stage_w * 0.39).clamp(500.0, 980.0);
+            let slice_w = (stage_w * 0.075).clamp(95.0, 190.0);
+            let h = (stage_h * 0.36).clamp(320.0, 520.0);
+            CardPose {
+                x: cx + offset * (slice_w + 18.0 * s) + (hero_w - slice_w) * 0.48 * (offset * 1.55).tanh(),
+                y: cy + (offset * 0.6).sin() * 14.0 * s,
+                w: slice_w + (hero_w - slice_w) * focus,
+                h: h * (0.86 + 0.14 * focus),
+                scale: 1.0,
+                rot: vel_bend * 8.0,
+                skew_x: -0.28 - vel_bend,
+                tilt_y: 0.0,
+                corner_rad: 14.0 * s,
+                border_px: if is_hero { 1.6 } else { 0.0 },
+                glow: 0.0,
+                opacity: (0.16 + 0.84 * (-abs_off * 0.62).exp()).clamp(0.14, 1.0),
+                depth_dim: (0.60 + 0.40 * focus).clamp(0.58, 1.0),
+                z: 200 - (abs_off * 25.0) as i32,
+                shape: 0.0,
+                wedge_center: 0.0,
+                wedge_half: 0.0,
+                is_hero,
+            }
+        }
+        // EXACT FULL-SCREEN RADIAL PIE WEDGE FAN (matching rudbiHW2IJ.png pixel-for-pixel!)
+        PickerStyle::Radial => {
+            let a0 = radial_wedge_edge_angle(offset - 0.5);
+            let a1 = radial_wedge_edge_angle(offset + 0.5);
+            let center_ang = (a0 + a1) * 0.5;
+            let half_ang = ((a1 - a0) * 0.5).abs().max(0.02);
+            CardPose {
+                x: cx,
+                y: cy,
+                w: stage_w,
+                h: stage_h,
+                scale: 1.0,
+                rot: 0.0,
+                skew_x: 0.0,
+                tilt_y: 0.0,
+                corner_rad: 0.0,
+                border_px: 0.0,
+                glow: 0.0,
+                opacity: 1.0,
+                depth_dim: if is_hero { 1.0 } else { (0.76 - abs_off * 0.06).clamp(0.46, 0.80) },
+                z: 200 - (abs_off * 10.0) as i32,
+                shape: 3.0,
+                wedge_center: center_ang,
+                wedge_half: half_ang,
+                is_hero,
+            }
+        }
+        // EXACT FULL-SCREEN 3D CORRIDOR TUNNEL (matching 12_tunnel.jpg!)
+        PickerStyle::Tunnel => {
+            let depth = abs_off;
+            let side = offset.signum();
+            let hero_w = stage_w * 0.45;
+            let hero_h = stage_h * 0.47;
+            if is_hero {
+                CardPose {
+                    x: cx + offset * 260.0 * s,
+                    y: cy,
+                    w: hero_w,
+                    h: hero_h,
+                    scale: 1.0 - depth * 0.18,
+                    rot: 0.0,
+                    skew_x: 0.0,
+                    tilt_y: -offset * 0.45,
+                    corner_rad: 12.0 * s,
+                    border_px: 2.0,
+                    glow: 0.35,
+                    opacity: 1.0,
+                    depth_dim: 1.0,
+                    z: 260,
+                    shape: 0.0,
+                    wedge_center: 0.0,
+                    wedge_half: 0.0,
+                    is_hero: true,
+                }
+            } else {
+                let persp = 0.72f32.powf((depth - 1.0).max(0.0));
+                CardPose {
+                    x: cx + side * (stage_w * 0.34 + (1.0 - persp) * 140.0 * s),
+                    y: cy - 12.0 * s,
+                    w: hero_w * 0.42 * persp,
+                    h: hero_h * 0.56 * persp,
+                    scale: 1.0,
+                    rot: 0.0,
+                    skew_x: 0.0,
+                    tilt_y: side * 1.35,
+                    corner_rad: 4.0 * s,
+                    border_px: 0.8,
+                    glow: 0.0,
+                    opacity: (0.85 - (depth - 1.0) * 0.18).clamp(0.18, 0.85),
+                    depth_dim: (0.72 * persp).clamp(0.32, 0.78),
+                    z: 220 - (depth * 30.0) as i32,
+                    shape: 0.0,
+                    wedge_center: 0.0,
+                    wedge_half: 0.0,
+                    is_hero: false,
+                }
+            }
+        }
+        PickerStyle::Fan => CardPose {
+            x: cx + offset * 175.0 * s,
+            y: cy + (offset * offset) * 20.0 * s - 16.0 * focus * s,
+            w: 330.0 * s,
+            h: 260.0 * s,
+            scale: 0.84 + 0.24 * focus,
+            rot: offset * 8.4,
+            skew_x: 0.0,
+            tilt_y: 0.0,
+            corner_rad: 12.0 * s,
+            border_px: if is_hero { 1.6 } else { 0.0 },
+            glow: 0.0,
+            opacity: (1.0 - abs_off * 0.12).clamp(0.35, 1.0),
+            depth_dim: (0.66 + 0.34 * focus).clamp(0.62, 1.0),
+            z: 200 - (abs_off * 20.0) as i32,
+            shape: 0.0,
+            wedge_center: 0.0,
+            wedge_half: 0.0,
+            is_hero,
+        },
+        PickerStyle::Strip => CardPose {
+            x: cx + offset * 465.0 * s,
+            y: cy,
+            w: 445.0 * s,
+            h: 262.0 * s,
+            scale: 0.84 + 0.24 * focus,
+            rot: 0.0,
+            skew_x: 0.0,
+            tilt_y: 0.0,
+            corner_rad: 12.0 * s,
+            border_px: if is_hero { 1.6 } else { 0.0 },
+            glow: 0.0,
+            opacity: (1.0 - abs_off * 0.24).clamp(0.32, 1.0),
+            depth_dim: (0.66 + 0.34 * focus).clamp(0.62, 1.0),
+            z: 200 - (abs_off * 20.0) as i32,
+            shape: 0.0,
+            wedge_center: 0.0,
+            wedge_half: 0.0,
+            is_hero,
+        },
+        PickerStyle::Deck => CardPose {
+            x: cx + offset * 108.0 * s,
+            y: cy + abs_off * 6.0 * s,
+            w: 470.0 * s,
+            h: 274.0 * s,
+            scale: (1.05 - abs_off * 0.11).max(0.55),
+            rot: 0.0,
+            skew_x: 0.0,
+            tilt_y: -offset.signum() * abs_off.min(1.0) * 0.45,
+            corner_rad: 12.0 * s,
+            border_px: if is_hero { 1.6 } else { 0.0 },
+            glow: 0.0,
+            opacity: (1.0 - abs_off * 0.18).clamp(0.24, 1.0),
+            depth_dim: (0.55 + 0.45 * (-abs_off * 0.7).exp()).clamp(0.50, 1.0),
+            z: 200 - (abs_off * 30.0) as i32,
+            shape: 0.0,
+            wedge_center: 0.0,
+            wedge_half: 0.0,
+            is_hero,
+        },
+        PickerStyle::Flow => CardPose {
+            x: cx + offset * 258.0 * s,
+            y: cy + (offset * 0.95).sin() * 62.0 * s - 12.0 * focus * s,
+            w: 382.0 * s,
+            h: 228.0 * s,
+            scale: 0.72 + 0.42 * focus,
+            rot: (offset * 0.95).cos() * 5.0 * abs_off.min(1.0),
+            skew_x: 0.0,
+            tilt_y: 0.0,
+            corner_rad: 12.0 * s,
+            border_px: if is_hero { 1.6 } else { 0.0 },
+            glow: 0.0,
+            opacity: (1.0 - abs_off * 0.16).clamp(0.28, 1.0),
+            depth_dim: (0.62 + 0.38 * focus).clamp(0.60, 1.0),
+            z: 200 - (abs_off * 20.0) as i32,
+            shape: 0.0,
+            wedge_center: 0.0,
+            wedge_half: 0.0,
+            is_hero,
+        },
+        PickerStyle::Cascade => CardPose {
+            x: cx + offset * 188.0 * s,
+            y: cy + offset * 52.0 * s,
+            w: 440.0 * s,
+            h: 254.0 * s,
+            scale: 0.66 + 0.44 * focus,
+            rot: 0.0,
+            skew_x: -0.14,
+            tilt_y: 0.0,
+            corner_rad: 10.0 * s,
+            border_px: if is_hero { 1.6 } else { 0.0 },
+            glow: 0.0,
+            opacity: (1.0 - abs_off * 0.17).clamp(0.24, 1.0),
+            depth_dim: (0.58 + 0.42 * focus).clamp(0.56, 1.0),
+            z: 200 - (abs_off * 25.0) as i32,
+            shape: 0.0,
+            wedge_center: 0.0,
+            wedge_half: 0.0,
+            is_hero,
+        },
+        PickerStyle::Hexagons => {
+            let (q, r) = HEX_COORDS[slot_idx.min(HEX_COORDS.len() - 1)];
+            let (qf, rf) = (q as f32, r as f32);
+            let hex_r = 84.0 * s;
+            let dist = (qf * qf + rf * rf + qf * rf).sqrt();
+            let px = cx + (qf + rf * 0.5) * (hex_r * 1.84);
+            let py = cy + rf * (hex_r * 1.60);
+            let md = ((mouse_x - px).hypot(mouse_y - py) / (220.0 * s)).min(2.5);
+            let hover_boost = 0.18 * (-(md * md) * 1.8).exp();
+            CardPose {
+                x: px,
+                y: py,
+                w: hex_r * 1.98,
+                h: hex_r * 1.98,
+                scale: if slot_idx == 0 { 1.15 } else { (1.0 - dist * 0.08 + hover_boost).max(0.76) },
+                rot: 0.0,
+                skew_x: 0.0,
+                tilt_y: 0.0,
+                corner_rad: 0.0,
+                border_px: if slot_idx == 0 { 2.0 } else { 0.8 },
+                glow: if slot_idx == 0 { 0.25 } else { 0.0 },
+                opacity: if slot_idx == 0 { 1.0 } else { (0.94 - dist * 0.16 + hover_boost).clamp(0.45, 1.0) },
+                depth_dim: if slot_idx == 0 { 1.0 } else { (0.86 - dist * 0.10 + hover_boost).clamp(0.65, 1.0) },
+                z: if slot_idx == 0 { 250 } else { 180 - (dist * 20.0) as i32 + (hover_boost * 80.0) as i32 },
+                shape: 1.0,
+                wedge_center: 0.0,
+                wedge_half: 0.0,
+                is_hero: slot_idx == 0,
+            }
+        }
+        PickerStyle::Spiral => {
+            let arm_t = abs_off;
+            let sign = if offset >= 0.0 { 1.0 } else { -1.0 };
+            let angle = arm_t * 0.88 + if sign < 0.0 { std::f32::consts::PI } else { 0.0 };
+            let radius = (arm_t * 78.0 + (1.0 - focus) * 115.0) * s;
+            let d = (148.0 + 112.0 * focus - arm_t * 7.5).clamp(80.0, 265.0) * s;
+            CardPose {
+                x: cx + angle.cos() * radius * 1.32,
+                y: cy + angle.sin() * radius * 0.78,
+                w: d,
+                h: d,
+                scale: 1.0 + 0.06 * focus,
+                rot: 0.0,
+                skew_x: 0.0,
+                tilt_y: 0.0,
+                corner_rad: 0.0,
+                border_px: if is_hero { 2.0 } else { 0.8 },
+                glow: if is_hero { 0.25 } else { 0.0 },
+                opacity: (1.0 - arm_t * 0.10).clamp(0.32, 1.0),
+                depth_dim: (0.64 + 0.36 * focus).clamp(0.60, 1.0),
+                z: 250 - (arm_t * 25.0) as i32,
+                shape: 2.0,
+                wedge_center: 0.0,
+                wedge_half: 0.0,
+                is_hero,
+            }
+        }
+        PickerStyle::Fisheye => {
+            let rel = slot_to_rel_step(slot_idx);
+            let grid_lin = rel + 7;
+            let col = ((grid_lin % 5) - 2) as f32;
+            let row = ((grid_lin / 5) - 1) as f32;
+            let base_w = 256.0 * s;
+            let base_h = 154.0 * s;
+            let gx = cx + col * (base_w + 18.0 * s);
+            let gy = cy + row * (base_h + 18.0 * s);
+            let focus_x = if mouse_x > 0.0 { mouse_x } else { cx };
+            let focus_y = if mouse_y > 0.0 { mouse_y } else { cy };
+            let mdist = (gx - focus_x).hypot(gy - focus_y) / (280.0 * s);
+            let mag = 1.0 + 0.34 * (-(mdist * mdist) * 1.1).exp();
+            let push = 1.0 + 0.055 * (-(mdist * mdist) * 0.5).exp();
+            CardPose {
+                x: cx + col * (base_w + 18.0 * s) * push,
+                y: cy + row * (base_h + 18.0 * s) * push,
+                w: base_w,
+                h: base_h,
+                scale: mag * if slot_idx == 0 { 1.05 } else { 0.94 },
+                rot: 0.0,
+                skew_x: 0.0,
+                tilt_y: 0.0,
+                corner_rad: 10.0 * s,
+                border_px: if slot_idx == 0 { 1.8 } else { 0.0 },
+                glow: 0.0,
+                opacity: if slot_idx == 0 { 1.0 } else { (0.72 + 0.28 * (-(mdist * mdist) * 0.8).exp()).clamp(0.55, 1.0) },
+                depth_dim: if slot_idx == 0 { 1.0 } else { (0.74 + 0.26 * (-(mdist * mdist) * 0.9).exp()).clamp(0.68, 1.0) },
+                z: if slot_idx == 0 { 250 } else { 150 + (mag * 60.0) as i32 },
+                shape: 0.0,
+                wedge_center: 0.0,
+                wedge_half: 0.0,
+                is_hero: slot_idx == 0,
+            }
+        }
+    }
+}
+
+pub fn self_test_directcomposition() -> Result<(), String> {
+    let (dev, ctx, factory) = create_d3d11_device().ok_or("D3D11 device failed")?;
+    let shaders = get_shader_bytecodes()?;
+
+    unsafe {
+        let mut vs: Option<ID3D11VertexShader> = None;
+        let mut ps: Option<ID3D11PixelShader> = None;
+        dev.CreateVertexShader(&shaders.picker_vs, None, Some(&mut vs)).map_err(|e| format!("CreateVS: {e}"))?;
+        dev.CreatePixelShader(&shaders.picker_ps, None, Some(&mut ps)).map_err(|e| format!("CreatePS: {e}"))?;
+
+        let cls = to_wide_null("WallFlowRustSelfTestDComp");
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let arrow = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(picker_wndproc),
+            hInstance: hinst.into(),
+            hCursor: arrow,
+            lpszClassName: PCWSTR(cls.as_ptr()),
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+
+        let hwnd = CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW,
+            PCWSTR(cls.as_ptr()),
+            PCWSTR::null(),
+            WS_POPUP,
+            -32000,
+            -32000,
+            128,
+            128,
+            None,
+            None,
+            hinst,
+            None,
+        )
+        .map_err(|e| format!("CreateWindowExW: {e}"))?;
+
+        let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: 128,
+            Height: 128,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+            ..Default::default()
+        };
+        let swap = factory
+            .CreateSwapChainForComposition(&dev, &sc_desc, None)
+            .map_err(|e| {
+                let _ = DestroyWindow(hwnd);
+                format!("CreateSwapChainForComposition: {e}")
+            })?;
+
+        let dxgi_dev: IDXGIDevice = dev.cast().map_err(|e| format!("IDXGIDevice: {e}"))?;
+        let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi_dev).map_err(|e| {
+            let _ = DestroyWindow(hwnd);
+            format!("DCompositionCreateDevice: {e}")
+        })?;
+        let target = dcomp.CreateTargetForHwnd(hwnd, true).map_err(|e| {
+            let _ = DestroyWindow(hwnd);
+            format!("CreateTargetForHwnd: {e}")
+        })?;
+        let visual = dcomp.CreateVisual().map_err(|e| {
+            let _ = DestroyWindow(hwnd);
+            format!("CreateVisual: {e}")
+        })?;
+        visual.SetContent(&swap).map_err(|e| format!("SetContent: {e}"))?;
+        target.SetRoot(&visual).map_err(|e| format!("SetRoot: {e}"))?;
+        dcomp.Commit().map_err(|e| format!("Commit: {e}"))?;
+
+        let back: ID3D11Texture2D = swap.GetBuffer(0).map_err(|e| format!("GetBuffer: {e}"))?;
+        let mut rtv: Option<ID3D11RenderTargetView> = None;
+        dev.CreateRenderTargetView(&back, None, Some(&mut rtv))
+            .map_err(|e| format!("CreateRTV: {e}"))?;
+        let rtv = rtv.unwrap();
+
+        let d2d_factory: ID2D1Factory =
+            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
+                .map_err(|e| format!("D2D1CreateFactory: {e}"))?;
+        let dxgi_surface: IDXGISurface = back.cast().map_err(|e| format!("IDXGISurface: {e}"))?;
+        let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            ..Default::default()
+        };
+        let d2d_rt: ID2D1RenderTarget = d2d_factory
+            .CreateDxgiSurfaceRenderTarget(&dxgi_surface, &rt_props)
+            .map_err(|e| format!("CreateDxgiSurfaceRenderTarget: {e}"))?;
+        let brush = d2d_rt
+            .CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)
+            .map_err(|e| format!("CreateSolidColorBrush: {e}"))?;
+
+        for _ in 0..2 {
+            let clear = [0.0f32, 0.0, 0.0, 0.0];
+            ctx.ClearRenderTargetView(&rtv, &clear);
+            ctx.OMSetRenderTargets(None, None);
+            ctx.Flush();
+            d2d_rt.BeginDraw();
+            d2d_rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: 4.0, top: 4.0, right: 64.0, bottom: 24.0 },
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                },
+                &brush,
+            );
+            d2d_rt.EndDraw(None, None).map_err(|e| format!("D2D EndDraw: {e}"))?;
+            swap.Present(0, DXGI_PRESENT(0)).ok().map_err(|e| format!("Present: {e}"))?;
+        }
+
+        let _ = DestroyWindow(hwnd);
+        Ok(())
+    }
+}

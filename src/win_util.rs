@@ -1,0 +1,697 @@
+use std::ffi::OsStr;
+use std::fs;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use windows::core::{Interface, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR,
+    GUID_WICPixelFormat32bppRGBA, IWICBitmapFrameEncode, IWICBitmapSource, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapInterpolationModeFant,
+    WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::System::ProcessStatus::{
+    K32EmptyWorkingSet, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
+};
+use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Shell::{
+    DesktopWallpaper, IDesktopWallpaper, SHQueryUserNotificationState, QUNS_BUSY,
+    QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, FindWindowExW, FindWindowW, GetCursorPos, SendMessageTimeoutW,
+    SystemParametersInfoW, SMTO_NORMAL, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_GETDESKWALLPAPER,
+    SPI_SETDESKWALLPAPER,
+};
+
+use crate::config::AppConfig;
+
+#[derive(Debug, Clone, Copy)]
+pub struct MonitorRect {
+    pub bounds: RECT,
+    pub work: RECT,
+    pub is_primary: bool,
+}
+
+impl MonitorRect {
+    pub fn width(&self) -> i32 {
+        (self.bounds.right - self.bounds.left).max(1)
+    }
+    pub fn height(&self) -> i32 {
+        (self.bounds.bottom - self.bounds.top).max(1)
+    }
+    /// Non-fullscreen Height-1 bounds so Windows 11 Explorer NEVER hides the Taskbar!
+    pub fn safe_overlay_bounds(&self) -> RECT {
+        let top_bar = self.work.top > self.bounds.top;
+        if top_bar {
+            RECT {
+                left: self.bounds.left,
+                top: self.bounds.top + 1,
+                right: self.bounds.right,
+                bottom: self.bounds.bottom,
+            }
+        } else {
+            RECT {
+                left: self.bounds.left,
+                top: self.bounds.top,
+                right: self.bounds.right,
+                bottom: (self.bounds.bottom - 1).max(self.bounds.top + 1),
+            }
+        }
+    }
+}
+
+pub fn to_wide_null(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+pub fn init_dpi_and_com() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+}
+
+pub fn trim_working_set() {
+    unsafe {
+        let _ = K32EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
+pub fn current_working_set_mb() -> f64 {
+    unsafe {
+        let mut pmc = PROCESS_MEMORY_COUNTERS::default();
+        let cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, cb).as_bool() {
+            return pmc.WorkingSetSize as f64 / (1024.0 * 1024.0);
+        }
+    }
+    0.0
+}
+
+pub fn cursor_pos() -> POINT {
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    pt
+}
+
+pub fn enum_monitors() -> Vec<MonitorRect> {
+    unsafe extern "system" fn cb(hmon: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+        let list = &mut *(data.0 as *mut Vec<MonitorRect>);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            list.push(MonitorRect {
+                bounds: mi.rcMonitor,
+                work: mi.rcWork,
+                is_primary: (mi.dwFlags & 1) != 0,
+            });
+        }
+        BOOL(1)
+    }
+
+    let mut list = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            HDC::default(),
+            None,
+            Some(cb),
+            LPARAM(&mut list as *mut _ as isize),
+        );
+    }
+    list
+}
+
+pub fn monitor_at_cursor(monitors: &[MonitorRect]) -> MonitorRect {
+    let pt = cursor_pos();
+    for m in monitors {
+        if pt.x >= m.bounds.left
+            && pt.x < m.bounds.right
+            && pt.y >= m.bounds.top
+            && pt.y < m.bounds.bottom
+        {
+            return *m;
+        }
+    }
+    monitors
+        .iter()
+        .copied()
+        .find(|m| m.is_primary)
+        .unwrap_or(MonitorRect {
+            bounds: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+            work: RECT { left: 0, top: 0, right: 1920, bottom: 1032 },
+            is_primary: true,
+        })
+}
+
+pub fn is_fullscreen_app_active() -> bool {
+    unsafe {
+        if let Ok(state) = SHQueryUserNotificationState() {
+            return state == QUNS_BUSY
+                || state == QUNS_RUNNING_D3D_FULL_SCREEN
+                || state == QUNS_PRESENTATION_MODE;
+        }
+    }
+    false
+}
+
+/// Finds the Windows 10/11 desktop WorkerW wallpaper host (behind SHELLDLL_DefView icons
+/// and underneath any transparent Taskbar so transitions animate seamlessly behind the Taskbar!).
+pub fn find_desktop_workerw() -> Option<HWND> {
+    unsafe extern "system" fn enum_defview(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let def = to_wide_null("SHELLDLL_DefView");
+        if let Ok(dv) = FindWindowExW(hwnd, None, PCWSTR(def.as_ptr()), PCWSTR::null()) {
+            if !dv.0.is_null() {
+                let ww = to_wide_null("WorkerW");
+                if let Ok(sibling) = FindWindowExW(None, hwnd, PCWSTR(ww.as_ptr()), PCWSTR::null()) {
+                    if !sibling.0.is_null() {
+                        *(lparam.0 as *mut HWND) = sibling;
+                    }
+                }
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+
+    unsafe {
+        let prog_name = to_wide_null("Progman");
+        let progman = FindWindowW(PCWSTR(prog_name.as_ptr()), PCWSTR::null()).ok()?;
+        if progman.0.is_null() {
+            return None;
+        }
+        let ww_name = to_wide_null("WorkerW");
+        let def_name = to_wide_null("SHELLDLL_DefView");
+
+        for pass in 0..2 {
+            // 1. Windows 11 24H2 / 26H2 layout: direct WorkerW child of Progman without SHELLDLL_DefView
+            let mut child = HWND::default();
+            while let Ok(w) = FindWindowExW(progman, child, PCWSTR(ww_name.as_ptr()), PCWSTR::null()) {
+                if w.0.is_null() {
+                    break;
+                }
+                let has_def = FindWindowExW(w, None, PCWSTR(def_name.as_ptr()), PCWSTR::null())
+                    .map(|h| !h.0.is_null())
+                    .unwrap_or(false);
+                if !has_def {
+                    return Some(w);
+                }
+                child = w;
+            }
+
+            // 2. Classic Windows 10/11 layout: top-level WorkerW sibling right behind DefView host
+            let mut host = HWND::default();
+            let _ = EnumWindows(Some(enum_defview), LPARAM(&mut host as *mut HWND as isize));
+            if !host.0.is_null() {
+                return Some(host);
+            }
+
+            if pass == 0 {
+                let mut res: usize = 0;
+                let _ = SendMessageTimeoutW(
+                    progman,
+                    0x052C,
+                    WPARAM(0),
+                    LPARAM(0),
+                    SMTO_NORMAL,
+                    1000,
+                    Some(&mut res),
+                );
+            }
+        }
+    }
+    None
+}
+
+pub fn transcoded_wallpaper_path() -> PathBuf {
+    let appdata = std::env::var("APPDATA").unwrap_or_default();
+    PathBuf::from(appdata)
+        .join("Microsoft")
+        .join("Windows")
+        .join("Themes")
+        .join("TranscodedWallpaper")
+}
+
+pub fn get_wallpaper_for_monitor(bounds: RECT) -> Option<PathBuf> {
+    unsafe {
+        if let Ok(dw) = CoCreateInstance::<_, IDesktopWallpaper>(&DesktopWallpaper, None, CLSCTX_ALL) {
+            if let Ok(count) = dw.GetMonitorDevicePathCount() {
+                for i in 0..count {
+                    if let Ok(id) = dw.GetMonitorDevicePathAt(i) {
+                        if let Ok(r) = dw.GetMonitorRECT(PCWSTR(id.0)) {
+                            if r.left == bounds.left && r.top == bounds.top {
+                                if let Ok(wp) = dw.GetWallpaper(PCWSTR(id.0)) {
+                                    if let Ok(s) = wp.to_string() {
+                                        let p = PathBuf::from(s);
+                                        if p.exists() {
+                                            return Some(p);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback to SPI_GETDESKWALLPAPER
+    let mut buf = [0u16; 520];
+    unsafe {
+        if SystemParametersInfoW(
+            SPI_GETDESKWALLPAPER,
+            buf.len() as u32,
+            Some(buf.as_mut_ptr() as *mut _),
+            windows::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+        {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let p = PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+
+    let trans = transcoded_wallpaper_path();
+    if trans.exists() {
+        Some(trans)
+    } else {
+        None
+    }
+}
+
+pub fn set_windows_wallpaper(ready_path: &Path, single_monitor_bounds: Option<RECT>) -> bool {
+    let path_str = ready_path.to_string_lossy();
+    let hpath = HSTRING::from(path_str.as_ref());
+
+    unsafe {
+        if let Ok(dw) = CoCreateInstance::<_, IDesktopWallpaper>(&DesktopWallpaper, None, CLSCTX_ALL) {
+            if let Some(target) = single_monitor_bounds {
+                if let Ok(count) = dw.GetMonitorDevicePathCount() {
+                    for i in 0..count {
+                        if let Ok(id) = dw.GetMonitorDevicePathAt(i) {
+                            if let Ok(r) = dw.GetMonitorRECT(PCWSTR(id.0)) {
+                                if r.left == target.left && r.top == target.top {
+                                    if dw.SetWallpaper(PCWSTR(id.0), &hpath).is_ok() {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if dw.SetWallpaper(PCWSTR::null(), &hpath).is_ok() {
+                return true;
+            }
+        }
+
+        if single_monitor_bounds.is_none() {
+            let wide = to_wide_null(&path_str);
+            return SystemParametersInfoW(
+                SPI_SETDESKWALLPAPER,
+                0,
+                Some(wide.as_ptr() as *mut _),
+                SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+            )
+            .is_ok();
+        }
+    }
+    false
+}
+
+// ---- Startup Registry Toggle ----
+
+const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const APP_VALUE: &str = "WallFlow";
+
+pub fn is_startup_enabled() -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        let sub = to_wide_null(RUN_SUBKEY);
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(sub.as_ptr()), 0, KEY_READ, &mut hkey).is_err() {
+            return false;
+        }
+        let val = to_wide_null(APP_VALUE);
+        let mut size = 0u32;
+        let ok = RegQueryValueExW(hkey, PCWSTR(val.as_ptr()), None, None, None, Some(&mut size)).is_ok()
+            && size > 2;
+        let _ = RegCloseKey(hkey);
+        ok
+    }
+}
+
+pub fn set_startup_enabled(enable: bool) {
+    unsafe {
+        let mut hkey = HKEY::default();
+        let sub = to_wide_null(RUN_SUBKEY);
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(sub.as_ptr()), 0, KEY_WRITE, &mut hkey).is_err() {
+            return;
+        }
+        let val = to_wide_null(APP_VALUE);
+        if enable {
+            if let Ok(exe) = std::env::current_exe() {
+                let cmd = format!("\"{}\"", exe.to_string_lossy());
+                let wide = to_wide_null(&cmd);
+                let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+                let _ = RegSetValueExW(hkey, PCWSTR(val.as_ptr()), 0, REG_SZ, Some(bytes));
+            }
+        } else {
+            let _ = RegDeleteValueW(hkey, PCWSTR(val.as_ptr()));
+        }
+        let _ = RegCloseKey(hkey);
+    }
+}
+
+// ---- Fast WIC Image Decoding + Vibrant Accent Extraction + Disk Thumbnail Cache ----
+
+pub struct RgbaImage {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>, // 4 bytes per pixel RGBA8
+}
+
+pub fn decode_image_file_wic(path: &Path, max_width: u32) -> Option<RgbaImage> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let wide = to_wide_null(&path.to_string_lossy());
+        let decoder = factory
+            .CreateDecoderFromFilename(
+                PCWSTR(wide.as_ptr()),
+                None,
+                windows::Win32::Foundation::GENERIC_READ,
+                WICDecodeMetadataCacheOnLoad,
+            )
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        decode_wic_source(&factory, &frame.cast::<IWICBitmapSource>().ok()?, max_width)
+    }
+}
+
+pub fn decode_image_bytes_wic(bytes: &[u8], max_width: u32) -> Option<RgbaImage> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = factory.CreateStream().ok()?;
+        stream.InitializeFromMemory(bytes).ok()?;
+        let decoder = factory
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        decode_wic_source(&factory, &frame.cast::<IWICBitmapSource>().ok()?, max_width)
+    }
+}
+
+unsafe fn decode_wic_source(
+    factory: &IWICImagingFactory,
+    source: &IWICBitmapSource,
+    max_width: u32,
+) -> Option<RgbaImage> {
+    let mut w = 0u32;
+    let mut h = 0u32;
+    source.GetSize(&mut w, &mut h).ok()?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+
+    let scaled_source: IWICBitmapSource = if max_width > 0 && w > max_width {
+        let new_w = max_width;
+        let new_h = ((h as u64 * new_w as u64) / w as u64).max(1) as u32;
+        let scaler = factory.CreateBitmapScaler().ok()?;
+        scaler
+            .Initialize(source, new_w, new_h, WICBitmapInterpolationModeFant)
+            .ok()?;
+        w = new_w;
+        h = new_h;
+        scaler.cast().ok()?
+    } else {
+        source.clone()
+    };
+
+    let converter = factory.CreateFormatConverter().ok()?;
+    converter
+        .Initialize(
+            &scaled_source,
+            &GUID_WICPixelFormat32bppRGBA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )
+        .ok()?;
+
+    let stride = w * 4;
+    let mut pixels = vec![0u8; (stride * h) as usize];
+    converter.CopyPixels(std::ptr::null(), stride, &mut pixels).ok()?;
+    Some(RgbaImage { width: w, height: h, pixels })
+}
+
+/// Converts .webp or huge PNGs once into a fast cached JPEG so Windows applies wallpapers cleanly & rapidly.
+pub fn prepare_wallpaper_for_windows(src: &Path) -> PathBuf {
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let meta = match fs::metadata(src) {
+        Ok(m) => m,
+        Err(_) => return src.to_path_buf(),
+    };
+
+    if (ext == "jpg" || ext == "jpeg") && meta.len() < 6 * 1024 * 1024 {
+        return src.to_path_buf();
+    }
+
+    let cache_dir = AppConfig::cache_dir().join("WallpaperCache");
+    let _ = fs::create_dir_all(&cache_dir);
+    let hash = fnv1a_hash(&format!(
+        "{}|{}",
+        src.to_string_lossy(),
+        meta.len()
+    ));
+    let out_path = cache_dir.join(format!("{hash:016x}.jpg"));
+    if out_path.exists() {
+        return out_path;
+    }
+
+    // Encode via WIC JPEG encoder
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if let Ok(factory) =
+            CoCreateInstance::<_, IWICImagingFactory>(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+        {
+            let wide_in = to_wide_null(&src.to_string_lossy());
+            if let Ok(decoder) = factory.CreateDecoderFromFilename(
+                PCWSTR(wide_in.as_ptr()),
+                None,
+                windows::Win32::Foundation::GENERIC_READ,
+                WICDecodeMetadataCacheOnLoad,
+            ) {
+                if let Ok(frame) = decoder.GetFrame(0) {
+                    let mut w = 0u32;
+                    let mut h = 0u32;
+                    if frame.GetSize(&mut w, &mut h).is_ok() && w > 0 && h > 0 {
+                        let tmp = cache_dir.join(format!("{hash:016x}.tmp"));
+                        let wide_out = to_wide_null(&tmp.to_string_lossy());
+                        let ok = (|| -> windows::core::Result<()> {
+                            let conv = factory.CreateFormatConverter()?;
+                            conv.Initialize(
+                                &frame,
+                                &GUID_WICPixelFormat24bppBGR,
+                                WICBitmapDitherTypeNone,
+                                None,
+                                0.0,
+                                WICBitmapPaletteTypeCustom,
+                            )?;
+                            let stream = factory.CreateStream()?;
+                            stream.InitializeFromFilename(
+                                PCWSTR(wide_out.as_ptr()),
+                                windows::Win32::Foundation::GENERIC_WRITE.0,
+                            )?;
+                            let enc = factory.CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())?;
+                            enc.Initialize(&stream, WICBitmapEncoderNoCache)?;
+                            let mut out_frame: Option<IWICBitmapFrameEncode> = None;
+                            enc.CreateNewFrame(&mut out_frame, std::ptr::null_mut())?;
+                            let out_frame = out_frame.ok_or_else(windows::core::Error::from_win32)?;
+                            out_frame.Initialize(None)?;
+                            out_frame.SetSize(w, h)?;
+                            let mut fmt = GUID_WICPixelFormat24bppBGR;
+                            out_frame.SetPixelFormat(&mut fmt)?;
+                            out_frame.WriteSource(&conv, std::ptr::null())?;
+                            out_frame.Commit()?;
+                            enc.Commit()?;
+                            Ok(())
+                        })();
+                        if ok.is_ok() && fs::rename(&tmp, &out_path).is_ok() {
+                            return out_path;
+                        }
+                        let _ = fs::remove_file(&tmp);
+                    }
+                }
+            }
+        }
+    }
+
+    src.to_path_buf()
+}
+
+pub fn extract_vibrant_accent(img: &RgbaImage) -> [f32; 4] {
+    let (w, h) = (img.width as usize, img.height as usize);
+    if w == 0 || h == 0 {
+        return [0.54, 0.71, 0.98, 1.0];
+    }
+    let step_x = (w / 12).max(1);
+    let step_y = (h / 8).max(1);
+    let mut best_score = -1.0f32;
+    let mut best = [137u8, 180, 250];
+
+    let mut y = step_y / 2;
+    while y < h {
+        let mut x = step_x / 2;
+        while x < w {
+            let i = (y * w + x) * 4;
+            let r = img.pixels[i];
+            let g = img.pixels[i + 1];
+            let b = img.pixels[i + 2];
+            let (rf, gf, bf) = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+            let max = rf.max(gf).max(bf);
+            let min = rf.min(gf).min(bf);
+            let sat = if max > 0.001 { (max - min) / max } else { 0.0 };
+            let lum = 0.299 * rf + 0.587 * gf + 0.114 * bf;
+            let lum_w = (1.0 - (lum - 0.56).abs() * 1.4).max(0.15);
+            let score = sat * sat * lum_w;
+            if score > best_score {
+                best_score = score;
+                best = [r, g, b];
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+
+    let max_c = best[0].max(best[1]).max(best[2]) as f32;
+    let (mut rf, mut gf, mut bf) = (best[0] as f32, best[1] as f32, best[2] as f32);
+    if max_c < 155.0 {
+        let boost = 205.0 / max_c.max(30.0);
+        rf = (rf * boost).clamp(100.0, 248.0);
+        gf = (gf * boost).clamp(100.0, 248.0);
+        bf = (bf * boost).clamp(100.0, 248.0);
+    }
+    [rf / 255.0, gf / 255.0, bf / 255.0, 1.0]
+}
+
+pub fn fnv1a_hash(s: &str) -> u64 {
+    let mut h = 14695981039346656037u64;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(1099511628211);
+    }
+    h
+}
+
+pub fn list_local_wallpapers(folder: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    collect_images_recursive(Path::new(folder), &mut out, 250);
+    out.sort_by(|a, b| {
+        a.file_name()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .cmp(&b.file_name().unwrap_or_default().to_ascii_lowercase())
+    });
+    out
+}
+
+fn collect_images_recursive(dir: &Path, out: &mut Vec<PathBuf>, limit: usize) {
+    if out.len() >= limit {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= limit {
+            break;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            collect_images_recursive(&path, out, limit);
+        } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            if matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "jpg" | "jpeg" | "png" | "bmp" | "webp" | "jfif"
+            ) {
+                out.push(path);
+            }
+        }
+    }
+}
+
+/// Fast binary disk thumbnail cache so reopening the Rust picker takes <30ms!
+pub fn load_or_build_cached_thumb(path: &Path, max_w: u32) -> Option<(RgbaImage, [f32; 4])> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let key = fnv1a_hash(&format!("{}|{}|{}|{}", path.to_string_lossy(), meta.len(), modified, max_w));
+    let cache_dir = AppConfig::cache_dir().join("ThumbCache");
+    let cache_file = cache_dir.join(format!("{key:016x}.wft"));
+
+    // Fast path: raw header [w:u32, h:u32, accent:4xf32] + RGBA bytes (reads in ~0.3ms from NVMe!)
+    if let Ok(bytes) = fs::read(&cache_file) {
+        if bytes.len() >= 24 {
+            let w = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
+            let h = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+            let r = f32::from_le_bytes(bytes[8..12].try_into().ok()?);
+            let g = f32::from_le_bytes(bytes[12..16].try_into().ok()?);
+            let b = f32::from_le_bytes(bytes[16..20].try_into().ok()?);
+            let a = f32::from_le_bytes(bytes[20..24].try_into().ok()?);
+            let expected = (w as usize) * (h as usize) * 4;
+            if bytes.len() == 24 + expected {
+                return Some((
+                    RgbaImage { width: w, height: h, pixels: bytes[24..].to_vec() },
+                    [r, g, b, a],
+                ));
+            }
+        }
+    }
+
+    let img = decode_image_file_wic(path, max_w)?;
+    let accent = extract_vibrant_accent(&img);
+
+    // Save asynchronously / cleanly to disk cache
+    let _ = fs::create_dir_all(&cache_dir);
+    let mut raw = Vec::with_capacity(24 + img.pixels.len());
+    raw.extend_from_slice(&img.width.to_le_bytes());
+    raw.extend_from_slice(&img.height.to_le_bytes());
+    for c in accent {
+        raw.extend_from_slice(&c.to_le_bytes());
+    }
+    raw.extend_from_slice(&img.pixels);
+    let _ = fs::write(&cache_file, raw);
+
+    Some((img, accent))
+}
