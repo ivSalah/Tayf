@@ -30,9 +30,10 @@ use windows::Win32::UI::Shell::{
     QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, GetCursorPos, SendMessageTimeoutW,
-    SystemParametersInfoW, SMTO_NORMAL, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_GETDESKWALLPAPER,
-    SPI_SETDESKWALLPAPER,
+    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetCursorPos, GetWindow,
+    SendMessageTimeoutW, SystemParametersInfoW, GW_CHILD, GW_HWNDNEXT, SMTO_NORMAL,
+    SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_GETCLIENTAREAANIMATION, SPI_GETDESKWALLPAPER,
+    SPI_SETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
 use crate::config::AppConfig;
@@ -170,9 +171,18 @@ pub fn is_fullscreen_app_active() -> bool {
     false
 }
 
-/// Finds the Windows 10/11 desktop WorkerW wallpaper host (behind SHELLDLL_DefView icons
-/// and underneath any transparent Taskbar so transitions animate seamlessly behind the Taskbar!).
-pub fn find_desktop_workerw() -> Option<HWND> {
+#[derive(Debug, Clone, Copy)]
+pub enum DesktopHost {
+    /// Windows 11 24H2 / 26H2 RaisedDesktop: Progman directly owns SHELLDLL_DefView + WorkerW(s).
+    /// Parenting our overlay directly to Progman right after SHELLDLL_DefView keeps icons and
+    /// transparent taskbars in front while keeping Explorer's fade WorkerW children hidden behind.
+    ProgmanRaised { progman: HWND, defview: HWND },
+    /// Classic Windows 10 / 11 23H2 layout: top-level WorkerW sibling behind DefView's WorkerW.
+    ClassicWorkerW { workerw: HWND },
+}
+
+/// Finds the Windows 10/11 desktop wallpaper host layer (behind desktop icons and taskbar).
+pub fn find_desktop_host() -> Option<DesktopHost> {
     unsafe extern "system" fn enum_defview(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let def = to_wide_null("SHELLDLL_DefView");
         if let Ok(dv) = FindWindowExW(hwnd, None, PCWSTR(def.as_ptr()), PCWSTR::null()) {
@@ -195,30 +205,24 @@ pub fn find_desktop_workerw() -> Option<HWND> {
         if progman.0.is_null() {
             return None;
         }
-        let ww_name = to_wide_null("WorkerW");
         let def_name = to_wide_null("SHELLDLL_DefView");
 
         for pass in 0..2 {
-            // 1. Windows 11 24H2 / 26H2 layout: direct WorkerW child of Progman without SHELLDLL_DefView
-            let mut child = HWND::default();
-            while let Ok(w) = FindWindowExW(progman, child, PCWSTR(ww_name.as_ptr()), PCWSTR::null()) {
-                if w.0.is_null() {
-                    break;
+            // 1. Windows 11 24H2 / 26H2 RaisedDesktop: Progman directly owns SHELLDLL_DefView
+            if let Ok(defview) = FindWindowExW(progman, None, PCWSTR(def_name.as_ptr()), PCWSTR::null()) {
+                if !defview.0.is_null() {
+                    let wws = progman_workerw_children(progman);
+                    if !wws.is_empty() || pass == 1 {
+                        return Some(DesktopHost::ProgmanRaised { progman, defview });
+                    }
                 }
-                let has_def = FindWindowExW(w, None, PCWSTR(def_name.as_ptr()), PCWSTR::null())
-                    .map(|h| !h.0.is_null())
-                    .unwrap_or(false);
-                if !has_def {
-                    return Some(w);
-                }
-                child = w;
             }
 
-            // 2. Classic Windows 10/11 layout: top-level WorkerW sibling right behind DefView host
+            // 2. Classic Windows 10/11 layout: top-level WorkerW sibling behind DefView host
             let mut host = HWND::default();
             let _ = EnumWindows(Some(enum_defview), LPARAM(&mut host as *mut HWND as isize));
             if !host.0.is_null() {
-                return Some(host);
+                return Some(DesktopHost::ClassicWorkerW { workerw: host });
             }
 
             if pass == 0 {
@@ -236,6 +240,37 @@ pub fn find_desktop_workerw() -> Option<HWND> {
         }
     }
     None
+}
+
+/// Returns all direct `WorkerW` children of `progman` in current top-to-bottom Z-order.
+pub fn progman_workerw_children(progman: HWND) -> Vec<HWND> {
+    let mut out = Vec::new();
+    let mut buf = [0u16; 64];
+    unsafe {
+        let mut child = GetWindow(progman, GW_CHILD).unwrap_or_default();
+        while !child.0.is_null() {
+            let len = GetClassNameW(child, &mut buf) as usize;
+            if len == 7 && String::from_utf16_lossy(&buf[..len]) == "WorkerW" {
+                out.push(child);
+            }
+            child = GetWindow(child, GW_HWNDNEXT).unwrap_or_default();
+        }
+    }
+    out
+}
+
+/// Read-only query of Windows's client-area animation setting (controls Explorer's wallpaper crossfade).
+pub fn client_area_animations_enabled() -> bool {
+    let mut enabled: i32 = 1;
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut enabled as *mut i32 as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+    }
+    enabled != 0
 }
 
 pub fn transcoded_wallpaper_path() -> PathBuf {

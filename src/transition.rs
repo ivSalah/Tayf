@@ -1,10 +1,10 @@
 use crate::config::{AppConfig, OriginKind, TransitionKind};
 use crate::shaders::get_shader_bytecodes;
 use crate::win_util::{
-    cursor_pos, decode_image_file_wic, enum_monitors, find_desktop_workerw,
-    get_wallpaper_for_monitor, list_local_wallpapers, prepare_wallpaper_for_windows,
-    set_windows_wallpaper, to_wide_null, transcoded_wallpaper_path, trim_working_set, MonitorRect,
-    RgbaImage,
+    client_area_animations_enabled, cursor_pos, decode_image_file_wic, enum_monitors,
+    find_desktop_host, get_wallpaper_for_monitor, list_local_wallpapers,
+    prepare_wallpaper_for_windows, progman_workerw_children, set_windows_wallpaper, to_wide_null,
+    transcoded_wallpaper_path, trim_working_set, DesktopHost, MonitorRect, RgbaImage,
 };
 use rand::Rng;
 use std::fs;
@@ -36,16 +36,18 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, DXGI_PRESENT, DXGI_SCALING_STRETCH,
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 use windows::Win32::UI::HiDpi::{GetWindowDpiAwarenessContext, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, LoadCursorW, PeekMessageW,
-    RegisterClassW, SetWindowPos, ShowWindow, TranslateMessage, HWND_BOTTOM, IDC_ARROW, MSG,
-    PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
-    WINDOWPOS, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_DISABLED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindow, GetWindowLongPtrW,
+    LoadCursorW, PeekMessageW, RegisterClassW, SetWindowPos, ShowWindow, TranslateMessage,
+    GWL_STYLE, GW_HWNDNEXT, HWND_BOTTOM, IDC_ARROW, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WINDOWPOS, WM_WINDOWPOSCHANGING, WNDCLASSW,
+    WS_CHILD, WS_CLIPSIBLINGS, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WS_POPUP,
 };
 
 const TRANSITION_MUTEX_NAME: &str = "Local\\WallFlow_TransitionRunning_v1";
@@ -168,7 +170,12 @@ unsafe extern "system" fn overlay_wndproc(
 ) -> LRESULT {
     if msg == WM_WINDOWPOSCHANGING && lparam.0 != 0 {
         let wp = &mut *(lparam.0 as *mut WINDOWPOS);
-        wp.hwndInsertAfter = HWND_BOTTOM;
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        // Only force HWND_BOTTOM for top-level fallback popups; Progman WS_CHILD overlays
+        // are explicitly Z-ordered directly behind SHELLDLL_DefView (above fade WorkerW children).
+        if (style & WS_CHILD.0) == 0 {
+            wp.hwndInsertAfter = HWND_BOTTOM;
+        }
         wp.flags |= SWP_NOACTIVATE;
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -384,9 +391,17 @@ pub fn run_transition_fast(
         };
         let _ = RegisterClassW(&wc);
 
-        // Attach inside Windows 11's desktop WorkerW wallpaper host so transparent taskbars
-        // and desktop icons stay 100% synchronized with ZERO taskbar hiding!
-        let workerw = find_desktop_workerw();
+        // Attach directly inside Windows 11's Progman right behind SHELLDLL_DefView (above all
+        // fade WorkerW children), or inside classic WorkerW on older Windows builds.
+        let desktop_host = find_desktop_host();
+        let host_parent = desktop_host.map(|h| match h {
+            DesktopHost::ProgmanRaised { progman, .. } => progman,
+            DesktopHost::ClassicWorkerW { workerw } => workerw,
+        });
+        let initial_workerws = match desktop_host {
+            Some(DesktopHost::ProgmanRaised { progman, .. }) => progman_workerw_children(progman),
+            _ => Vec::new(),
+        };
 
         let mut overlays = Vec::with_capacity(targets.len());
         for mon in &targets {
@@ -404,8 +419,8 @@ pub fn run_transition_fast(
             let old_img_ref = pre_old_ref.or(fallback_old.as_ref());
 
             let (hwnd, ow, oh, is_child, origin_bounds) =
-                if let Some(host) = workerw {
-                    // Match WorkerW DPI context for WS_CHILD creation!
+                if let Some(host) = host_parent {
+                    // Match desktop host DPI context for WS_CHILD creation!
                     let host_dpi = GetWindowDpiAwarenessContext(host);
                     let prev_dpi = if !host_dpi.0.is_null() {
                         Some(SetThreadDpiAwarenessContext(host_dpi))
@@ -574,25 +589,53 @@ pub fn run_transition_fast(
             }
         };
 
+        // Pin Progman child overlays immediately behind SHELLDLL_DefView so Explorer's
+        // newly spawned crossfade WorkerW can NEVER jump in front of our transition!
+        let pin_behind_defview = |force: bool| {
+            if let Some(DesktopHost::ProgmanRaised { defview, .. }) = desktop_host {
+                let first_after = GetWindow(defview, GW_HWNDNEXT).unwrap_or_default();
+                let already_front = overlays.iter().any(|ov| ov.hwnd == first_after);
+                if force || !already_front {
+                    let mut after = defview;
+                    for ov in &overlays {
+                        if ov.is_workerw_child {
+                            let _ = SetWindowPos(
+                                ov.hwnd,
+                                after,
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                            );
+                            after = ov.hwnd;
+                        }
+                    }
+                }
+            }
+        };
+
         // Present Frame 0 (100% old wallpaper) BEFORE showing -> zero flash!
         draw_all(0.0, false);
 
         for ov in &overlays {
             let _ = ShowWindow(ov.hwnd, SW_SHOWNOACTIVATE);
-            let _ = SetWindowPos(
-                ov.hwnd,
-                HWND_BOTTOM,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+            if !ov.is_workerw_child {
+                let _ = SetWindowPos(
+                    ov.hwnd,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
         }
+        pin_behind_defview(true);
 
         // Start committing real Windows wallpaper IN PARALLEL on a worker thread right after
-        // our WorkerW overlay covers the desktop! That way Explorer & Mica/Acrylic taskbar caches
-        // update DURING the animation instead of lagging 1 second behind it!
+        // our overlay covers the desktop! Explorer's crossfade runs hidden behind our overlay.
         let single_bounds = if targets.len() == 1 && all_monitors.len() > 1 {
             Some(targets[0].bounds)
         } else {
@@ -603,9 +646,9 @@ pub fn run_transition_fast(
         let set_done = Arc::new(AtomicBool::new(false));
         let set_done_bg = set_done.clone();
         let ready_bg = ready_path.clone();
-        let all_are_workerw = overlays.iter().all(|o| o.is_workerw_child);
+        let all_are_desktop_children = overlays.iter().all(|o| o.is_workerw_child);
 
-        if all_are_workerw {
+        if all_are_desktop_children {
             std::thread::spawn(move || {
                 crate::win_util::init_dpi_and_com();
                 set_windows_wallpaper(&ready_bg, single_bounds);
@@ -613,7 +656,18 @@ pub fn run_transition_fast(
             });
         }
 
-        // Native 144Hz–240Hz VSync GPU Transition Loop!
+        // Track Explorer's crossfade WorkerW lifecycle even while our animation is running!
+        let mut saw_explorer_fade = false;
+        let check_fade_activity = |saw: &mut bool| {
+            if let Some(DesktopHost::ProgmanRaised { progman, .. }) = desktop_host {
+                let cur = progman_workerw_children(progman);
+                if cur.len() >= 2 || (cur.len() == 1 && !initial_workerws.contains(&cur[0])) {
+                    *saw = true;
+                }
+            }
+        };
+
+        // Native 60Hz–240Hz VSync GPU Transition Loop
         let dur = cfg.duration_secs.clamp(0.20, 2.50);
         let start = Instant::now();
         let mut msg = MSG::default();
@@ -623,6 +677,9 @@ pub fn run_transition_fast(
                 DispatchMessageW(&msg);
             }
 
+            pin_behind_defview(false);
+            check_fade_activity(&mut saw_explorer_fade);
+
             let raw_t = (start.elapsed().as_secs_f32() / dur).clamp(0.0, 1.0);
             let eased = ease_out_smooth(raw_t);
             draw_all(eased, true);
@@ -631,38 +688,105 @@ pub fn run_transition_fast(
                 break;
             }
         }
+        pin_behind_defview(false);
         draw_all(1.0, true);
 
-        if !all_are_workerw {
+        if !all_are_desktop_children {
             set_windows_wallpaper(&ready_path, single_bounds);
             set_done.store(true, Ordering::Release);
         }
 
-        // Wait cleanly for Windows SetWallpaper + TranscodedWallpaper commit to settle underneath
-        let wait_start = Instant::now();
-        while wait_start.elapsed() < Duration::from_millis(850) {
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-            if set_done.load(Ordering::Acquire) {
-                let now_mod = fs::metadata(&trans_path).and_then(|m| m.modified()).ok();
-                if now_mod.is_some() && now_mod != before_mod {
-                    break;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(16));
-        }
+        // Event-driven handoff: hold our final 100%-new frame behind SHELLDLL_DefView until
+        // Explorer finishes its crossfade WorkerW teardown (so neither the desktop nor the
+        // transparent taskbar ever sees the old wallpaper or a mid-fade blend).
+        if let Some(DesktopHost::ProgmanRaised { progman, .. }) = desktop_host {
+            let anim_on = client_area_animations_enabled();
+            let wait_start = Instant::now();
+            let mut set_done_at: Option<Instant> = None;
+            let mut single_new_since: Option<Instant> = None;
 
-        let file_mb = fs::metadata(&ready_path).map(|m| m.len() as f32 / (1024.0 * 1024.0)).unwrap_or(1.0);
-        let hold_ms = (FIXED_HOLD_MS + (file_mb * 28.0).min(380.0)).clamp(240.0, 900.0) as u64;
-        let hold_start = Instant::now();
-        while hold_start.elapsed() < Duration::from_millis(hold_ms) {
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+            while wait_start.elapsed() < Duration::from_millis(3200) {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+
+                pin_behind_defview(false);
+
+                if set_done_at.is_none() && set_done.load(Ordering::Acquire) {
+                    set_done_at = Some(Instant::now());
+                }
+
+                let cur_wws = progman_workerw_children(progman);
+                let is_multi = cur_wws.len() >= 2;
+                let is_single_new =
+                    cur_wws.len() == 1 && !initial_workerws.contains(&cur_wws[0]);
+                if is_multi || is_single_new {
+                    saw_explorer_fade = true;
+                }
+
+                if let Some(done_t) = set_done_at {
+                    if saw_explorer_fade {
+                        if is_single_new {
+                            let since = *single_new_since.get_or_insert_with(Instant::now);
+                            // Once Explorer has torn down all old fade WorkerW windows and
+                            // stayed at 1 new WorkerW for 100ms, both desktop & taskbar are committed.
+                            if since.elapsed() >= Duration::from_millis(100) {
+                                break;
+                            }
+                        } else {
+                            single_new_since = None;
+                        }
+                    } else if !anim_on {
+                        let trans_changed = fs::metadata(&trans_path)
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .map(|mt| Some(mt) != before_mod)
+                            .unwrap_or(false);
+                        if (trans_changed && done_t.elapsed() >= Duration::from_millis(120))
+                            || done_t.elapsed() >= Duration::from_millis(300)
+                        {
+                            break;
+                        }
+                    } else if done_t.elapsed() >= Duration::from_millis(700) {
+                        // Animations enabled, but Explorer never spawned a fade WorkerW
+                        // (e.g., same wallpaper re-applied). Exit cleanly.
+                        break;
+                    }
+                }
+
+                let _ = DwmFlush();
             }
-            std::thread::sleep(Duration::from_millis(16));
+            let _ = DwmFlush();
+            let _ = DwmFlush();
+        } else {
+            // Classic Windows 10 / 11 23H2 fallback path
+            let wait_start = Instant::now();
+            while wait_start.elapsed() < Duration::from_millis(850) {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                if set_done.load(Ordering::Acquire) {
+                    let now_mod = fs::metadata(&trans_path).and_then(|m| m.modified()).ok();
+                    if now_mod.is_some() && now_mod != before_mod {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            let file_mb = fs::metadata(&ready_path)
+                .map(|m| m.len() as f32 / (1024.0 * 1024.0))
+                .unwrap_or(1.0);
+            let hold_ms = (FIXED_HOLD_MS + (file_mb * 28.0).min(380.0)).clamp(240.0, 900.0) as u64;
+            let hold_start = Instant::now();
+            while hold_start.elapsed() < Duration::from_millis(hold_ms) {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(Duration::from_millis(16));
+            }
         }
 
         for ov in overlays {
@@ -800,8 +924,12 @@ pub fn self_test_transition_shader() -> Result<[u8; 4], String> {
 }
 
 pub fn self_test_workerw_overlay() -> Result<String, String> {
-    let Some(host) = find_desktop_workerw() else {
-        return Ok("FALLBACK_POPUP (WorkerW inaccessible in sandbox)".into());
+    let Some(desktop_host) = find_desktop_host() else {
+        return Ok("FALLBACK_POPUP (Desktop host inaccessible in sandbox)".into());
+    };
+    let (host, label) = match desktop_host {
+        DesktopHost::ProgmanRaised { progman, .. } => (progman, "PROGMAN_RAISED_OK"),
+        DesktopHost::ClassicWorkerW { workerw } => (workerw, "WORKERW_CHILD_OK"),
     };
     let (dev, _ctx, factory) = create_d3d11_device().ok_or("D3D11 device failed")?;
     unsafe {
@@ -837,7 +965,7 @@ pub fn self_test_workerw_overlay() -> Result<String, String> {
         if let Some(pd) = prev_dpi {
             let _ = SetThreadDpiAwarenessContext(pd);
         }
-        let hwnd = hwnd.map_err(|e| format!("WorkerW WS_CHILD CreateWindowExW: {e}"))?;
+        let hwnd = hwnd.map_err(|e| format!("DesktopHost WS_CHILD CreateWindowExW: {e}"))?;
         let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: 64,
             Height: 64,
@@ -851,8 +979,8 @@ pub fn self_test_workerw_overlay() -> Result<String, String> {
         };
         let swap = factory.CreateSwapChainForHwnd(&dev, hwnd, &sc_desc, None, None);
         let _ = DestroyWindow(hwnd);
-        swap.map_err(|e| format!("WorkerW SwapChain: {e}"))?;
-        Ok(format!("WORKERW_CHILD_OK (host=0x{:x})", host.0 as usize))
+        swap.map_err(|e| format!("DesktopHost SwapChain: {e}"))?;
+        Ok(format!("{label} (host=0x{:x})", host.0 as usize))
     }
 }
 
