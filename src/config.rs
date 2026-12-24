@@ -304,6 +304,8 @@ pub struct AppConfig {
     pub backdrop_mode: BackdropMode,
     pub background_blur: bool,
     pub dynamic_accent: bool,
+    /// Subtle 3D tilt & soft mouse-follow light on the selected card (off under Reduce motion).
+    pub subtle_card_polish: bool,
     pub dim_opacity: f32,
 
     // Smart Automation
@@ -368,6 +370,7 @@ impl Default for AppConfig {
             backdrop_mode: BackdropMode::Transparent,
             background_blur: true,
             dynamic_accent: true,
+            subtle_card_polish: true,
             dim_opacity: 0.28,
             auto_switch_minutes: 0,
             pause_when_fullscreen: true,
