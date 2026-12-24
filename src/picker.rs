@@ -85,7 +85,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW,
     LoadCursorW, MsgWaitForMultipleObjects, PeekMessageW, RegisterClassW, SetCursor,
     SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_DBLCLKS,
-    GWLP_USERDATA, IDC_ARROW, MSG, PM_REMOVE, QS_ALLINPUT, SW_HIDE, SW_SHOW, WM_CHAR, WM_CLOSE,
+    GWLP_USERDATA, IDC_ARROW, IDC_HAND, MSG, PM_REMOVE, QS_ALLINPUT, SW_HIDE, SW_SHOW, WM_CHAR, WM_CLOSE,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETCURSOR,
     WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -722,6 +722,7 @@ struct SharedEvents {
     queue: Mutex<Vec<PickerEvent>>,
     opened_at: Instant,
     last_input_at: Mutex<Option<Instant>>,
+    hover_clickable: AtomicBool,
 }
 
 type PredecodedOldMonitors = Vec<(RECT, Arc<RgbaImage>)>;
@@ -766,6 +767,12 @@ struct CachedKeycapLayout {
 }
 
 #[derive(Clone)]
+struct CachedHintSet {
+    items: Vec<CachedKeycapLayout>,
+    total_w: f32,
+}
+
+#[derive(Clone)]
 struct WarmPickerTextFormats {
     key: (u32, u32, u32),
     fmt_day: IDWriteTextFormat,
@@ -777,8 +784,9 @@ struct WarmPickerTextFormats {
     fmt_seg: IDWriteTextFormat,
     fmt_hint_key: IDWriteTextFormat,
     fmt_hint_lbl: IDWriteTextFormat,
-    keycap_layouts: Vec<CachedKeycapLayout>,
-    total_hints_w: f32,
+    hints_local: CachedHintSet,
+    hints_wh: CachedHintSet,
+    hints_we: CachedHintSet,
 }
 
 thread_local! {
@@ -885,12 +893,32 @@ fn get_or_create_picker_pipeline(
                 pixels: vec![255, 255, 255, 255],
             };
             let dummy_srv = create_texture_srv(dev, &dummy_img)?;
+            // Frosted obsidian-glass diagonal sheen placeholder (64x64) so loading cards look refined.
+            let pw = 64u32;
+            let ph = 64u32;
+            let mut p_pixels = vec![0u8; (pw * ph * 4) as usize];
+            for y in 0..ph {
+                for x in 0..pw {
+                    let u = x as f32 / (pw - 1) as f32;
+                    let v = y as f32 / (ph - 1) as f32;
+                    let diag = 1.0 - ((u * 0.85 + v * 0.65) - 0.72).abs().clamp(0.0, 1.0);
+                    let sheen = (diag * diag) * 11.0 + (1.0 - v) * 4.5;
+                    let r = (18.0 + sheen).clamp(0.0, 255.0) as u8;
+                    let g = (20.0 + sheen * 1.05).clamp(0.0, 255.0) as u8;
+                    let b = (26.0 + sheen * 1.25).clamp(0.0, 255.0) as u8;
+                    let i = ((y * pw + x) * 4) as usize;
+                    p_pixels[i] = r;
+                    p_pixels[i + 1] = g;
+                    p_pixels[i + 2] = b;
+                    p_pixels[i + 3] = 255;
+                }
+            }
             let placeholder_img = RgbaImage {
-                width: 1,
-                height: 1,
-                orig_width: 1,
-                orig_height: 1,
-                pixels: vec![23, 25, 30, 255],
+                width: pw,
+                height: ph,
+                orig_width: pw,
+                orig_height: ph,
+                pixels: p_pixels,
             };
             let placeholder_srv = create_texture_srv(dev, &placeholder_img)?;
 
@@ -962,38 +990,59 @@ fn get_or_create_text_formats(
             let fmt_hint_key = mk(&font_segoe, DWRITE_FONT_WEIGHT_SEMI_BOLD, layout.hint_key_px, DWRITE_TEXT_ALIGNMENT_CENTER)?;
             let fmt_hint_lbl = mk(&font_segoe, DWRITE_FONT_WEIGHT_MEDIUM, layout.hint_lbl_px, DWRITE_TEXT_ALIGNMENT_CENTER)?;
 
-            // Pre-build static bottom keycap layouts ONCE (zero per-frame DirectWrite allocation at 180 Hz!)
-            let keycaps: [(&str, &str); 5] = [
-                ("← →", "Browse"),
-                ("Enter", "Apply"),
-                ("V", "Favorite"),
-                ("C", "Settings"),
-                ("Esc", "Close"),
-            ];
+            // Pre-build source-aware bottom keycap sets ONCE (0 per-frame DirectWrite allocation at 180 Hz!)
             let cap_h = layout.bottom_hints_rect.bottom - layout.bottom_hints_rect.top;
             let cap_pad_x = 9.0 * ui_s;
             let key_label_gap = 7.0 * ui_s;
             let item_gap = 20.0 * ui_s;
-            let mut keycap_layouts = Vec::with_capacity(keycaps.len());
-            let mut total_hints_w = 0.0f32;
-            for (k, lbl) in &keycaps {
-                if let (Some((kl, km)), Some((ll, lm))) = (
-                    create_text_layout(dwrite, &fmt_hint_key, k, 120.0 * ui_s, cap_h, false),
-                    create_text_layout(dwrite, &fmt_hint_lbl, lbl, 140.0 * ui_s, cap_h, false),
-                ) {
-                    let kw = km.width + cap_pad_x * 2.0;
-                    let lw = lm.width;
-                    let _ = kl.SetMaxWidth(kw);
-                    let _ = kl.SetMaxHeight(cap_h);
-                    let _ = ll.SetMaxWidth(lw + 2.0);
-                    let _ = ll.SetMaxHeight(cap_h);
-                    total_hints_w += kw + key_label_gap + lw;
-                    keycap_layouts.push(CachedKeycapLayout { kl, kw, ll, lw });
+            let build_hints = |pairs: &[(&str, &str)]| -> CachedHintSet {
+                let mut items = Vec::with_capacity(pairs.len());
+                let mut total_w = 0.0f32;
+                for &(k, lbl) in pairs {
+                    if let (Some((kl, km)), Some((ll, lm))) = (
+                        create_text_layout(dwrite, &fmt_hint_key, k, 120.0 * ui_s, cap_h, false),
+                        create_text_layout(dwrite, &fmt_hint_lbl, lbl, 140.0 * ui_s, cap_h, false),
+                    ) {
+                        let kw = km.width + cap_pad_x * 2.0;
+                        let lw = lm.width;
+                        let _ = kl.SetMaxWidth(kw);
+                        let _ = kl.SetMaxHeight(cap_h);
+                        let _ = ll.SetMaxWidth(lw + 2.0);
+                        let _ = ll.SetMaxHeight(cap_h);
+                        total_w += kw + key_label_gap + lw;
+                        items.push(CachedKeycapLayout { kl, kw, ll, lw });
+                    }
                 }
-            }
-            if keycap_layouts.len() > 1 {
-                total_hints_w += item_gap * (keycap_layouts.len() - 1) as f32;
-            }
+                if items.len() > 1 {
+                    total_w += item_gap * (items.len() - 1) as f32;
+                }
+                CachedHintSet { items, total_w }
+            };
+
+            let hints_local = build_hints(&[
+                ("← →", "Browse"),
+                ("Enter", "Apply"),
+                ("Tab", "Folders"),
+                ("V", "Favorite"),
+                ("C", "Settings"),
+                ("Esc", "Close"),
+            ]);
+            let hints_wh = build_hints(&[
+                ("← →", "Browse"),
+                ("Enter", "Apply"),
+                ("[ ]", "Page"),
+                ("O", "Sort"),
+                ("C", "Settings"),
+                ("Esc", "Close"),
+            ]);
+            let hints_we = build_hints(&[
+                ("← →", "Browse"),
+                ("Enter", "Apply"),
+                ("U", "Preview"),
+                ("V", "Favorite"),
+                ("C", "Settings"),
+                ("Esc", "Close"),
+            ]);
 
             let out = WarmPickerTextFormats {
                 key,
@@ -1006,8 +1055,9 @@ fn get_or_create_text_formats(
                 fmt_seg,
                 fmt_hint_key,
                 fmt_hint_lbl,
-                keycap_layouts,
-                total_hints_w,
+                hints_local,
+                hints_wh,
+                hints_we,
             };
             *opt = Some(out.clone());
             Some(out)
@@ -1102,8 +1152,11 @@ unsafe extern "system" fn picker_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_SETCURSOR {
-        if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
-            SetCursor(arrow);
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const SharedEvents;
+        let hand = !ptr.is_null() && (*ptr).hover_clickable.load(Ordering::Relaxed);
+        let cur_id = if hand { IDC_HAND } else { IDC_ARROW };
+        if let Ok(c) = LoadCursorW(None, cur_id) {
+            SetCursor(c);
             return LRESULT(1);
         }
     }
@@ -1640,6 +1693,7 @@ fn run_picker_loop(
             queue: Mutex::new(Vec::new()),
             opened_at: Instant::now(),
             last_input_at: Mutex::new(None),
+            hover_clickable: AtomicBool::new(false),
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Arc::as_ptr(&shared) as isize);
 
@@ -1775,8 +1829,9 @@ fn run_picker_loop(
             fmt_seg,
             fmt_hint_key,
             fmt_hint_lbl,
-            keycap_layouts,
-            total_hints_w,
+            hints_local,
+            hints_wh,
+            hints_we,
             ..
         } = text_fmts;
 
@@ -2108,6 +2163,47 @@ fn run_picker_loop(
             bottom: seg_outer.bottom,
         };
         let show_mon_pill = mon_count > 1 && mon_pill_rect.left > day_rect.right + 12.0 * ui_s;
+
+        // Clickable Wallhaven Page Pill (`‹ P1 ›`) sitting symmetrically left of search_rect (zero overlap!).
+        let wh_pill_w = (96.0 * ui_s).clamp(76.0, 128.0 * dpi);
+        let wh_pill_rect = D2D_RECT_F {
+            left: search_rect.left - 12.0 * ui_s - wh_pill_w,
+            top: mood_cy - mood_pill_h * 0.5,
+            right: search_rect.left - 12.0 * ui_s,
+            bottom: mood_cy + mood_pill_h * 0.5,
+        };
+        let wh_btn_w = (26.0 * ui_s).clamp(20.0, 34.0 * dpi);
+        let wh_prev_rect = D2D_RECT_F {
+            left: wh_pill_rect.left,
+            top: wh_pill_rect.top,
+            right: wh_pill_rect.left + wh_btn_w,
+            bottom: wh_pill_rect.bottom,
+        };
+        let wh_next_rect = D2D_RECT_F {
+            left: wh_pill_rect.right - wh_btn_w,
+            top: wh_pill_rect.top,
+            right: wh_pill_rect.right,
+            bottom: wh_pill_rect.bottom,
+        };
+        let show_wh_page_pill = wh_pill_rect.left > 20.0 * ui_s;
+
+        // Clickable Search Clear (`×`) button inside the right edge of search_rect.
+        let search_clear_w = (28.0 * ui_s).clamp(22.0, 36.0 * dpi);
+        let search_clear_rect = D2D_RECT_F {
+            left: search_rect.right - search_clear_w - 4.0 * ui_s,
+            top: search_rect.top + 3.0 * ui_s,
+            right: search_rect.right - 4.0 * ui_s,
+            bottom: search_rect.bottom - 3.0 * ui_s,
+        };
+
+        // Smooth critically damped sliding pill springs for the 3-way Source toggle (Local | Wallhaven | WE).
+        let init_seg_r = match cfg.source_mode {
+            SourceMode::Local => seg_local_rect,
+            SourceMode::Wallhaven => seg_wh_rect,
+            SourceMode::WallpaperEngine => seg_we_rect,
+        };
+        let mut seg_pill_left = Spring1D::new(init_seg_r.left, OMEGA_HOVER);
+        let mut seg_pill_right = Spring1D::new(init_seg_r.right, OMEGA_HOVER);
         struct MoodDot {
             mood: ColorMood,
             x: f32,
@@ -2996,8 +3092,44 @@ fn run_picker_loop(
                                 format!("Target · Monitor {}", next + 1)
                             };
                             toast_until = Instant::now() + Duration::from_millis(1100);
+                        } else if !search_query.is_empty() && rect_contains(search_clear_rect, mx, my) {
+                            search_query.clear();
+                            is_searching = false;
+                            if matches!(cfg.source_mode, SourceMode::Local | SourceMode::WallpaperEngine) {
+                                rebuild_filter(&all_items, cfg, favorites_only, active_mood, "", &mut filtered_indices);
+                                scroll_spring.snap(0.0);
+                            }
+                            bg_dirty = true;
                         } else if rect_contains(search_rect, mx, my) {
                             is_searching = true;
+                        } else if cfg.source_mode == SourceMode::Wallhaven
+                            && show_wh_page_pill
+                            && rect_contains(wh_prev_rect, mx, my)
+                        {
+                            is_searching = false;
+                            if wh_page > 1 {
+                                wh_page -= 1;
+                                all_items.clear();
+                                filtered_indices.clear();
+                                scroll_spring.snap(0.0);
+                                load_state = LoadState::Loading;
+                                active_gen = start_source_load(cfg, None, wh_page, &source_gen, &src_tx);
+                                toast_text = format!("Wallhaven · Page {wh_page}");
+                                toast_until = Instant::now() + Duration::from_millis(1100);
+                            }
+                        } else if cfg.source_mode == SourceMode::Wallhaven
+                            && show_wh_page_pill
+                            && rect_contains(wh_next_rect, mx, my)
+                        {
+                            is_searching = false;
+                            wh_page = wh_page.saturating_add(1);
+                            all_items.clear();
+                            filtered_indices.clear();
+                            scroll_spring.snap(0.0);
+                            load_state = LoadState::Loading;
+                            active_gen = start_source_load(cfg, None, wh_page, &source_gen, &src_tx);
+                            toast_text = format!("Wallhaven · Page {wh_page}");
+                            toast_until = Instant::now() + Duration::from_millis(1100);
                         } else if show_mood_dots && rect_contains(mood_pill_rect, mx, my) {
                             is_searching = false;
                             if let Some(dot) = mood_dot_centers.iter().min_by(|a, b| {
@@ -4110,14 +4242,30 @@ fn run_picker_loop(
             if !drag_active && expand_state.is_none() {
                 scroll_spring.step(dt);
             }
+            let target_seg_r = match cfg.source_mode {
+                SourceMode::Local => seg_local_rect,
+                SourceMode::Wallhaven => seg_wh_rect,
+                SourceMode::WallpaperEngine => seg_we_rect,
+            };
+            if cfg.reduce_motion {
+                seg_pill_left.snap(target_seg_r.left);
+                seg_pill_right.snap(target_seg_r.right);
+            } else {
+                seg_pill_left.set_target(target_seg_r.left);
+                seg_pill_right.set_target(target_seg_r.right);
+                seg_pill_left.step(dt);
+                seg_pill_right.step(dt);
+            }
             // Idle-zero redraw gate: if all motion is settled and nothing changed, skip GPU draw
             // & sleep cleanly until the next mouse/key event or background arrival (0% GPU idle!).
             let any_hover_active = drawn_slots
                 .iter()
                 .any(|s| all_items.get(s.item_idx).is_some_and(|it| !it.hover_spring.is_settled()));
+            let seg_pill_moving = !seg_pill_left.is_settled() || !seg_pill_right.is_settled();
             let scene_active = bg_dirty
                 || thumbs_pending
                 || had_events
+                || seg_pill_moving
                 || drag_active
                 || surprise_spinning
                 || expand_state.is_some()
@@ -5234,7 +5382,11 @@ fn run_picker_loop(
             let search_inner = D2D_RECT_F {
                 left: search_rect.left + 14.0 * ui_s,
                 top: search_rect.top,
-                right: search_rect.right - 14.0 * ui_s,
+                right: if !search_query.is_empty() {
+                    search_clear_rect.left - 4.0 * ui_s
+                } else {
+                    search_rect.right - 14.0 * ui_s
+                },
                 bottom: search_rect.bottom,
             };
             let search_w_u16: Vec<u16> = search_display.encode_utf16().collect();
@@ -5246,6 +5398,77 @@ fn run_picker_loop(
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
+            if !search_query.is_empty() {
+                let clr_rr = D2D1_ROUNDED_RECT {
+                    rect: search_clear_rect,
+                    radiusX: 6.0 * ui_s,
+                    radiusY: 6.0 * ui_s,
+                };
+                if rect_contains(search_clear_rect, mouse_x, mouse_y) {
+                    d2d_rt.FillRoundedRectangle(&clr_rr, &brush_hover_fill);
+                }
+                let x_u16: Vec<u16> = "×".encode_utf16().collect();
+                d2d_rt.DrawText(
+                    &x_u16,
+                    &fmt_seg,
+                    &search_clear_rect,
+                    if rect_contains(search_clear_rect, mouse_x, mouse_y) { &brush_text } else { &brush_muted },
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+
+            // 2a. Clickable Wallhaven Page Pill (`‹ P1 ›`, left of search box, symmetric with mood dots).
+            if cfg.source_mode == SourceMode::Wallhaven && show_wh_page_pill {
+                let wp_rad = mood_pill_h * 0.5;
+                draw_rounded_soft_shadow(&d2d_rt, wh_pill_rect, wp_rad, &brush_shadow, ui_s, shadow_strength * 0.55 * open_ease);
+                let wp_rr = D2D1_ROUNDED_RECT { rect: wh_pill_rect, radiusX: wp_rad, radiusY: wp_rad };
+                d2d_rt.FillRoundedRectangle(&wp_rr, &brush_surface);
+                d2d_rt.DrawRoundedRectangle(&wp_rr, &brush_border, 1.0 * ui_s, None);
+                draw_top_specular_line(&d2d_rt, wh_pill_rect, wp_rad, &brush_hover_fill, ui_s);
+
+                if wh_page > 1 && rect_contains(wh_prev_rect, mouse_x, mouse_y) {
+                    let hrr = D2D1_ROUNDED_RECT { rect: wh_prev_rect, radiusX: wp_rad, radiusY: wp_rad };
+                    d2d_rt.FillRoundedRectangle(&hrr, &brush_hover_fill);
+                }
+                if rect_contains(wh_next_rect, mouse_x, mouse_y) {
+                    let hrr = D2D1_ROUNDED_RECT { rect: wh_next_rect, radiusX: wp_rad, radiusY: wp_rad };
+                    d2d_rt.FillRoundedRectangle(&hrr, &brush_hover_fill);
+                }
+                let prev_u16: Vec<u16> = "‹".encode_utf16().collect();
+                let next_u16: Vec<u16> = "›".encode_utf16().collect();
+                let pg_u16: Vec<u16> = format!("P{wh_page}").encode_utf16().collect();
+                let pg_mid = D2D_RECT_F {
+                    left: wh_prev_rect.right,
+                    top: wh_pill_rect.top,
+                    right: wh_next_rect.left,
+                    bottom: wh_pill_rect.bottom,
+                };
+                d2d_rt.DrawText(
+                    &prev_u16,
+                    &fmt_seg,
+                    &wh_prev_rect,
+                    if wh_page > 1 { &brush_text } else { &brush_muted },
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+                d2d_rt.DrawText(
+                    &pg_u16,
+                    &fmt_seg,
+                    &pg_mid,
+                    &brush_text,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+                d2d_rt.DrawText(
+                    &next_u16,
+                    &fmt_seg,
+                    &wh_next_rect,
+                    &brush_text,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
 
             // 2b. Minimal Color Mood filter dots (quiet pill beside search box, zero overlap).
             if show_mood_dots {
@@ -5322,10 +5545,11 @@ fn run_picker_loop(
                 let hover_rr = D2D1_ROUNDED_RECT { rect: seg_we_rect, radiusX: inner_rad, radiusY: inner_rad };
                 d2d_rt.FillRoundedRectangle(&hover_rr, &brush_hover_fill);
             }
-            let active_seg_rect = match cfg.source_mode {
-                SourceMode::Local => seg_local_rect,
-                SourceMode::Wallhaven => seg_wh_rect,
-                SourceMode::WallpaperEngine => seg_we_rect,
+            let active_seg_rect = D2D_RECT_F {
+                left: seg_pill_left.pos,
+                top: seg_local_rect.top,
+                right: seg_pill_right.pos,
+                bottom: seg_local_rect.bottom,
             };
             let active_seg_rr = D2D1_ROUNDED_RECT {
                 rect: active_seg_rect,
@@ -5573,13 +5797,44 @@ fn run_picker_loop(
                 }
             }
 
-            // 6. Short, larger bottom keycap hint bar (toggleable with `?`, 0 allocations/frame!).
+            // 5b. Quiet live-accent library progress hair (2 px capsule gliding smoothly at 180 Hz).
+            if count > 1 && download_status.is_none() {
+                let track_w = (128.0 * ui_s).min(wf * 0.32);
+                let track_h = (2.4 * ui_s).max(2.0);
+                let track_y = bottom_meta_rect.bottom + (bottom_hints_rect.top - bottom_meta_rect.bottom) * 0.48 - track_h * 0.5;
+                let track_r = D2D_RECT_F {
+                    left: cx - track_w * 0.5,
+                    top: track_y,
+                    right: cx + track_w * 0.5,
+                    bottom: track_y + track_h,
+                };
+                let trr = D2D1_ROUNDED_RECT { rect: track_r, radiusX: track_h * 0.5, radiusY: track_h * 0.5 };
+                d2d_rt.FillRoundedRectangle(&trr, &brush_hover_fill);
+                let norm = (scroll_spring.pos.rem_euclid(count as f32)) / (count as f32);
+                let thumb_w = (track_w / (count as f32)).clamp(14.0 * ui_s, track_w * 0.42);
+                let tx = track_r.left + norm * (track_w - thumb_w);
+                let thumb_r = D2D_RECT_F {
+                    left: tx,
+                    top: track_y,
+                    right: tx + thumb_w,
+                    bottom: track_y + track_h,
+                };
+                let hrr = D2D1_ROUNDED_RECT { rect: thumb_r, radiusX: track_h * 0.5, radiusY: track_h * 0.5 };
+                d2d_rt.FillRoundedRectangle(&hrr, &brush_accent);
+            }
+
+            // 6. Source-aware bottom keycap hint bar (toggleable with `?`, 0 allocations/frame!).
             if cfg.show_picker_hints {
+            let active_hints = match cfg.source_mode {
+                SourceMode::Local => &hints_local,
+                SourceMode::Wallhaven => &hints_wh,
+                SourceMode::WallpaperEngine => &hints_we,
+            };
             let key_label_gap = 7.0 * ui_s;
             let item_gap = 20.0 * ui_s;
-            let mut x_cur = (cx - total_hints_w * 0.5).max(16.0 * ui_s);
+            let mut x_cur = (cx - active_hints.total_w * 0.5).max(16.0 * ui_s);
             let cap_r_px = 7.0 * ui_s;
-            for kc in &keycap_layouts {
+            for kc in &active_hints.items {
                 if x_cur + kc.kw + key_label_gap + kc.lw > wf - 16.0 * ui_s {
                     break;
                 }
@@ -5812,6 +6067,28 @@ fn run_picker_loop(
                 }
             }
 
+            // Update native Windows hand cursor state cleanly whenever hovering interactive chrome or cards.
+            let is_hover_clickable = (show_mon_pill && rect_contains(mon_pill_rect, mouse_x, mouse_y))
+                || rect_contains(seg_outer, mouse_x, mouse_y)
+                || rect_contains(search_rect, mouse_x, mouse_y)
+                || (show_mood_dots && rect_contains(mood_pill_rect, mouse_x, mouse_y))
+                || (cfg.source_mode == SourceMode::Wallhaven
+                    && show_wh_page_pill
+                    && (rect_contains(wh_prev_rect, mouse_x, mouse_y)
+                        || rect_contains(wh_next_rect, mouse_x, mouse_y)))
+                || (intro_step > 0
+                    && (rect_contains(intro_next_rect, mouse_x, mouse_y)
+                        || rect_contains(intro_skip_rect, mouse_x, mouse_y)))
+                || (folders_open && folder_row_hits.iter().any(|(r, _)| rect_contains(*r, mouse_x, mouse_y)))
+                || state_btn_hit.is_some_and(|(r, _)| rect_contains(r, mouse_x, mouse_y))
+                || hit_test_slot(&drawn_slots, mouse_x, mouse_y).is_some();
+            let prev_hand = shared.hover_clickable.swap(is_hover_clickable, Ordering::Relaxed);
+            if prev_hand != is_hover_clickable {
+                if let Ok(cur) = LoadCursorW(None, if is_hover_clickable { IDC_HAND } else { IDC_ARROW }) {
+                    SetCursor(cur);
+                }
+            }
+
             if d2d_rt.EndDraw(None, None).is_err() {
                 perf_d2d_err_count += 1;
                 if let Ok(new_rt) = d2d_factory.CreateDxgiSurfaceRenderTarget(&dxgi_surface, &rt_props) {
@@ -5904,7 +6181,9 @@ fn run_picker_loop(
         // parking the clean D3D11 device warm for 5 minutes (ensures zero leaked swapchain VRAM).
         drop(peek_full_srv);
         drop(cached_meta);
-        drop(keycap_layouts);
+        drop(hints_local);
+        drop(hints_wh);
+        drop(hints_we);
         drop(expand_state);
         drop(sharp_backdrop);
         drop(blurred_backdrop);

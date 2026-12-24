@@ -86,6 +86,9 @@ struct SettingsApp {
     cache_status: String,
     accent_status: String,
     last_saved_at: Option<Instant>,
+    /// Cached Wallpaper Engine executable detection so Library tab never polls Registry/VDF per frame.
+    we_detected_key: String,
+    we_detected_exe: Option<std::path::PathBuf>,
     /// Tracks hover start time per tile ID so previews animate ONLY while hovered (0% idle cost).
     tile_hover_started: HashMap<u64, Instant>,
     /// Smooth non-bouncy pill toggle positions (keyed by label hash).
@@ -130,6 +133,8 @@ pub fn run_settings_window() {
                 egui::TextureOptions::LINEAR,
             );
             let baseline_cfg = cfg.clone();
+            let we_detected_key = cfg.we_exe_path.clone();
+            let we_detected_exe = crate::wallpaper_engine::find_wallpaper_engine_exe(&we_detected_key);
             let now = Instant::now();
             Ok(Box::new(SettingsApp {
                 cfg,
@@ -148,6 +153,8 @@ pub fn run_settings_window() {
                 cache_status: String::new(),
                 accent_status: String::new(),
                 last_saved_at: None,
+                we_detected_key,
+                we_detected_exe,
                 tile_hover_started: HashMap::new(),
                 toggle_anim: HashMap::new(),
                 last_frame_time: now,
@@ -288,8 +295,12 @@ impl eframe::App for SettingsApp {
             } else if i.modifiers.alt && i.key_pressed(egui::Key::ArrowUp) {
                 self.switch_tab(self.tab.prev());
             }
-            if i.key_pressed(egui::Key::Escape) && !self.search_query.is_empty() {
-                self.search_query.clear();
+            if i.key_pressed(egui::Key::Escape) {
+                if !self.search_query.is_empty() {
+                    self.search_query.clear();
+                } else {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
             }
         });
 
@@ -610,11 +621,23 @@ impl SettingsApp {
     }
 
     fn show_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
-        Self::card_frame().show(ui, |ui| {
+        let resp = Self::card_frame().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 8.0;
             add_contents(ui);
         });
+        // Subtle 1 px Raycast-style top-edge specular hairline inside each obsidian glass card
+        let r = resp.response.rect;
+        let inset = CARD_RADIUS * 0.72;
+        if r.width() > inset * 2.0 + 8.0 {
+            ui.painter().line_segment(
+                [
+                    egui::pos2(r.left() + inset, r.top() + 1.0),
+                    egui::pos2(r.right() - inset, r.top() + 1.0),
+                ],
+                egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 17)),
+            );
+        }
     }
 
     fn section_heading(ui: &mut egui::Ui, title: &str, subtitle: &str) {
@@ -1315,9 +1338,12 @@ impl SettingsApp {
                     "Wallpaper Engine",
                     "Browse Steam Workshop wallpapers in the WE tab. Wallpaper Engine is never launched while browsing and exits to 0 MB when you return to a static image.",
                 );
-                let detected_exe =
-                    crate::wallpaper_engine::find_wallpaper_engine_exe(&self.cfg.we_exe_path);
-                let (status_txt, status_col) = match &detected_exe {
+                if self.we_detected_key != self.cfg.we_exe_path {
+                    self.we_detected_key = self.cfg.we_exe_path.clone();
+                    self.we_detected_exe =
+                        crate::wallpaper_engine::find_wallpaper_engine_exe(&self.we_detected_key);
+                }
+                let (status_txt, status_col) = match &self.we_detected_exe {
                     Some(p) => (format!("Detected · {}", p.to_string_lossy()), COL_OK),
                     None => (
                         "Not auto-detected — browse for wallpaper64.exe below if installed elsewhere."
