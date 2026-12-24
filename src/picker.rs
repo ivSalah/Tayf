@@ -114,7 +114,8 @@ struct CardCB {
     uv_offset: [f32; 2],
 
     wp_pos_mode: f32,
-    pad_extra: [f32; 3],
+    light_pos_norm: [f32; 2],
+    sheen_strength: f32,
 }
 
 // Compile-time verification that Rust CardCB matches HLSL cbuffer CardCB field-by-field.
@@ -137,7 +138,8 @@ const _: () = {
     assert!(std::mem::offset_of!(CardCB, backdrop_dim) == 84);
     assert!(std::mem::offset_of!(CardCB, uv_offset) == 88);
     assert!(std::mem::offset_of!(CardCB, wp_pos_mode) == 96);
-    assert!(std::mem::offset_of!(CardCB, pad_extra) == 100);
+    assert!(std::mem::offset_of!(CardCB, light_pos_norm) == 100);
+    assert!(std::mem::offset_of!(CardCB, sheen_strength) == 108);
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1330,7 +1332,8 @@ fn run_picker_loop(
                 backdrop_dim: 0.0,
                 uv_offset: [0.0, 0.0],
                 wp_pos_mode: 0.0,
-                pad_extra: [0.0; 3],
+                light_pos_norm: [0.0, 0.0],
+                            sheen_strength: 0.0,
             };
             ctx.UpdateSubresource(&cb, 0, None, &bg0 as *const _ as *const _, 0, 0);
             ctx.PSSetShaderResources(0, Some(&[Some(dummy_srv.clone())]));
@@ -1463,6 +1466,10 @@ fn run_picker_loop(
 
         let mut prev_style = cfg.picker_style;
         let mut style_morph_spring = Spring1D::new(1.0, OMEGA_MORPH);
+        let mut style_scroll_memory: [Option<f32>; 3] = [None; 3];
+        let mut hero_tilt_x = Spring1D::new(0.0, OMEGA_HOVER);
+        let mut hero_tilt_y = Spring1D::new(0.0, OMEGA_HOVER);
+        let mut hero_sheen = Spring1D::new(0.0, OMEGA_HOVER);
 
         let mut accent_spring = SpringColor::new(DEFAULT_ACCENT, OMEGA_ACCENT);
         let mut expand_state: Option<ExpandState> = None;
@@ -2463,12 +2470,28 @@ fn run_picker_loop(
                         }
                         _ if !is_searching => match vk {
                             0x53 => {
+                                let style_slot = |st: PickerStyle| match st {
+                                    PickerStyle::Coverflow => 0,
+                                    PickerStyle::Cards => 1,
+                                    PickerStyle::Orbit => 2,
+                                };
+                                style_scroll_memory[style_slot(cfg.picker_style)] =
+                                    Some(scroll_spring.target.round());
                                 prev_style = cfg.picker_style;
                                 cfg.picker_style = if shift {
                                     cfg.picker_style.prev()
                                 } else {
                                     cfg.picker_style.next()
                                 };
+                                if let Some(saved_pos) = style_scroll_memory[style_slot(cfg.picker_style)] {
+                                    if !filtered_indices.is_empty() {
+                                        if cfg.reduce_motion {
+                                            scroll_spring.snap(saved_pos);
+                                        } else {
+                                            scroll_spring.set_target(saved_pos);
+                                        }
+                                    }
+                                }
                                 if cfg.reduce_motion {
                                     style_morph_spring.snap(1.0);
                                 } else {
@@ -3353,7 +3376,8 @@ fn run_picker_loop(
                             backdrop_dim: 0.0,
                             uv_offset: [0.0, 0.0],
                             wp_pos_mode: 0.0,
-                            pad_extra: [0.0; 3],
+                            light_pos_norm: [0.0, 0.0],
+                            sheen_strength: 0.0,
                         };
                         ctx.UpdateSubresource(&cb, 0, None, &bg_cb as *const _ as *const _, 0, 0);
                         ctx.PSSetShaderResources(0, Some(&[Some(dummy_srv.clone())]));
@@ -3388,7 +3412,8 @@ fn run_picker_loop(
                                 backdrop_dim: 0.38,
                                 uv_offset: uv_off,
                                 wp_pos_mode: pos_mode,
-                                pad_extra: [0.0; 3],
+                                light_pos_norm: [0.0, 0.0],
+                            sheen_strength: 0.0,
                             };
                             ctx.UpdateSubresource(&cb, 0, None, &bg_cb as *const _ as *const _, 0, 0);
                             ctx.PSSetShaderResources(0, Some(&[Some(blur_srv.clone())]));
@@ -3412,7 +3437,8 @@ fn run_picker_loop(
                                 backdrop_dim: 0.0,
                                 uv_offset: [0.0, 0.0],
                                 wp_pos_mode: 0.0,
-                                pad_extra: [0.0; 3],
+                                light_pos_norm: [0.0, 0.0],
+                            sheen_strength: 0.0,
                             };
                             ctx.UpdateSubresource(&cb, 0, None, &bg_cb as *const _ as *const _, 0, 0);
                             ctx.PSSetShaderResources(0, Some(&[Some(dummy_srv.clone())]));
@@ -3448,7 +3474,8 @@ fn run_picker_loop(
                                 backdrop_dim: 0.0,
                                 uv_offset: uv_off,
                                 wp_pos_mode: pos_mode,
-                                pad_extra: [0.0; 3],
+                                light_pos_norm: [0.0, 0.0],
+                            sheen_strength: 0.0,
                             };
                             ctx.UpdateSubresource(&cb, 0, None, &bg_cb as *const _ as *const _, 0, 0);
                             ctx.PSSetShaderResources(0, Some(&[Some(sharp_srv.clone())]));
@@ -3508,7 +3535,8 @@ fn run_picker_loop(
                                 backdrop_dim: 0.0,
                                 uv_offset: [parallax_x, 0.0],
                                 wp_pos_mode: 0.0,
-                                pad_extra: [0.0; 3],
+                                light_pos_norm: [0.0, 0.0],
+                            sheen_strength: 0.0,
                             };
                             ctx.UpdateSubresource(&cb, 0, None, &card_cb as *const _ as *const _, 0, 0);
                             ctx.PSSetShaderResources(0, Some(&[Some(tex_srv)]));
@@ -3586,7 +3614,8 @@ fn run_picker_loop(
                         backdrop_dim: 0.0,
                         uv_offset: [0.0, 0.0],
                         wp_pos_mode: 0.0,
-                        pad_extra: [0.0; 3],
+                        light_pos_norm: [0.0, 0.0],
+                            sheen_strength: 0.0,
                     };
                     ctx.UpdateSubresource(&cb, 0, None, &card_cb as *const _ as *const _, 0, 0);
                     ctx.PSSetShaderResources(0, Some(&[Some(tex_srv)]));
@@ -3625,7 +3654,8 @@ fn run_picker_loop(
                             backdrop_dim: 0.0,
                             uv_offset: [0.0, 0.0],
                             wp_pos_mode: 0.0,
-                            pad_extra: [0.0; 3],
+                            light_pos_norm: [0.0, 0.0],
+                            sheen_strength: 0.0,
                         };
                         ctx.UpdateSubresource(&cb, 0, None, &fly_cb as *const _ as *const _, 0, 0);
                         ctx.PSSetShaderResources(0, Some(&[Some(tex_srv)]));
@@ -3675,7 +3705,8 @@ fn run_picker_loop(
                             backdrop_dim: 0.0,
                             uv_offset: [0.0, 0.0],
                             wp_pos_mode: 0.0,
-                            pad_extra: [0.0; 3],
+                            light_pos_norm: [0.0, 0.0],
+                            sheen_strength: 0.0,
                         };
                         ctx.UpdateSubresource(&cb, 0, None, &card_cb as *const _ as *const _, 0, 0);
                         ctx.PSSetShaderResources(0, Some(&[Some(sharp_srv.clone())]));
@@ -3766,14 +3797,72 @@ fn run_picker_loop(
                         0.22 + (0.38 - 0.22) * hw_blend
                     }) * (1.0 - peek_p);
 
+                    let (mut tilt_y_val, mut rot_deg, mut center_y_val, light_pos, sheen_val) =
+                        (p.tilt_y, p.rot, p.y, [0.0_f32, 0.0_f32], 0.0_f32);
+                    if ds.rel_step == 0 && p.hero_weight > 0.5 && peek_p < 0.05 {
+                        let polish_on = cfg.subtle_card_polish
+                            && !cfg.reduce_motion
+                            && !drag_active
+                            && closing_since.is_none()
+                            && expand_state.is_none();
+                        let (tx, ty, ts) = if polish_on {
+                            let dx = (mouse_x - p.x) / half_w.max(1.0);
+                            let dy = (mouse_y - p.y) / half_h.max(1.0);
+                            if dx.abs() <= 1.0 && dy.abs() <= 1.0 {
+                                (dx.clamp(-1.0, 1.0), dy.clamp(-1.0, 1.0), 1.0)
+                            } else {
+                                (0.0, 0.0, 0.0)
+                            }
+                        } else {
+                            (0.0, 0.0, 0.0)
+                        };
+                        hero_tilt_x.set_target(tx);
+                        hero_tilt_y.set_target(ty);
+                        hero_sheen.set_target(ts);
+                        hero_tilt_x.step(dt);
+                        hero_tilt_y.step(dt);
+                        hero_sheen.step(dt);
+                        let sh = hero_sheen.pos.clamp(0.0, 1.0);
+                        if sh > 0.001 {
+                            tilt_y_val += hero_tilt_x.pos * 0.14 * sh;
+                            rot_deg += hero_tilt_x.pos * hero_tilt_y.pos * 0.85 * sh;
+                            center_y_val -= 1.8 * ui_s * sh;
+                        }
+                        let card_cb = CardCB {
+                            viewport_size: [wf, hf],
+                            center_px: [p.x, center_y_val],
+                            half_size_px: [half_w, half_h],
+                            uv_scale: uv_sc,
+                            rotation_rad: rot_deg.to_radians(),
+                            skew_x: p.skew_x,
+                            tilt_y: tilt_y_val,
+                            corner_rad_px: p.corner_rad,
+                            opacity: p.opacity * dismiss_alpha,
+                            border_px: p.border_px,
+                            depth_dim: p.depth_dim,
+                            shadow_strength,
+                            border_color: border_col,
+                            pass_mode: 0.0,
+                            backdrop_dim: 0.0,
+                            uv_offset: [parallax_x, 0.0],
+                            wp_pos_mode: 0.0,
+                            light_pos_norm: [hero_tilt_x.pos, hero_tilt_y.pos],
+                            sheen_strength: 0.068 * sh,
+                        };
+                        ctx.UpdateSubresource(&cb, 0, None, &card_cb as *const _ as *const _, 0, 0);
+                        ctx.PSSetShaderResources(0, Some(&[Some(tex_srv)]));
+                        ctx.Draw(4, 0);
+                        continue;
+                    }
+
                     let card_cb = CardCB {
                         viewport_size: [wf, hf],
-                        center_px: [p.x, p.y],
+                        center_px: [p.x, center_y_val],
                         half_size_px: [half_w, half_h],
                         uv_scale: uv_sc,
-                        rotation_rad: p.rot.to_radians(),
+                        rotation_rad: rot_deg.to_radians(),
                         skew_x: p.skew_x,
-                        tilt_y: p.tilt_y,
+                        tilt_y: tilt_y_val,
                         corner_rad_px: p.corner_rad,
                         opacity: p.opacity * dismiss_alpha,
                         border_px: p.border_px,
@@ -3784,7 +3873,8 @@ fn run_picker_loop(
                         backdrop_dim: 0.0,
                         uv_offset: [parallax_x, 0.0],
                         wp_pos_mode: 0.0,
-                        pad_extra: [0.0; 3],
+                        light_pos_norm: light_pos,
+                        sheen_strength: sheen_val,
                     };
                     ctx.UpdateSubresource(&cb, 0, None, &card_cb as *const _ as *const _, 0, 0);
                     ctx.PSSetShaderResources(0, Some(&[Some(tex_srv)]));
@@ -3823,7 +3913,8 @@ fn run_picker_loop(
                             backdrop_dim: 0.0,
                             uv_offset: [0.0, 0.0],
                             wp_pos_mode: 0.0,
-                            pad_extra: [0.0; 3],
+                            light_pos_norm: [0.0, 0.0],
+                            sheen_strength: 0.0,
                         };
                         ctx.UpdateSubresource(&cb, 0, None, &fly_cb as *const _ as *const _, 0, 0);
                         ctx.PSSetShaderResources(0, Some(&[Some(tex_srv)]));
@@ -3949,6 +4040,9 @@ fn run_picker_loop(
             draw_rounded_soft_shadow(&d2d_rt, search_rect, ctrl_rad, &brush_shadow, ui_s, shadow_strength * 0.65 * open_ease);
             let search_rr = D2D1_ROUNDED_RECT { rect: search_rect, radiusX: ctrl_rad, radiusY: ctrl_rad };
             d2d_rt.FillRoundedRectangle(&search_rr, &brush_surface);
+            if !is_searching && rect_contains(search_rect, mouse_x, mouse_y) {
+                d2d_rt.FillRoundedRectangle(&search_rr, &brush_hover_fill);
+            }
             d2d_rt.DrawRoundedRectangle(
                 &search_rr,
                 if is_searching { &brush_accent } else { &brush_border },
@@ -4694,7 +4788,8 @@ pub fn bench_picker_open_states() -> Result<PickerOpenBench, String> {
                 backdrop_dim: 0.0,
                 uv_offset: [0.0, 0.0],
                 wp_pos_mode: 0.0,
-                pad_extra: [0.0; 3],
+                light_pos_norm: [0.0, 0.0],
+                            sheen_strength: 0.0,
             };
             ctx.UpdateSubresource(&cb, 0, None, &bg_cb as *const _ as *const _, 0, 0);
             ctx.PSSetShaderResources(0, Some(&[Some(dummy_srv.clone())]));
@@ -4720,7 +4815,8 @@ pub fn bench_picker_open_states() -> Result<PickerOpenBench, String> {
                     backdrop_dim: 0.0,
                     uv_offset: [0.0, 0.0],
                     wp_pos_mode: 0.0,
-                    pad_extra: [0.0; 3],
+                    light_pos_norm: [0.0, 0.0],
+                            sheen_strength: 0.0,
                 };
                 ctx.UpdateSubresource(&cb, 0, None, &c as *const _ as *const _, 0, 0);
                 ctx.PSSetShaderResources(0, Some(&[Some(dummy_srv.clone())]));
@@ -5494,7 +5590,8 @@ pub fn self_test_directcomposition() -> Result<[u8; 4], String> {
             backdrop_dim: 0.0,
             uv_offset: [0.0, 0.0],
             wp_pos_mode: 0.0,
-            pad_extra: [0.0; 3],
+            light_pos_norm: [0.0, 0.0],
+                            sheen_strength: 0.0,
         };
         ctx.UpdateSubresource(&cb, 0, None, &card_cb as *const _ as *const _, 0, 0);
         ctx.PSSetShaderResources(0, Some(&[Some(test_srv.clone())]));

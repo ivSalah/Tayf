@@ -370,7 +370,8 @@ cbuffer CardCB : register(b0)
     float2 UvOffset;    // Card internal parallax shift or Span monitor UV offset
 
     float WpPosMode;    // 0=Fill/Stretch/Span (clamp), 1=Fit/Center (letterbox), 2=Tile (repeat)
-    float3 PadExtra;
+    float2 LightPosNorm; // Normalized cursor offset [-1..1] inside selected card
+    float SheenStrength; // Subtle mouse-follow specular sheen (0 when off/idle)
 };
 
 struct VSOut
@@ -481,6 +482,15 @@ float4 PSMain(VSOut inp) : SV_Target
     float2 rawUv = (lp / (HalfSizePx * 2.0)) + 0.5;
     float2 texUv = (rawUv - 0.5) * UvScale + 0.5 + UvOffset;
     float3 texCol = cardTex.Sample(linSampler, saturate(texUv)).rgb * DepthDim;
+
+    if (SheenStrength > 0.001)
+    {
+        float2 localNorm = lp / max(HalfSizePx, float2(1.0, 1.0));
+        float2 dLight = localNorm - LightPosNorm;
+        float spot = exp(-dot(dLight, dLight) * 2.15);
+        float topCatch = (1.0 - smoothstep(0.0, 0.08, rawUv.y)) * 0.45;
+        texCol = saturate(texCol + (spot + topCatch) * SheenStrength);
+    }
 
     float3 col = lerp(texCol, BorderColor.rgb, saturate(borderMask * BorderColor.a));
     float extAlpha = max(shadowMask, borderMask * BorderColor.a);
