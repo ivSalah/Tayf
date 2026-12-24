@@ -1,4 +1,6 @@
-use crate::config::AppLanguage;
+use crate::config::{
+    AppLanguage, BackdropMode, CardEdges, OriginKind, PickerStyle, TransitionKind,
+};
 
 /// Zero-allocation bilingual text selector for native DirectWrite (Picker) & Win32 (Tray),
 /// which already perform native Windows Arabic shaping and BiDi ordering.
@@ -10,17 +12,120 @@ pub fn tr(lang: AppLanguage, en: &'static str, ar: &'static str) -> &'static str
     }
 }
 
-/// Bilingual text selector for `egui` (Settings Studio): returns `en` directly in English,
-/// or contextually shaped & visually BiDi-ordered Arabic in Arabic mode so every Arabic word
-/// connects smoothly right-to-left with zero extra crate dependencies.
+/// Bilingual text selector for `egui` (Settings Studio).
+/// Always shapes any string that contains Arabic letters (even in English mode, e.g. the
+/// brand subtitle `"طيف"` or `"Language / اللغة"`), so raw disconnected Arabic NEVER renders.
 pub fn ui_tr(lang: AppLanguage, en: &str, ar: &str) -> String {
+    let raw = match lang {
+        AppLanguage::English => en,
+        AppLanguage::Arabic => ar,
+    };
+    shape_ar_for_egui(raw)
+}
+
+/// Bilingual text selector for multi-line `egui` descriptions.
+/// In Arabic mode, wraps text *logically by words* to `max_chars` BEFORE visual RTL reversal,
+/// preventing `egui`'s LTR word-wrapper from putting the end of an Arabic sentence on line 1
+/// and the beginning on line 2.
+pub fn ui_tr_wrap(lang: AppLanguage, en: &str, ar: &str, max_chars: usize) -> String {
     match lang {
-        AppLanguage::English => en.to_string(),
-        AppLanguage::Arabic => shape_ar_for_egui(ar),
+        AppLanguage::English => shape_ar_for_egui(en),
+        AppLanguage::Arabic => {
+            let wrapped = wrap_logical_lines(ar, max_chars);
+            shape_ar_for_egui(&wrapped)
+        }
     }
 }
 
-// ---- Arabic Contextual Shaping (Presentation Forms-B) + Lightweight BiDi for egui ----
+pub fn transition_label(lang: AppLanguage, kind: TransitionKind) -> &'static str {
+    match kind {
+        TransitionKind::Expand => tr(lang, "Expand", "تمدد"),
+        TransitionKind::Ripple => tr(lang, "Ripple", "تموج"),
+        TransitionKind::Circle => tr(lang, "Circle", "دائرة"),
+        TransitionKind::Wave => tr(lang, "Wave", "موجة"),
+        TransitionKind::Diagonal => tr(lang, "Diagonal", "قطري"),
+        TransitionKind::Zoom => tr(lang, "Zoom", "تكبير"),
+        TransitionKind::Burn => tr(lang, "Burn", "احتراق"),
+        TransitionKind::Random => tr(lang, "Random", "عشوائي"),
+    }
+}
+
+pub fn style_label(lang: AppLanguage, style: PickerStyle) -> &'static str {
+    match style {
+        PickerStyle::Coverflow => tr(lang, "Coverflow", "كفر فلو"),
+        PickerStyle::Cards => tr(lang, "Cards", "بطاقات"),
+        PickerStyle::Orbit => tr(lang, "Orbit", "مدار"),
+        PickerStyle::Accordion => tr(lang, "Accordion", "أكورديون"),
+        PickerStyle::FilmRoll => tr(lang, "Film Roll", "شريط فيلم"),
+        PickerStyle::RadialFan => tr(lang, "Radial Fan", "مروحة"),
+    }
+}
+
+pub fn origin_label(lang: AppLanguage, origin: OriginKind) -> &'static str {
+    let ar = match origin {
+        OriginKind::Cursor => "المؤشر",
+        OriginKind::Center => "المنتصف",
+        OriginKind::TopLeft => "أعلى اليسار",
+        OriginKind::BottomRight => "أسفل اليمين",
+        OriginKind::RandomCorner => "زاوية عشوائية",
+    };
+    tr(lang, origin.name(), ar)
+}
+
+pub fn card_edges_label(lang: AppLanguage, edges: CardEdges) -> &'static str {
+    let ar = match edges {
+        CardEdges::Clean => "نظيف",
+        CardEdges::Framed => "بإطار",
+    };
+    tr(lang, edges.name(), ar)
+}
+
+pub fn backdrop_label(lang: AppLanguage, mode: BackdropMode) -> &'static str {
+    let ar = match mode {
+        BackdropMode::Transparent => "شفاف",
+        BackdropMode::Blurred => "مضبب",
+        BackdropMode::Wallpaper => "الخلفية",
+    };
+    tr(lang, mode.name(), ar)
+}
+
+pub fn wh_sort_label(lang: AppLanguage, sort: &str) -> &'static str {
+    match sort {
+        "toplist" => tr(lang, "Toplist", "الأعلى تقييما"),
+        "hot" => tr(lang, "Hot", "الأكثر رواجا"),
+        "views" => tr(lang, "Views", "المشاهدات"),
+        "random" => tr(lang, "Random", "عشوائي"),
+        _ => tr(lang, "Toplist", "الأعلى تقييما"),
+    }
+}
+
+/// Word-wraps logical text into `\n`-separated lines so each line can be visually RTL-ordered
+/// independently without `egui` wrapping line 1 / line 2 in inverted order.
+pub fn wrap_logical_lines(input: &str, max_chars: usize) -> String {
+    let limit = max_chars.max(16);
+    let mut out_lines = Vec::new();
+    for para in input.split('\n') {
+        let mut cur = String::new();
+        let mut cur_len = 0usize;
+        for word in para.split_whitespace() {
+            let w_len = word.chars().count();
+            if cur_len > 0 && cur_len + 1 + w_len > limit {
+                out_lines.push(std::mem::take(&mut cur));
+                cur_len = 0;
+            }
+            if cur_len > 0 {
+                cur.push(' ');
+                cur_len += 1;
+            }
+            cur.push_str(word);
+            cur_len += w_len;
+        }
+        out_lines.push(cur);
+    }
+    out_lines.join("\n")
+}
+
+// ---- Arabic Contextual Shaping (Presentation Forms-B) + BiDi for egui ----
 
 struct ArForms {
     iso: char,
@@ -76,6 +181,13 @@ fn is_arabic_letter(c: char) -> bool {
     ar_forms(c).is_some()
 }
 
+/// Arabic combining diacritics (harakat / tashkeel).
+/// `egui` (`ab_glyph`) does not apply OpenType GPOS mark attachment, so combining marks draw
+/// detached/misaligned and break glyph connections unless stripped before shaping.
+fn is_arabic_diacritic(c: char) -> bool {
+    matches!(c, '\u{064B}'..='\u{065F}' | '\u{0670}' | '\u{06D6}'..='\u{06ED}')
+}
+
 fn joins_next(c: char) -> bool {
     ar_forms(c).is_some_and(|f| f.ini.is_some())
 }
@@ -99,15 +211,22 @@ fn lam_alef_ligature(alef: char, prev_joined: bool) -> Option<char> {
 }
 
 fn shape_arabic_chars(chars: &[char]) -> Vec<char> {
-    let mut out = Vec::with_capacity(chars.len());
+    // Strip combining marks first so lookahead/lookbehind joining never breaks mid-word.
+    let clean: Vec<char> = chars
+        .iter()
+        .copied()
+        .filter(|&c| !is_arabic_diacritic(c))
+        .collect();
+
+    let mut out = Vec::with_capacity(clean.len());
     let mut i = 0usize;
     let mut prev_joins_next = false;
 
-    while i < chars.len() {
-        let c = chars[i];
+    while i < clean.len() {
+        let c = clean[i];
         // Handle Lam + Alef ligatures cleanly
-        if c == '\u{0644}' && i + 1 < chars.len() {
-            if let Some(lig) = lam_alef_ligature(chars[i + 1], prev_joins_next) {
+        if c == '\u{0644}' && i + 1 < clean.len() {
+            if let Some(lig) = lam_alef_ligature(clean[i + 1], prev_joins_next) {
                 out.push(lig);
                 prev_joins_next = false;
                 i += 2;
@@ -116,9 +235,8 @@ fn shape_arabic_chars(chars: &[char]) -> Vec<char> {
         }
         if let Some(forms) = ar_forms(c) {
             let conn_prev = prev_joins_next && joins_prev(c);
-            let conn_next = forms.ini.is_some()
-                && i + 1 < chars.len()
-                && joins_prev(chars[i + 1]);
+            let conn_next =
+                forms.ini.is_some() && i + 1 < clean.len() && joins_prev(clean[i + 1]);
             let shaped = match (conn_prev, conn_next) {
                 (true, true) => forms.med.unwrap_or(forms.fin),
                 (true, false) => forms.fin,
@@ -150,12 +268,39 @@ fn mirror_rtl_punct(c: char) -> char {
     }
 }
 
+fn starts_ltr_run(chars: &[char], idx: usize) -> bool {
+    let c = chars[idx];
+    if c.is_ascii_alphanumeric() {
+        return true;
+    }
+    // Keep prefix symbols like `~3 MB` or `#0B0C0F` attached to the LTR token
+    matches!(c, '~' | '#' | '^')
+        && idx + 1 < chars.len()
+        && chars[idx + 1].is_ascii_alphanumeric()
+}
+
 fn is_ltr_run_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '+' | '_' | '/' | '\\' | ':' | '.' | '-' | '%' | '#')
+    c.is_ascii_alphanumeric()
+        || matches!(c, '+' | '_' | '/' | '\\' | ':' | '.' | '-' | '%' | '#' | '~' | '^')
+}
+
+fn is_ltr_base_dir(line: &str) -> bool {
+    for c in line.chars() {
+        if is_arabic_letter(c) {
+            return false;
+        }
+        if c.is_ascii_alphabetic() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Converts a logical Arabic (or mixed Arabic + English/digits) string into contextually shaped,
-/// visually right-to-left ordered text suitable for `egui`'s LTR glyph layouter.
+/// visually ordered text suitable for `egui`'s LTR glyph layouter.
+/// - Lines starting with Arabic use RTL base direction (standard Arabic reading order).
+/// - Lines starting with English (e.g. `"Language / اللغة"`) preserve LTR base direction while
+///   shaping & reversing each embedded Arabic segment cleanly.
 pub fn shape_ar_for_egui(input: &str) -> String {
     if !input.chars().any(is_arabic_letter) {
         return input.to_string();
@@ -168,20 +313,20 @@ pub fn shape_ar_for_egui(input: &str) -> String {
         }
         let raw: Vec<char> = line.chars().collect();
         let shaped = shape_arabic_chars(&raw);
+        let ltr_base = is_ltr_base_dir(line);
 
-        // Segment into LTR runs (English words, versions, hotkeys, paths) vs RTL runs.
+        // Segment into LTR runs (English words, versions, hotkeys, paths, numbers) vs RTL runs.
         let mut runs: Vec<(bool, Vec<char>)> = Vec::new();
         let mut i = 0usize;
         while i < shaped.len() {
-            let c = shaped[i];
-            if c.is_ascii_alphanumeric() {
+            if starts_ltr_run(&shaped, i) {
                 let mut run = Vec::new();
                 while i < shaped.len() {
                     let ch = shaped[i];
                     if is_ltr_run_char(ch)
                         || (ch == ' '
                             && i + 1 < shaped.len()
-                            && shaped[i + 1].is_ascii_alphanumeric())
+                            && starts_ltr_run(&shaped, i + 1))
                     {
                         run.push(ch);
                         i += 1;
@@ -190,33 +335,75 @@ pub fn shape_ar_for_egui(input: &str) -> String {
                     }
                 }
                 // Trim trailing punctuation that actually belongs to the surrounding Arabic sentence.
-                while run.last().is_some_and(|ch| matches!(ch, '.' | ':' | '-' | ' ')) {
-                    if let Some(popped) = run.pop() {
+                while run
+                    .last()
+                    .is_some_and(|ch| matches!(ch, '.' | ':' | '-' | '/' | ' '))
+                {
+                    if run.pop().is_some() {
                         i -= 1;
-                        let _ = popped;
                     }
                 }
                 runs.push((true, run));
             } else {
                 let mut run = Vec::new();
-                while i < shaped.len() && !shaped[i].is_ascii_alphanumeric() {
-                    run.push(mirror_rtl_punct(shaped[i]));
+                while i < shaped.len() && !starts_ltr_run(&shaped, i) {
+                    let ch = if ltr_base {
+                        shaped[i]
+                    } else {
+                        mirror_rtl_punct(shaped[i])
+                    };
+                    run.push(ch);
                     i += 1;
                 }
                 runs.push((false, run));
             }
         }
 
-        // Visual RTL order: reverse run order; reverse characters inside RTL runs, keep LTR runs intact.
         let mut vis = String::with_capacity(line.len() + 8);
-        for (is_ltr, run) in runs.into_iter().rev() {
-            if is_ltr {
-                for ch in run {
-                    vis.push(ch);
+        if ltr_base {
+            // Keep LTR base order; reverse only the Arabic span inside each non-LTR run so
+            // leading/trailing LTR separators like `" / "` stay in place.
+            for (is_ltr, run) in runs {
+                if is_ltr {
+                    for ch in run {
+                        vis.push(ch);
+                    }
+                } else {
+                    let is_ar_shaped = |c: char| {
+                        ('\u{0600}'..='\u{06FF}').contains(&c)
+                            || ('\u{FE70}'..='\u{FEFF}').contains(&c)
+                    };
+                    if let (Some(first), Some(last)) = (
+                        run.iter().position(|&c| is_ar_shaped(c)),
+                        run.iter().rposition(|&c| is_ar_shaped(c)),
+                    ) {
+                        for &ch in &run[..first] {
+                            vis.push(ch);
+                        }
+                        for &ch in run[first..=last].iter().rev() {
+                            vis.push(ch);
+                        }
+                        for &ch in &run[last + 1..] {
+                            vis.push(ch);
+                        }
+                    } else {
+                        for ch in run {
+                            vis.push(ch);
+                        }
+                    }
                 }
-            } else {
-                for ch in run.into_iter().rev() {
-                    vis.push(ch);
+            }
+        } else {
+            // Visual RTL order: reverse run order; reverse characters inside RTL runs, keep LTR intact.
+            for (is_ltr, run) in runs.into_iter().rev() {
+                if is_ltr {
+                    for ch in run {
+                        vis.push(ch);
+                    }
+                } else {
+                    for ch in run.into_iter().rev() {
+                        vis.push(ch);
+                    }
                 }
             }
         }
@@ -237,16 +424,58 @@ mod tests {
         assert_eq!(chars, vec!['\u{FED2}', '\u{FEF4}', '\u{FEC3}']);
 
         let trans = shape_ar_for_egui("الانتقالات");
-        // Preceded by Alef (non-joining) -> isolated Lam-Alef ligature (U+FEFB)
         assert!(trans.contains('\u{FEFB}'), "expected isolated Lam-Alef in {trans:?}");
         let joined = shape_ar_for_egui("بلا");
-        // Preceded by Ba (joining) -> final Lam-Alef ligature (U+FEFC)
         assert!(joined.contains('\u{FEFC}'), "expected connected Lam-Alef in {joined:?}");
     }
 
     #[test]
-    fn arabic_shaper_preserves_embedded_ltr_tokens() {
+    fn arabic_shaper_strips_diacritics_without_breaking_joins() {
+        // Previously "تُحفظ" and "مشفّر" shattered into disconnected letters!
+        let a = shape_ar_for_egui("تُحفظ");
+        let b = shape_ar_for_egui("تحفظ");
+        assert_eq!(a, b);
+        assert!(!a.chars().any(is_arabic_diacritic));
+
+        let c = shape_ar_for_egui("مشفّر محلياً");
+        let d = shape_ar_for_egui("مشفر محليا");
+        assert_eq!(c, d);
+    }
+
+    #[test]
+    fn ui_tr_shapes_arabic_even_in_english_mode() {
+        let sub = ui_tr(AppLanguage::English, "طيف", "Tayf");
+        assert_eq!(sub, shape_ar_for_egui("طيف"));
+
+        let lang_hdr = ui_tr(AppLanguage::English, "Language / اللغة", "اللغة / Language");
+        assert!(lang_hdr.starts_with("Language / "), "LTR base must preserve separator: {lang_hdr:?}");
+        assert!(lang_hdr.contains('\u{FE94}'), "embedded Arabic must still be shaped: {lang_hdr:?}");
+    }
+
+    #[test]
+    fn arabic_shaper_preserves_embedded_ltr_tokens_and_parens() {
         let mixed = shape_ar_for_egui("طيف v0.5.0");
         assert!(mixed.contains("v0.5.0"), "LTR token must stay left-to-right: {mixed:?}");
+
+        let search = shape_ar_for_egui("بحث (Ctrl+F)");
+        assert!(search.contains("(Ctrl+F)"), "parenthesized shortcut must stay intact: {search:?}");
+
+        let ram = shape_ar_for_egui("حافظ على رام قليل (~3 MB)");
+        assert!(ram.contains("(~3 MB)"), "tilde prefix must stay on the left of 3 MB: {ram:?}");
+    }
+
+    #[test]
+    fn logical_wrap_preserves_top_to_bottom_arabic_reading_order() {
+        let wrapped = ui_tr_wrap(
+            AppLanguage::Arabic,
+            "English",
+            "بداية الجملة العربية الطويلة ثم نهاية الجملة هنا",
+            22,
+        );
+        let lines: Vec<&str> = wrapped.split('\n').collect();
+        assert!(lines.len() >= 2, "expected at least 2 wrapped lines: {wrapped:?}");
+        // Line 1 must contain "بداية" (shaped), Line last must contain "هنا" (shaped)
+        assert!(lines[0].contains(&shape_ar_for_egui("بداية")));
+        assert!(lines.last().unwrap().contains(&shape_ar_for_egui("هنا")));
     }
 }

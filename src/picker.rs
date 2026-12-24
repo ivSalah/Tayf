@@ -1,6 +1,6 @@
 use crate::config::{AppConfig, AppLanguage, BackdropMode, CardEdges, PickerStyle, SourceMode, TransitionKind};
 use crate::daemon::open_or_focus_settings;
-use crate::i18n::tr;
+use crate::i18n::{backdrop_label, style_label, tr, transition_label, wh_sort_label};
 use crate::motion::{
     ease_out_cubic, expand_bezier, project_momentum_target, Spring1D, SpringColor,
     EXPAND_DURATION_SECS, MOMENTUM_DECAY_LAMBDA, OMEGA_ACCENT, OMEGA_CLOSE, OMEGA_HOVER,
@@ -63,7 +63,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_LIGHT, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dwm::DwmFlush;
@@ -960,10 +961,10 @@ fn get_or_create_text_formats(
         unsafe {
             let font_segoe = to_wide_null("Segoe UI");
             let font_light = to_wide_null("Segoe UI Light");
-            let locale = to_wide_null("");
+            let locale = to_wide_null(if lang.is_arabic() { "ar-SA" } else { "" });
             let ui_s = layout.scale;
 
-            let mk = |font: &[u16], weight, size, align| -> Option<IDWriteTextFormat> {
+            let mk = |font: &[u16], weight, size, align, rtl_capable: bool| -> Option<IDWriteTextFormat> {
                 let fmt = dwrite
                     .CreateTextFormat(
                         PCWSTR(font.as_ptr()),
@@ -977,18 +978,25 @@ fn get_or_create_text_formats(
                     .ok()?;
                 let _ = fmt.SetTextAlignment(align);
                 let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                if rtl_capable && lang.is_arabic() {
+                    let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT);
+                }
                 Some(fmt)
             };
 
-            let fmt_day = mk(&font_light, DWRITE_FONT_WEIGHT_LIGHT, layout.day_px, DWRITE_TEXT_ALIGNMENT_CENTER)?;
-            let fmt_date = mk(&font_segoe, DWRITE_FONT_WEIGHT_SEMI_BOLD, layout.date_px, DWRITE_TEXT_ALIGNMENT_CENTER)?;
-            let fmt_time = mk(&font_segoe, DWRITE_FONT_WEIGHT_MEDIUM, layout.time_px, DWRITE_TEXT_ALIGNMENT_CENTER)?;
-            let fmt_title = mk(&font_segoe, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.5 * ui_s, DWRITE_TEXT_ALIGNMENT_CENTER)?;
-            let fmt_body = mk(&font_segoe, DWRITE_FONT_WEIGHT_NORMAL, layout.meta_px, DWRITE_TEXT_ALIGNMENT_CENTER)?;
-            let fmt_search = mk(&font_segoe, DWRITE_FONT_WEIGHT_NORMAL, layout.search_px, DWRITE_TEXT_ALIGNMENT_LEADING)?;
-            let fmt_seg = mk(&font_segoe, DWRITE_FONT_WEIGHT_SEMI_BOLD, layout.seg_px, DWRITE_TEXT_ALIGNMENT_CENTER)?;
-            let fmt_hint_key = mk(&font_segoe, DWRITE_FONT_WEIGHT_SEMI_BOLD, layout.hint_key_px, DWRITE_TEXT_ALIGNMENT_CENTER)?;
-            let fmt_hint_lbl = mk(&font_segoe, DWRITE_FONT_WEIGHT_MEDIUM, layout.hint_lbl_px, DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            let fmt_day = if lang.is_arabic() {
+                mk(&font_segoe, DWRITE_FONT_WEIGHT_SEMI_BOLD, layout.day_px, DWRITE_TEXT_ALIGNMENT_CENTER, true)?
+            } else {
+                mk(&font_light, DWRITE_FONT_WEIGHT_LIGHT, layout.day_px, DWRITE_TEXT_ALIGNMENT_CENTER, false)?
+            };
+            let fmt_date = mk(&font_segoe, DWRITE_FONT_WEIGHT_SEMI_BOLD, layout.date_px, DWRITE_TEXT_ALIGNMENT_CENTER, true)?;
+            let fmt_time = mk(&font_segoe, DWRITE_FONT_WEIGHT_MEDIUM, layout.time_px, DWRITE_TEXT_ALIGNMENT_CENTER, true)?;
+            let fmt_title = mk(&font_segoe, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.5 * ui_s, DWRITE_TEXT_ALIGNMENT_CENTER, true)?;
+            let fmt_body = mk(&font_segoe, DWRITE_FONT_WEIGHT_NORMAL, layout.meta_px, DWRITE_TEXT_ALIGNMENT_CENTER, true)?;
+            let fmt_search = mk(&font_segoe, DWRITE_FONT_WEIGHT_NORMAL, layout.search_px, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
+            let fmt_seg = mk(&font_segoe, DWRITE_FONT_WEIGHT_SEMI_BOLD, layout.seg_px, DWRITE_TEXT_ALIGNMENT_CENTER, true)?;
+            let fmt_hint_key = mk(&font_segoe, DWRITE_FONT_WEIGHT_SEMI_BOLD, layout.hint_key_px, DWRITE_TEXT_ALIGNMENT_CENTER, false)?;
+            let fmt_hint_lbl = mk(&font_segoe, DWRITE_FONT_WEIGHT_MEDIUM, layout.hint_lbl_px, DWRITE_TEXT_ALIGNMENT_CENTER, true)?;
 
             // Pre-build source-aware bottom keycap sets ONCE (0 per-frame DirectWrite allocation at 180 Hz!)
             let cap_h = layout.bottom_hints_rect.bottom - layout.bottom_hints_rect.top;
@@ -1091,13 +1099,13 @@ fn format_clock_header(lang: AppLanguage) -> (String, String, String) {
     let st = unsafe { GetLocalTime() };
     let day = if lang.is_arabic() {
         match st.wDayOfWeek {
-            0 => "الأحـد",
-            1 => "الإثنـيـن",
-            2 => "الثـلاثـاء",
-            3 => "الأربـعـاء",
-            4 => "الخـمـيـس",
-            5 => "الجـمـعـة",
-            _ => "السـبـت",
+            0 => "الأحد",
+            1 => "الإثنين",
+            2 => "الثلاثاء",
+            3 => "الأربعاء",
+            4 => "الخميس",
+            5 => "الجمعة",
+            _ => "السبت",
         }
     } else {
         match st.wDayOfWeek {
@@ -3544,11 +3552,17 @@ fn run_picker_loop(
                             scroll_spring.snap(0.0);
                         }
                         0x27 | 0x28 | 0x44 if !is_searching || vk != 0x44 => {
+                            if vk == 0x44 {
+                                ignore_next_char = true;
+                            }
                             if !filtered_indices.is_empty() {
                                 scroll_spring.set_target(scroll_spring.target.round() + 1.0);
                             }
                         }
                         0x25 | 0x26 | 0x41 if !is_searching || vk != 0x41 => {
+                            if vk == 0x41 {
+                                ignore_next_char = true;
+                            }
                             if !filtered_indices.is_empty() {
                                 scroll_spring.set_target(scroll_spring.target.round() - 1.0);
                             }
@@ -3567,6 +3581,7 @@ fn run_picker_loop(
                         }
                         _ if !is_searching => match vk {
                             0x53 => {
+                                ignore_next_char = true;
                                 let style_slot = |st: PickerStyle| match st {
                                     PickerStyle::Coverflow => 0,
                                     PickerStyle::Cards => 1,
@@ -3600,20 +3615,30 @@ fn run_picker_loop(
                                     style_morph_spring.set_target(1.0);
                                 }
                                 queue_cfg_save(cfg, baseline_cfg);
-                                toast_text = format!("Style · {}", cfg.picker_style.name());
+                                toast_text = format!(
+                                    "{} · {}",
+                                    tr(cfg.language, "Style", "التخطيط"),
+                                    style_label(cfg.language, cfg.picker_style)
+                                );
                                 toast_until = Instant::now() + Duration::from_millis(1200);
                             }
                             0x54 => {
+                                ignore_next_char = true;
                                 cfg.transition = if shift {
                                     cfg.transition.prev()
                                 } else {
                                     cfg.transition.next()
                                 };
                                 queue_cfg_save(cfg, baseline_cfg);
-                                toast_text = format!("Transition · {}", cfg.transition.name());
+                                toast_text = format!(
+                                    "{} · {}",
+                                    tr(cfg.language, "Transition", "الانتقال"),
+                                    transition_label(cfg.language, cfg.transition)
+                                );
                                 toast_until = Instant::now() + Duration::from_millis(1200);
                             }
                             0x57 => {
+                                ignore_next_char = true;
                                 let next = if shift {
                                     cfg.source_mode.prev()
                                 } else {
@@ -3623,29 +3648,38 @@ fn run_picker_loop(
                             }
                             // Wallhaven multi-page navigation: `]` / `N` = next batch, `[` / `P` = prev batch
                             0xDD | 0x4E if cfg.source_mode == SourceMode::Wallhaven => {
+                                ignore_next_char = true;
                                 wh_page = wh_page.saturating_add(1);
                                 all_items.clear();
                                 filtered_indices.clear();
                                 scroll_spring.snap(0.0);
                                 load_state = LoadState::Loading;
                                 active_gen = start_source_load(cfg, None, wh_page, &source_gen, &src_tx);
-                                toast_text = format!("Wallhaven · Page {wh_page}");
+                                toast_text = format!(
+                                    "Wallhaven · {} {wh_page}",
+                                    tr(cfg.language, "Page", "صفحة")
+                                );
                                 toast_until = Instant::now() + Duration::from_millis(1200);
                             }
                             0xDB | 0x50 if cfg.source_mode == SourceMode::Wallhaven && wh_page > 1 => {
+                                ignore_next_char = true;
                                 wh_page -= 1;
                                 all_items.clear();
                                 filtered_indices.clear();
                                 scroll_spring.snap(0.0);
                                 load_state = LoadState::Loading;
                                 active_gen = start_source_load(cfg, None, wh_page, &source_gen, &src_tx);
-                                toast_text = format!("Wallhaven · Page {wh_page}");
+                                toast_text = format!(
+                                    "Wallhaven · {} {wh_page}",
+                                    tr(cfg.language, "Page", "صفحة")
+                                );
                                 toast_until = Instant::now() + Duration::from_millis(1200);
                             }
                             // Wallpaper Engine custom HD thumbnail (`U` pick, `Shift+U` reset)
                             0x55 if cfg.source_mode == SourceMode::WallpaperEngine
                                 && !filtered_indices.is_empty() =>
                             {
+                                ignore_next_char = true;
                                 let ci = wrap_mod(scroll_spring.target.round() as i32, filtered_indices.len());
                                 let item_idx = filtered_indices[ci];
                                 let we_id = all_items[item_idx].we_id.clone();
@@ -3654,7 +3688,12 @@ fn run_picker_loop(
                                         queue_cfg_save(cfg, baseline_cfg);
                                         load_state = LoadState::Loading;
                                         active_gen = start_source_load(cfg, None, wh_page, &source_gen, &src_tx);
-                                        toast_text = "Restored Steam preview".into();
+                                        toast_text = tr(
+                                            cfg.language,
+                                            "Restored Steam preview",
+                                            "تمت استعادة معاينة Steam",
+                                        )
+                                        .into();
                                         toast_until = Instant::now() + Duration::from_millis(1200);
                                     }
                                 } else {
@@ -3672,13 +3711,19 @@ fn run_picker_loop(
                                         all_items[item_idx].full_path = p;
                                         all_items[item_idx].srv = None;
                                         all_items[item_idx].thumb_state = ThumbState::Unloaded;
-                                        toast_text = "Custom HD preview saved".into();
+                                        toast_text = tr(
+                                            cfg.language,
+                                            "Custom HD preview saved",
+                                            "تم حفظ المعاينة المخصصة",
+                                        )
+                                        .into();
                                         toast_until = Instant::now() + Duration::from_millis(1200);
                                         bg_dirty = true;
                                     }
                                 }
                             }
                             0x4F if cfg.source_mode == SourceMode::Wallhaven => {
+                                ignore_next_char = true;
                                 let idx = WH_SORTS
                                     .iter()
                                     .position(|&s| s == cfg.wallhaven_sorting)
@@ -3691,10 +3736,14 @@ fn run_picker_loop(
                                 scroll_spring.snap(0.0);
                                 load_state = LoadState::Loading;
                                 active_gen = start_source_load(cfg, None, wh_page, &source_gen, &src_tx);
-                                toast_text = format!("Wallhaven · {}", cfg.wallhaven_sorting);
+                                toast_text = format!(
+                                    "Wallhaven · {}",
+                                    wh_sort_label(cfg.language, &cfg.wallhaven_sorting)
+                                );
                                 toast_until = Instant::now() + Duration::from_millis(1200);
                             }
                             0x4D if mon_count > 1 => {
+                                ignore_next_char = true;
                                 let mut next = cfg.target_monitor + 1;
                                 if next >= mon_count as i32 {
                                     next = -1;
@@ -3702,15 +3751,16 @@ fn run_picker_loop(
                                 cfg.target_monitor = next;
                                 queue_cfg_save(cfg, baseline_cfg);
                                 toast_text = if next < 0 {
-                                    "Monitor · All".into()
+                                    tr(cfg.language, "Monitor · All", "الشاشة · الكل").into()
                                 } else {
-                                    format!("Monitor · {}", next + 1)
+                                    format!("{} · {}", tr(cfg.language, "Monitor", "الشاشة"), next + 1)
                                 };
                                 toast_until = Instant::now() + Duration::from_millis(1200);
                             }
                             0x56 if matches!(cfg.source_mode, SourceMode::Local | SourceMode::WallpaperEngine)
                                 && !filtered_indices.is_empty() =>
                             {
+                                ignore_next_char = true;
                                 let ci = wrap_mod(scroll_spring.target.round() as i32, filtered_indices.len());
                                 let it = &all_items[filtered_indices[ci]];
                                 let p = if it.is_we {
@@ -3721,9 +3771,9 @@ fn run_picker_loop(
                                 let now_fav = cfg.toggle_favorite_in_memory(&p);
                                 queue_cfg_save(cfg, baseline_cfg);
                                 toast_text = if now_fav {
-                                    "Added to favorites".into()
+                                    tr(cfg.language, "Added to favorites", "تمت الإضافة للمفضلة").into()
                                 } else {
-                                    "Removed from favorites".into()
+                                    tr(cfg.language, "Removed from favorites", "تمت الإزالة من المفضلة").into()
                                 };
                                 toast_until = Instant::now() + Duration::from_millis(1100);
                                 if favorites_only {
@@ -3738,6 +3788,7 @@ fn run_picker_loop(
                                 }
                             }
                             0x51 if matches!(cfg.source_mode, SourceMode::Local | SourceMode::WallpaperEngine) => {
+                                ignore_next_char = true;
                                 favorites_only = !favorites_only;
                                 rebuild_filter(
                                     &all_items,
@@ -3757,17 +3808,27 @@ fn run_picker_loop(
                                         &search_query,
                                         &mut filtered_indices,
                                     );
-                                    toast_text = "No favorites yet (press V)".into();
+                                    toast_text = tr(
+                                        cfg.language,
+                                        "No favorites yet (press V)",
+                                        "لا توجد مفضلات بعد (اضغط V)",
+                                    )
+                                    .into();
                                 } else {
                                     toast_text = if favorites_only {
-                                        format!("Favorites ({})", filtered_indices.len())
+                                        format!(
+                                            "{} ({})",
+                                            tr(cfg.language, "Favorites", "المفضلة"),
+                                            filtered_indices.len()
+                                        )
                                     } else {
-                                        "All wallpapers".into()
+                                        tr(cfg.language, "All wallpapers", "كل الخلفيات").into()
                                     };
                                 }
                                 toast_until = Instant::now() + Duration::from_millis(1200);
                             }
                             0x52 => {
+                                ignore_next_char = true;
                                 if matches!(load_state, LoadState::Error { .. }) {
                                     load_state = LoadState::Loading;
                                     active_gen = start_source_load(cfg, None, wh_page, &source_gen, &src_tx);
@@ -3816,8 +3877,14 @@ fn run_picker_loop(
                                 }
                             }
                             0x5A if cfg.feature_undo && download_rx.is_none() => {
+                                ignore_next_char = true;
                                 if cfg.previous_wallpaper.is_empty() {
-                                    toast_text = "No previous wallpaper yet".into();
+                                    toast_text = tr(
+                                        cfg.language,
+                                        "No previous wallpaper yet",
+                                        "لا توجد خلفية سابقة بعد",
+                                    )
+                                    .into();
                                     toast_until = Instant::now() + Duration::from_millis(1200);
                                 } else {
                                     let prev_p = PathBuf::from(&cfg.previous_wallpaper);
@@ -3842,7 +3909,12 @@ fn run_picker_loop(
                                             &mut last_predecoded_path,
                                         );
                                     }
-                                    toast_text = "Restoring previous wallpaper".into();
+                                    toast_text = tr(
+                                        cfg.language,
+                                        "Restoring previous wallpaper",
+                                        "جاري استعادة الخلفية السابقة",
+                                    )
+                                    .into();
                                     toast_until = Instant::now() + Duration::from_millis(1200);
                                 }
                             }
@@ -3852,6 +3924,7 @@ fn run_picker_loop(
                                     && !filtered_indices.is_empty()
                                     && download_rx.is_none() =>
                             {
+                                ignore_next_char = true;
                                 let target_idx = if vk == 0x31 || vk == 0x61 { 0usize } else { 1usize };
                                 if target_idx >= all_monitors.len() {
                                     toast_text = format!("Monitor {} not connected", target_idx + 1);
@@ -3943,13 +4016,19 @@ fn run_picker_loop(
                                 }
                             }
                             0x42 => {
+                                ignore_next_char = true;
                                 cfg.backdrop_mode = cfg.backdrop_mode.next();
                                 cfg.background_blur = cfg.backdrop_mode == BackdropMode::Blurred;
                                 queue_cfg_save(cfg, baseline_cfg);
-                                toast_text = format!("Backdrop · {}", cfg.backdrop_mode.name());
+                                toast_text = format!(
+                                    "{} · {}",
+                                    tr(cfg.language, "Backdrop", "الخلفية"),
+                                    backdrop_label(cfg.language, cfg.backdrop_mode)
+                                );
                                 toast_until = Instant::now() + Duration::from_millis(1200);
                             }
                             0x43 => {
+                                ignore_next_char = true;
                                 dismiss_spring.pos = cur_vis_alpha.clamp(0.05, 1.0);
                                 dismiss_spring.vel = 0.0;
                                 dismiss_spring.set_target(0.0);
@@ -3972,9 +4051,14 @@ fn run_picker_loop(
                                     cfg.show_picker_hints = !cfg.show_picker_hints;
                                     queue_cfg_save(cfg, baseline_cfg);
                                     toast_text = if cfg.show_picker_hints {
-                                        "Hints · Shown".into()
+                                        tr(cfg.language, "Hints · Shown", "التلميحات · ظاهرة").into()
                                     } else {
-                                        "Hints · Hidden (press ? to show)".into()
+                                        tr(
+                                            cfg.language,
+                                            "Hints · Hidden (press ? to show)",
+                                            "التلميحات · مخفية (اضغط ? للإظهار)",
+                                        )
+                                        .into()
                                     };
                                     toast_until = Instant::now() + Duration::from_millis(1200);
                                     ignore_next_char = true;
@@ -5576,68 +5660,90 @@ fn run_picker_loop(
             // 4. Unified friendly Loading / Empty / Error state card when count == 0.
             state_btn_hit = None;
             if count == 0 {
+                let lang = cfg.language;
                 let (st_title, st_sub, st_btn_label, st_action): (&str, String, &str, StateAction) = match &load_state {
                     LoadState::Loading => (
-                        "Loading your wallpapers",
+                        tr(lang, "Loading your wallpapers", "جاري تحميل الخلفيات"),
                         match cfg.source_mode {
-                            SourceMode::Local => "Scanning your local wallpaper folder...".into(),
-                            SourceMode::Wallhaven => format!("Connecting to Wallhaven ({} · Page {wh_page})...", cfg.wallhaven_sorting),
-                            SourceMode::WallpaperEngine => "Scanning Steam Workshop Wallpaper Engine library...".into(),
+                            SourceMode::Local => tr(lang, "Scanning your local wallpaper folder...", "جاري فحص مجلد الخلفيات المحلي...").into(),
+                            SourceMode::Wallhaven => format!(
+                                "{} ({} · {} {wh_page})...",
+                                tr(lang, "Connecting to Wallhaven", "جاري الاتصال بـ Wallhaven"),
+                                wh_sort_label(lang, &cfg.wallhaven_sorting),
+                                tr(lang, "Page", "صفحة")
+                            ),
+                            SourceMode::WallpaperEngine => tr(lang, "Scanning Steam Workshop Wallpaper Engine library...", "جاري فحص مكتبة Steam Workshop...").into(),
                         },
                         match cfg.source_mode {
-                            SourceMode::Local => "Browse Wallhaven",
+                            SourceMode::Local => tr(lang, "Browse Wallhaven", "تصفح Wallhaven"),
                             SourceMode::Wallhaven => "Wallpaper Engine",
-                            SourceMode::WallpaperEngine => "Back to Local",
+                            SourceMode::WallpaperEngine => tr(lang, "Back to Local", "العودة للمحلي"),
                         },
                         StateAction::SwitchSource,
                     ),
                     LoadState::Error { message, missing_folder } => (
-                        if *missing_folder { "Wallpaper folder not found" } else { "Couldn't load wallpapers" },
+                        if *missing_folder {
+                            tr(lang, "Wallpaper folder not found", "لم يتم العثور على مجلد الخلفيات")
+                        } else {
+                            tr(lang, "Couldn't load wallpapers", "تعذر تحميل الخلفيات")
+                        },
                         message.clone(),
-                        if *missing_folder { "Open Settings" } else { "Try Again" },
+                        if *missing_folder {
+                            tr(lang, "Open Settings", "فتح الإعدادات")
+                        } else {
+                            tr(lang, "Try Again", "إعادة المحاولة")
+                        },
                         if *missing_folder { StateAction::OpenSettings } else { StateAction::Retry },
                     ),
                     LoadState::Empty | LoadState::Ready => {
                         if !search_query.is_empty() {
                             (
-                                "No matching wallpapers",
-                                format!("Nothing matched \"{}\". Try another name or clear search.", search_query),
-                                "Clear Search",
+                                tr(lang, "No matching wallpapers", "لا توجد خلفيات مطابقة"),
+                                if lang.is_arabic() {
+                                    format!("لا توجد نتائج لـ \"{}\". جرب اسما آخر أو امسح البحث.", search_query)
+                                } else {
+                                    format!("Nothing matched \"{}\". Try another name or clear search.", search_query)
+                                },
+                                tr(lang, "Clear Search", "مسح البحث"),
                                 StateAction::ClearSearch,
                             )
                         } else if active_mood != ColorMood::All {
                             (
-                                "No matching color mood",
-                                format!("No loaded wallpapers matched the {} mood.", active_mood.name()),
-                                "Show All Colors",
+                                tr(lang, "No matching color mood", "لا توجد خلفيات بهذا اللون"),
+                                if lang.is_arabic() {
+                                    "لا توجد خلفيات محملة تطابق هذا اللون.".into()
+                                } else {
+                                    format!("No loaded wallpapers matched the {} mood.", active_mood.name())
+                                },
+                                tr(lang, "Show All Colors", "إظهار كل الألوان"),
                                 StateAction::ClearMood,
                             )
                         } else if favorites_only {
                             (
-                                "No favorites yet",
-                                "Press V on any wallpaper to save it to your favorites.".into(),
-                                "Show All Wallpapers",
+                                tr(lang, "No favorites yet", "لا توجد مفضلات بعد"),
+                                tr(lang, "Press V on any wallpaper to save it to your favorites.", "اضغط V على أي خلفية لحفظها في المفضلة.").into(),
+                                tr(lang, "Show All Wallpapers", "عرض كل الخلفيات"),
                                 StateAction::ClearFavorites,
                             )
                         } else if cfg.source_mode == SourceMode::Local {
                             (
-                                "This folder has no images yet",
-                                "Pick a folder with JPG, PNG, or WebP images in Settings.".into(),
-                                "Open Settings",
+                                tr(lang, "This folder has no images yet", "هذا المجلد لا يحتوي صورا بعد"),
+                                tr(lang, "Pick a folder with JPG, PNG, or WebP images in Settings.", "اختر مجلدا يحتوي على صور JPG أو PNG أو WebP من الإعدادات.").into(),
+                                tr(lang, "Open Settings", "فتح الإعدادات"),
                                 StateAction::OpenSettings,
                             )
                         } else if cfg.source_mode == SourceMode::WallpaperEngine {
                             (
-                                "No Wallpaper Engine items found",
-                                "Subscribe to Steam Workshop wallpapers or enable built-in defaults in Settings.".into(),
-                                "Open Settings",
+                                tr(lang, "No Wallpaper Engine items found", "لم يتم العثور على خلفيات Wallpaper Engine"),
+                                tr(lang, "Subscribe to Steam Workshop wallpapers or enable built-in defaults in Settings.", "اشترك بخلفيات في Steam Workshop أو فعل الخلفيات الافتراضية من الإعدادات.").into(),
+                                tr(lang, "Open Settings", "فتح الإعدادات"),
                                 StateAction::OpenSettings,
                             )
                         } else {
                             (
-                                "No Wallhaven results",
-                                "No wallpapers matched the current Wallhaven filters.".into(),
-                                "Try Again",
+                                tr(lang, "No Wallhaven results", "لا توجد نتائج من Wallhaven"),
+                                tr(lang, "No wallpapers matched the current Wallhaven filters.", "لا توجد خلفيات مطابقة لتصفية Wallhaven الحالية.").into(),
+                                tr(lang, "Try Again", "إعادة المحاولة"),
                                 StateAction::Retry,
                             )
                         }
@@ -5745,9 +5851,26 @@ fn run_picker_loop(
                     ""
                 };
                 let meta_line = if it.is_online {
-                    format!("{}{}   ·   {} / {}   ·   {}   ·   Page {}  ([ / ])", star, it.name, ci + 1, count, it.resolution_label, wh_page)
+                    format!(
+                        "{}{}   ·   {} / {}   ·   {}   ·   {} {}  ([ / ])",
+                        star,
+                        it.name,
+                        ci + 1,
+                        count,
+                        it.resolution_label,
+                        tr(cfg.language, "Page", "صفحة"),
+                        wh_page
+                    )
                 } else if it.is_we {
-                    format!("{}{}   ·   {}   ·   {} / {}   ·   U: Custom Preview", star, it.name, it.we_badge, ci + 1, count)
+                    format!(
+                        "{}{}   ·   {}   ·   {} / {}   ·   {}",
+                        star,
+                        it.name,
+                        it.we_badge,
+                        ci + 1,
+                        count,
+                        tr(cfg.language, "U: Custom Preview", "U: معاينة مخصصة")
+                    )
                 } else if it.resolution_label.is_empty() {
                     format!("{}{}   ·   {} / {}", star, it.name, ci + 1, count)
                 } else {
@@ -6011,7 +6134,7 @@ fn run_picker_loop(
                         .map(|s| s.to_string_lossy().into_owned())
                         .unwrap_or_else(|| folder.clone());
                     let lbl = if is_cur {
-                        format!("{} · {}  (active)", idx + 1, short)
+                        format!("{} · {}  ({})", idx + 1, short, tr(cfg.language, "active", "نشط"))
                     } else {
                         format!("{} · {}", idx + 1, short)
                     };
