@@ -1,3 +1,4 @@
+use crate::brand_icon::generate_brand_icon_rgba;
 use crate::config::{AppConfig, CardEdges, OriginKind, PickerStyle, TransitionKind};
 use crate::daemon::spawn_self;
 use crate::wallhaven::search_wallhaven;
@@ -7,6 +8,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 
 // Design tokens (calm dark surface, quiet borders, subtle accent, no glow)
 const COL_BG: egui::Color32 = egui::Color32::from_rgb(11, 12, 15);        // #0B0C0F
@@ -37,6 +39,7 @@ struct SettingsApp {
     tab: Tab,
     startup: bool,
     monitors: Vec<String>,
+    brand_tex: egui::TextureHandle,
     api_status: String,
     api_ok: Option<bool>,
     api_testing: bool,
@@ -52,10 +55,18 @@ pub fn run_settings_window() {
         .map(|(i, m)| format!("Monitor {} ({} × {})", i + 1, m.width(), m.height()))
         .collect();
 
+    let icon_rgba = generate_brand_icon_rgba(64);
+    let window_icon = Arc::new(egui::IconData {
+        rgba: icon_rgba.clone(),
+        width: 64,
+        height: 64,
+    });
+
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([880.0, 610.0])
             .with_min_inner_size([760.0, 520.0])
+            .with_icon(window_icon)
             .with_title("WallFlow — Settings"),
         ..Default::default()
     };
@@ -66,6 +77,12 @@ pub fn run_settings_window() {
         Box::new(move |cc| {
             configure_fonts(&cc.egui_ctx);
             apply_calm_theme(&cc.egui_ctx);
+            let brand_img = egui::ColorImage::from_rgba_unmultiplied([64, 64], &icon_rgba);
+            let brand_tex = cc.egui_ctx.load_texture(
+                "wallflow_brand_mark",
+                brand_img,
+                egui::TextureOptions::LINEAR,
+            );
             let baseline_cfg = cfg.clone();
             Ok(Box::new(SettingsApp {
                 cfg,
@@ -73,6 +90,7 @@ pub fn run_settings_window() {
                 tab: Tab::Library,
                 startup: is_startup_enabled(),
                 monitors,
+                brand_tex,
                 api_status: String::new(),
                 api_ok: None,
                 api_testing: false,
@@ -85,14 +103,43 @@ pub fn run_settings_window() {
 
 fn configure_fonts(ctx: &egui::Context) {
     let segoe_path = Path::new("C:\\Windows\\Fonts\\segoeui.ttf");
+    let semibold_path = Path::new("C:\\Windows\\Fonts\\seguisb.ttf");
+    let mut fonts = egui::FontDefinitions::default();
+    let mut loaded_any = false;
+
     if let Ok(bytes) = fs::read(segoe_path) {
-        let mut fonts = egui::FontDefinitions::default();
         fonts
             .font_data
             .insert("segoe_ui".into(), egui::FontData::from_owned(bytes));
         if let Some(prop) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
             prop.insert(0, "segoe_ui".into());
         }
+        loaded_any = true;
+    }
+
+    let mut sb_list = Vec::new();
+    if let Ok(bytes) = fs::read(semibold_path) {
+        fonts
+            .font_data
+            .insert("segoe_ui_semibold".into(), egui::FontData::from_owned(bytes));
+        sb_list.push("segoe_ui_semibold".into());
+        loaded_any = true;
+    }
+    if fonts.font_data.contains_key("segoe_ui") {
+        sb_list.push("segoe_ui".into());
+    }
+    if let Some(prop) = fonts.families.get(&egui::FontFamily::Proportional) {
+        for f in prop {
+            if !sb_list.contains(f) {
+                sb_list.push(f.clone());
+            }
+        }
+    }
+    fonts
+        .families
+        .insert(egui::FontFamily::Name("semibold".into()), sb_list);
+
+    if loaded_any {
         ctx.set_fonts(fonts);
     }
 }
@@ -181,17 +228,27 @@ impl eframe::App for SettingsApp {
             )
             .show(ctx, |ui| {
                 ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new("WallFlow")
-                        .strong()
-                        .size(19.0)
-                        .color(COL_TEXT),
-                );
-                ui.label(
-                    egui::RichText::new("Settings")
-                        .size(12.5)
-                        .color(COL_MUTED),
-                );
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 11.0;
+                    ui.add(
+                        egui::Image::new((self.brand_tex.id(), egui::vec2(34.0, 34.0)))
+                            .fit_to_exact_size(egui::vec2(34.0, 34.0)),
+                    );
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(
+                            egui::RichText::new("WallFlow")
+                                .family(egui::FontFamily::Name("semibold".into()))
+                                .size(21.0)
+                                .color(COL_TEXT),
+                        );
+                        ui.label(
+                            egui::RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                                .size(11.5)
+                                .color(COL_MUTED),
+                        );
+                    });
+                });
                 ui.add_space(18.0);
 
                 let nav_items = [
@@ -279,6 +336,13 @@ impl SettingsApp {
             .inner_margin(egui::Margin::same(18.0))
     }
 
+    fn show_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+        Self::card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            add_contents(ui);
+        });
+    }
+
     fn section_heading(ui: &mut egui::Ui, title: &str, subtitle: &str) {
         ui.label(
             egui::RichText::new(title)
@@ -347,7 +411,7 @@ impl SettingsApp {
         );
 
         // Local wallpapers folder
-        Self::card_frame().show(ui, |ui| {
+        Self::show_card(ui, |ui| {
             Self::card_label(ui, "Local folder");
             ui.horizontal(|ui| {
                 if Self::text_field(
@@ -373,7 +437,7 @@ impl SettingsApp {
         });
 
         // Wallhaven download folder
-        Self::card_frame().show(ui, |ui| {
+        Self::show_card(ui, |ui| {
             Self::card_label(ui, "Wallhaven download folder");
             ui.label(
                 egui::RichText::new("Downloaded Wallhaven wallpapers are saved to this folder.")
@@ -404,7 +468,7 @@ impl SettingsApp {
         });
 
         // Wallhaven API key, sorting & categories
-        Self::card_frame().show(ui, |ui| {
+        Self::show_card(ui, |ui| {
             Self::card_label(ui, "Wallhaven API key");
             ui.label(
                 egui::RichText::new("Optional. Public SFW search works without a key.")
@@ -554,7 +618,7 @@ impl SettingsApp {
         ui.add_space(8.0);
 
         // Effect
-        Self::card_frame().show(ui, |ui| {
+        Self::show_card(ui, |ui| {
             Self::card_label(ui, "Effect");
             ui.horizontal_wrapped(|ui| {
                 for &tr in TransitionKind::ALL {
@@ -567,7 +631,7 @@ impl SettingsApp {
         });
 
         // Speed (0.4 / 0.65 / 1.0 s)
-        Self::card_frame().show(ui, |ui| {
+        Self::show_card(ui, |ui| {
             Self::card_label(ui, "Speed");
             ui.horizontal(|ui| {
                 for (secs, label) in [
@@ -585,7 +649,7 @@ impl SettingsApp {
         });
 
         // Start point & monitor
-        Self::card_frame().show(ui, |ui| {
+        Self::show_card(ui, |ui| {
             Self::card_label(ui, "Start point");
             ui.horizontal_wrapped(|ui| {
                 for &o in OriginKind::ALL {
@@ -625,7 +689,7 @@ impl SettingsApp {
         );
 
         // Picker style, card edges & backdrop
-        Self::card_frame().show(ui, |ui| {
+        Self::show_card(ui, |ui| {
             Self::card_label(ui, "Picker layout");
             ui.horizontal(|ui| {
                 for &st in PickerStyle::ALL {
@@ -667,7 +731,7 @@ impl SettingsApp {
         });
 
         // Startup & auto-switch
-        Self::card_frame().show(ui, |ui| {
+        Self::show_card(ui, |ui| {
             Self::card_label(ui, "Startup & auto-switch");
             if ui
                 .checkbox(&mut self.startup, "Start silently in the tray with Windows")
@@ -708,7 +772,7 @@ impl SettingsApp {
         });
 
         // Day / Night folders
-        Self::card_frame().show(ui, |ui| {
+        Self::show_card(ui, |ui| {
             Self::card_label(ui, "Day and night folders");
             if ui
                 .checkbox(
@@ -758,7 +822,7 @@ impl SettingsApp {
         });
 
         // Cache & config
-        Self::card_frame().show(ui, |ui| {
+        Self::show_card(ui, |ui| {
             Self::card_label(ui, "Cache and files");
             ui.horizontal(|ui| {
                 if Self::action_button(ui, "Clear thumbnail cache", 180.0).clicked() {

@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod brand_icon;
 mod config;
 mod daemon;
 mod picker;
@@ -214,6 +215,15 @@ fn run_self_test(out_path: Option<&str>) {
         Ok(()) => lines.push("PICKER_LAYOUT_NO_OVERLAP=OK (12 res/DPI x 3 styles x 2 edge modes)".into()),
         Err(e) => {
             lines.push(format!("PICKER_LAYOUT_NO_OVERLAP=FAIL ({e})"));
+            ok = false;
+        }
+    }
+
+    // 13. Verify embedded Win32 .exe icon resource ID 1 loads cleanly from the binary.
+    match win_util::self_test_embedded_exe_icon() {
+        Ok((w, h)) => lines.push(format!("EXE_EMBEDDED_ICON=OK ({w}x{h})")),
+        Err(e) => {
+            lines.push(format!("EXE_EMBEDDED_ICON=FAIL ({e})"));
             ok = false;
         }
     }

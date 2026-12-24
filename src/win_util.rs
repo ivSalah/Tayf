@@ -956,3 +956,51 @@ pub fn load_or_build_cached_thumb(path: &Path, max_w: u32) -> Option<(RgbaImage,
 
     Some((img, accent))
 }
+
+/// Verifies that `wallflow.exe` contains the embedded Win32 icon resource (ID 1)
+/// matching the tray and window icon.
+pub fn self_test_embedded_exe_icon() -> Result<(i32, i32), String> {
+    use windows::Win32::Graphics::Gdi::{DeleteObject, GetObjectW, BITMAP};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DestroyIcon, GetIconInfo, LoadImageW, HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR,
+    };
+
+    unsafe {
+        let hinst = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))?;
+        let h = LoadImageW(
+            hinst,
+            PCWSTR(std::ptr::without_provenance::<u16>(1)),
+            IMAGE_ICON,
+            32,
+            32,
+            LR_DEFAULTCOLOR,
+        )
+        .map_err(|e| format!("LoadImageW(ID=1): {e}"))?;
+        if h.is_invalid() {
+            return Err("LoadImageW returned invalid HICON".into());
+        }
+        let hicon = HICON(h.0);
+        let mut ii = ICONINFO::default();
+        let ok = GetIconInfo(hicon, &mut ii).is_ok();
+        let mut bm = BITMAP::default();
+        if ok && !ii.hbmColor.is_invalid() {
+            let _ = GetObjectW(
+                ii.hbmColor,
+                std::mem::size_of::<BITMAP>() as i32,
+                Some(&mut bm as *mut _ as *mut _),
+            );
+        }
+        if !ii.hbmColor.is_invalid() {
+            let _ = DeleteObject(ii.hbmColor);
+        }
+        if !ii.hbmMask.is_invalid() {
+            let _ = DeleteObject(ii.hbmMask);
+        }
+        let _ = DestroyIcon(hicon);
+        if bm.bmWidth != 32 || bm.bmHeight != 32 {
+            return Err(format!("Unexpected embedded icon bitmap size {}x{}", bm.bmWidth, bm.bmHeight));
+        }
+        Ok((bm.bmWidth, bm.bmHeight))
+    }
+}

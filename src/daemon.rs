@@ -1,3 +1,4 @@
+use crate::brand_icon::generate_brand_icon_rgba;
 use crate::config::AppConfig;
 use crate::picker;
 use crate::shaders::get_shader_bytecodes;
@@ -340,6 +341,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
 unsafe fn create_brand_hicon() -> HICON {
     let w = 32i32;
     let h = 32i32;
+    let rgba = generate_brand_icon_rgba(32);
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -361,32 +363,11 @@ unsafe fn create_brand_hicon() -> HICON {
     };
     if !bits_ptr.is_null() {
         let pixels = std::slice::from_raw_parts_mut(bits_ptr as *mut u8, (w * h * 4) as usize);
-        for y in 0..h {
-            for x in 0..w {
-                let fx = (x as f32 - 15.5) / 14.5;
-                let fy = (y as f32 - 15.5) / 14.5;
-                // Squircle SDF
-                let d = (fx.abs().powf(3.2) + fy.abs().powf(3.2)).powf(1.0 / 3.2) - 1.0;
-                let alpha = ((-d * 10.0) + 0.5).clamp(0.0, 1.0);
-                // Gradient sky blue -> mauve
-                let t = ((x + y) as f32 / 64.0).clamp(0.0, 1.0);
-                let mut r = 137.0 + (203.0 - 137.0) * t;
-                let mut g = 180.0 + (166.0 - 180.0) * t;
-                let mut b = 250.0 + (247.0 - 250.0) * t;
-                // Smooth dark wave curve inside emblem
-                let wave_y = 16.0 - ((x as f32 - 16.0) * 0.25).sin() * 5.2;
-                let wave_dist = (y as f32 - wave_y).abs();
-                if wave_dist < 2.2 && x > 5 && x < 26 {
-                    r = 12.0;
-                    g = 14.0;
-                    b = 22.0;
-                }
-                let i = ((y * w + x) * 4) as usize;
-                pixels[i] = (b * alpha) as u8;
-                pixels[i + 1] = (g * alpha) as u8;
-                pixels[i + 2] = (r * alpha) as u8;
-                pixels[i + 3] = (255.0 * alpha) as u8;
-            }
+        for i in (0..rgba.len()).step_by(4) {
+            pixels[i] = rgba[i + 2];     // B
+            pixels[i + 1] = rgba[i + 1]; // G
+            pixels[i + 2] = rgba[i];     // R
+            pixels[i + 3] = rgba[i + 3]; // A
         }
     }
     let mask = CreateCompatibleBitmap(hdc, w, h);
