@@ -303,6 +303,14 @@ float cardSdf(float2 uv, float2 boxCenter, float2 boxHalf, float skewX, float ro
 float4 finishPixel(float4 cOld, float3 newRgb, float mask, float overlayOpacity)
 {
     float m = saturate(mask);
+    if (AlphaMaskOnly > 1.5)
+    {
+        // True Live Reveal Cutout (Wallpaper Engine): draws `cOld` and cuts it away to transparent
+        // as `m` goes 0 -> 1, revealing the live 16:9 Wallpaper Engine scene right underneath!
+        float a = saturate((1.0 - m) * overlayOpacity);
+        if (a <= 0.001) discard;
+        return float4(saturate(cOld.rgb) * a, a);
+    }
     if (AlphaMaskOnly > 0.5)
     {
         float a = saturate(m * overlayOpacity);
@@ -453,61 +461,81 @@ float4 PSMain(VSOut inp) : SV_Target
         }
     }
 
-    // ---- STANDALONE FULL-SCREEN MODES (e.g. Alt+Shift+W Random outside Picker) ----
+    // ---- STANDALONE FULL-SCREEN MODES (e.g. Alt+Shift+W Random & Wallpaper Engine True Live Reveal) ----
     if (mode == 0) // Circle
     {
         float2 d = (uv - Origin) * float2(Aspect, 1.0);
         float maxDist = length(float2(Aspect, 1.0)) + f * 2.0 + 0.08;
-        float r = p * maxDist;
+        float r = p * (maxDist + f) - f;
         float m = 1.0 - smoothstep(r - f, r + f, length(d));
-        return lerp(sampleOld(uv), sampleNew(uv), m);
+        float rim = exp(-pow((length(d) - r) / 0.012, 2.0)) * sin(p * 3.14159265) * 0.14;
+        float4 cOld = sampleOld(uv);
+        cOld.rgb += rim * (1.0 - m);
+        return finishPixel(cOld, sampleNew(uv).rgb + rim, m, k);
     }
     if (mode == 1) // Ripple
     {
         float2 delta = (uv - Origin) * float2(Aspect, 1.0);
         float dist = length(delta);
-        float r = p * (length(float2(Aspect, 1.0)) + f * 2.0 + 0.10);
+        float maxDist = length(float2(Aspect, 1.0)) + f * 2.0 + 0.12;
+        float r = p * (maxDist + f) - f;
         float edge = dist - r;
-        float band = exp(-(edge * edge) * (220.0 / k)) * sin(p * 3.14159265);
+        float env = sin(p * 3.14159265);
+        float ring1 = exp(-pow(edge / 0.036, 2.0)) * env;
+        float ring2 = exp(-pow((edge + 0.085) / 0.028, 2.0)) * env * 0.60;
+        float band = ring1 + ring2;
         float2 dir = dist > 0.0001 ? normalize(delta) : float2(0.0, 0.0);
-        float2 off = dir * band * (0.020 * k) / float2(Aspect, 1.0);
+        float2 off = dir * band * (0.042 * k) / float2(Aspect, 1.0);
         float m = 1.0 - smoothstep(r - f, r + f, dist);
-        float4 res = lerp(sampleOld(uv - off), sampleNew(uv + off), m);
-        res.rgb += band * 0.06 * k;
-        return float4(saturate(res.rgb), 1.0);
+        float4 cOld = sampleOld(uv - off);
+        float4 cNew = sampleNew(uv + off);
+        float3 caustic = float3(0.85, 0.93, 1.0) * (ring1 * 0.18 + ring2 * 0.10);
+        cOld.rgb += caustic;
+        return finishPixel(cOld, cNew.rgb + caustic, m, k);
     }
     if (mode == 2) // Wave
     {
-        float amp = 0.045 * k;
-        float wave = sin(uv.y * (8.5 + k * 2.0) + p * 8.0) * amp * sin(p * 3.14159265);
-        float pad = f + amp + 0.02;
+        float env = sin(p * 3.14159265);
+        float amp = 0.095 * k * env;
+        float wave = (sin(uv.y * 7.5 + p * 8.5) * 0.68 + sin(uv.y * 15.0 - p * 11.0) * 0.32) * amp;
+        float pad = f + 0.14;
         float edge = p * (1.0 + pad * 2.0) - pad + wave;
         float m = 1.0 - smoothstep(edge - f, edge + f, uv.x);
-        return lerp(sampleOld(uv), sampleNew(uv), m);
+        float crest = exp(-pow((uv.x - edge) / 0.028, 2.0)) * env * 0.20;
+        float4 cOld = sampleOld(uv);
+        cOld.rgb += float3(0.82, 0.92, 1.0) * crest;
+        return finishPixel(cOld, sampleNew(uv).rgb + float3(0.82, 0.92, 1.0) * crest, m, k);
     }
     if (mode == 3) // Diagonal
     {
-        float proj = uv.x * 0.72 + uv.y * 0.28;
-        float pad = f + 0.02;
+        float proj = uv.x * 0.68 + uv.y * 0.32;
+        float pad = f + 0.04;
         float edge = p * (1.0 + pad * 2.0) - pad;
         float m = 1.0 - smoothstep(edge - f, edge + f, proj);
-        float sheen = exp(-pow((proj - edge) / (f * 1.4), 2.0)) * sin(p * 3.14159265) * 0.07 * k;
-        float4 res = lerp(sampleOld(uv), sampleNew(uv), m);
-        res.rgb += sheen;
-        return float4(saturate(res.rgb), 1.0);
+        float sheen = exp(-pow((proj - edge) / 0.018, 2.0)) * sin(p * 3.14159265) * 0.24 * k;
+        float4 cOld = sampleOld(uv);
+        cOld.rgb += float3(0.92, 0.96, 1.0) * sheen;
+        return finishPixel(cOld, sampleNew(uv).rgb + float3(0.92, 0.96, 1.0) * sheen, m, k);
     }
     if (mode == 4) // Zoom
     {
-        float zNew = lerp(1.0 + 0.05 * k, 1.0, p);
-        float zOld = lerp(1.0, 1.0 - 0.03 * k, p);
-        return lerp(sampleOld((uv - 0.5) / zOld + 0.5), sampleNew((uv - 0.5) / zNew + 0.5), p);
+        float zNew = lerp(1.0 + 0.12 * k, 1.0, p);
+        float zOld = lerp(1.0, 1.0 - 0.08 * k, p);
+        return finishPixel(sampleOld((uv - 0.5) / zOld + 0.5), sampleNew((uv - 0.5) / zNew + 0.5).rgb, p, k);
     }
-    if (mode == 6) // Expand standalone fallback
+    if (mode == 6) // Expand standalone / WE live reveal
     {
-        float2 halfBox = lerp(float2(0.14, 0.28), float2(0.50, 0.50), p);
+        float aa = max(0.002, f * 0.16);
+        if (AlphaMaskOnly > 1.5)
+        {
+            float2 halfCut = lerp(float2(-aa, -aa), float2(0.52, 0.52), p);
+            float2 dCut = abs(uv - 0.5) - halfCut;
+            float maskCut = (p <= 0.001) ? 0.0 : (1.0 - smoothstep(-aa, aa, max(dCut.x, dCut.y)));
+            return finishPixel(sampleOld(uv), float3(0.0, 0.0, 0.0), maskCut, k);
+        }
+        float2 halfBox = lerp(float2(0.08, 0.14), float2(0.52, 0.52), p);
         float2 d = abs(uv - 0.5) - halfBox;
         float dist = max(d.x, d.y);
-        float aa = max(0.002, f * 0.12);
         float mask = 1.0 - smoothstep(-aa, aa, dist);
         float2 localUv = saturate((uv - (0.5 - halfBox)) / max(halfBox * 2.0, float2(0.001, 0.001)));
         float boxAspect = (halfBox.x * Aspect) / max(halfBox.y, 0.001);
@@ -516,23 +544,32 @@ float4 PSMain(VSOut inp) : SV_Target
             ? float2(boxAspect / max(imgAspect, 0.001), 1.0)
             : float2(1.0, imgAspect / max(boxAspect, 0.001));
         float4 cNew = newTex.Sample(linSampler, saturate((localUv - 0.5) * cropScale + 0.5));
-        float4 cOld = sampleOld(uv);
-        return lerp(cOld, cNew, mask);
+        return finishPixel(sampleOld(uv), cNew.rgb, mask, k);
     }
     // 5: Burn
     {
-        float n = fbm(uv * float2(Aspect * 4.5, 4.5));
+        float n = fbm(uv * float2(Aspect * 4.8, 4.8) + float2(p * 0.5, -p * 0.35));
         float radial = length((uv - Origin) * float2(Aspect, 1.0)) / length(float2(Aspect, 1.0));
-        float field = lerp(radial, n, 0.52);
-        float threshold = p * 1.32 - 0.16;
-        float burned = 1.0 - smoothstep(threshold - 0.05, threshold + 0.05, field);
-        float charEdge = exp(-pow((field - threshold) / (0.048 * k), 2.0)) * sin(p * 3.14159265);
-        float hotCore = exp(-pow((field - threshold + 0.015) / (0.020 * k), 2.0)) * sin(p * 3.14159265);
+        float field = lerp(radial, n, 0.48);
+        float threshold = p * 1.36 - 0.15;
+        float diff = field - threshold;
+        float burned = 1.0 - smoothstep(-0.045, 0.045, diff);
+        float env = sin(p * 3.14159265);
+        float charEdge = exp(-pow(diff / 0.050, 2.0)) * env;
+        float hotCore = exp(-pow((diff + 0.014) / 0.020, 2.0)) * env;
         float4 cOld = sampleOld(uv);
-        cOld.rgb *= (1.0 - charEdge * 0.70);
+        cOld.rgb *= (1.0 - charEdge * 0.76);
+        float3 emberRgb = float3(1.0, 0.34, 0.04) * charEdge * 1.40 + float3(1.0, 0.94, 0.58) * hotCore * 1.30;
+        if (AlphaMaskOnly > 1.5)
+        {
+            float remain = 1.0 - burned;
+            float a = saturate(max(remain, charEdge * 0.92 + hotCore));
+            float3 col = lerp(emberRgb, cOld.rgb + emberRgb * 0.72, remain);
+            if (a <= 0.001) discard;
+            return float4(saturate(col) * a, a);
+        }
         float4 res = lerp(cOld, sampleNew(uv), burned);
-        res.rgb += float3(1.0, 0.36, 0.05) * charEdge * 1.25 * k;
-        res.rgb += float3(1.0, 0.92, 0.55) * hotCore * 1.15 * k;
+        res.rgb += emberRgb;
         return float4(saturate(res.rgb), 1.0);
     }
 }

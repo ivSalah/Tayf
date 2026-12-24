@@ -240,14 +240,28 @@ fn resolve_preview_in_dir(
             return Some(cp);
         }
     }
-    if let Some(pf) = preview_field {
-        let trimmed = pf.trim();
-        if !trimmed.is_empty() && !trimmed.contains("..") {
-            let cand = dir.join(trimmed);
-            if cand.is_file() {
-                return Some(cand);
+    let field_cand = preview_field
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains(".."))
+        .map(|s| dir.join(s))
+        .filter(|p| p.is_file());
+    // If project.json points to a tiny animated preview.gif, prefer a static preview.jpg/png/webp
+    // if one exists right alongside it; otherwise fall back cleanly to the GIF (alpha-composited).
+    if let Some(ref p) = field_cand {
+        let is_gif = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gif"));
+        if !is_gif {
+            return Some(p.clone());
+        }
+        for static_name in ["preview.jpg", "preview.png", "preview.jpeg", "preview.webp"] {
+            let alt = dir.join(static_name);
+            if alt.is_file() {
+                return Some(alt);
             }
         }
+        return Some(p.clone());
     }
     for name in ["preview.jpg", "preview.png", "preview.jpeg", "preview.webp", "preview.gif"] {
         let cand = dir.join(name);

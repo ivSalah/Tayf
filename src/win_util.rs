@@ -723,6 +723,19 @@ unsafe fn decode_wic_source(
     let stride = w * 4;
     let mut pixels = vec![0u8; (stride * h) as usize];
     converter.CopyPixels(std::ptr::null(), stride, &mut pixels).ok()?;
+    // Composite any transparent pixels (e.g., Wallpaper Engine preview.gif / transparent PNGs)
+    // cleanly onto dark obsidian (#14161B) so cards never show corrupted/black alpha fringes.
+    for px in pixels.as_chunks_mut::<4>().0 {
+        let a = px[3];
+        if a < 255 {
+            let af = u32::from(a);
+            let inv = 255 - af;
+            px[0] = ((u32::from(px[0]) * af + 20 * inv) / 255) as u8;
+            px[1] = ((u32::from(px[1]) * af + 22 * inv) / 255) as u8;
+            px[2] = ((u32::from(px[2]) * af + 27 * inv) / 255) as u8;
+            px[3] = 255;
+        }
+    }
     Some(RgbaImage { width: w, height: h, orig_width, orig_height, pixels })
 }
 

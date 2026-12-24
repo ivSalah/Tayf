@@ -9,16 +9,15 @@ use crate::shaders::get_shader_bytecodes;
 use crate::transition::{
     cancel_active_transition, create_d3d11_device, create_texture_srv, park_warm_d3d11,
     release_warm_d3d11_now, spawn_expand_desktop_handoff, spawn_random_transition_async,
-    spawn_transition_fast_async, take_or_create_d3d11, uv_scale_uniform_to_fill, CardOriginSpec,
-    ExpandHandoffRequest, PredecodedTransition, TransitionCB,
+    spawn_transition_fast_async, spawn_we_live_reveal_async, take_or_create_d3d11,
+    uv_scale_uniform_to_fill, CardOriginSpec, ExpandHandoffRequest, PredecodedTransition,
+    TransitionCB,
 };
 use crate::wallhaven::{
     download_bytes, download_preview_bytes, download_to_folder_with_progress,
     find_existing_download, search_wallhaven, WallhavenEntry,
 };
-use crate::wallpaper_engine::{
-    apply_wallpaper_engine, scan_wallpaper_engine, WeEntry,
-};
+use crate::wallpaper_engine::{scan_wallpaper_engine, WeEntry};
 use crate::win_util::{
     blur_wallpaper_for_backdrop, current_memory_mb, decode_image_bytes_wic, decode_image_file_wic,
     enum_monitors, extract_vibrant_accent, get_desktop_wallpaper_position,
@@ -4099,8 +4098,8 @@ fn run_picker_loop(
 
             if let Some(WeApplyReq {
                 project_json: proj_json,
-                preview: preview_opt,
-                item_idx: clicked_item_idx,
+                preview: _preview_opt,
+                item_idx: _clicked_item_idx,
                 mon_override,
             }) = trigger_apply_we {
                 let exe_opt = we_exe_detected
@@ -4108,95 +4107,22 @@ fn run_picker_loop(
                     .or_else(|| crate::wallpaper_engine::find_wallpaper_engine_exe(&cfg.we_exe_path));
                 if let Some(exe) = exe_opt {
                     play_ui_sound(cfg.ui_sounds, UiSound::Apply);
-                    let effective_target = mon_override.unwrap_or(cfg.target_monitor);
-                    let we_mon = if effective_target >= 0 {
-                        Some(effective_target)
-                    } else {
-                        None
-                    };
-                    let proj_bg = proj_json.clone();
-                    std::thread::spawn(move || {
-                        let _ = apply_wallpaper_engine(&exe, &proj_bg, we_mon);
-                    });
-
-                    let unified_here = preview_opt.is_some()
-                        && (effective_target < 0 || Some(effective_target as usize) == active_mon_idx);
-                    if let (true, Some(prev_path)) = (unified_here, preview_opt) {
-                        let chosen_slot = clicked_item_idx
-                            .and_then(|idx| drawn_slots.iter().find(|s| s.item_idx == idx))
-                            .or_else(|| drawn_slots.iter().find(|s| s.rel_step == 0));
-                        let start_pose = chosen_slot.map(|s| s.pose).unwrap_or_else(|| {
-                            compute_style_pose(cfg.picker_style, cfg.card_edges, 0.0, cx, cy, wf, stage_avail_h, dpi, radius_card)
-                        });
-                        let chosen_idx = chosen_slot.map(|s| s.item_idx).or(clicked_item_idx);
-                        let resolved_tr = if cfg.transition == TransitionKind::Random {
-                            use rand::Rng;
-                            let mut rng = rand::thread_rng();
-                            TransitionKind::CONCRETE[rng.gen_range(0..TransitionKind::CONCRETE.len())]
-                        } else {
-                            cfg.transition
-                        };
-                        let keep_hero_in_sides = !matches!(resolved_tr, TransitionKind::Expand | TransitionKind::Zoom);
-                        let side_snapshots: Vec<(usize, CardPose, f32)> = drawn_slots
-                            .iter()
-                            .filter(|s| keep_hero_in_sides || Some(s.item_idx) != chosen_idx)
-                            .map(|s| (s.item_idx, s.pose, s.offset))
-                            .collect();
-                        let tr_dur = if cfg.reduce_motion {
-                            REDUCE_MOTION_DURATION_SECS
-                        } else if resolved_tr == TransitionKind::Expand {
-                            EXPAND_DURATION_SECS
-                        } else {
-                            cfg.duration_secs.clamp(0.25, 2.0)
-                        };
-                        let card_origin = CardOriginSpec {
-                            center_uv: [
-                                sub_origin_uv[0] + (start_pose.x / wf) * sub_size_uv[0],
-                                sub_origin_uv[1] + (start_pose.y / hf) * sub_size_uv[1],
-                            ],
-                            half_uv: [
-                                (start_pose.w * start_pose.scale * 0.5) / mon_w_f,
-                                (start_pose.h * start_pose.scale * 0.5) / mon_h_f,
-                            ],
-                            skew_x: start_pose.skew_x,
-                            rot_rad: start_pose.rot.to_radians(),
-                            rad_uv: start_pose.corner_rad / mon_h_f,
-                        };
-                        expand_state = Some(ExpandState {
-                            phase: if cfg.reduce_motion { ExpandPhase::WaitDesktop } else { ExpandPhase::Growing },
-                            item_idx: chosen_idx,
-                            path: prev_path,
-                            target_monitor_override: mon_override,
-                            transition: resolved_tr,
-                            duration_secs: tr_dur,
-                            card_origin,
-                            start_pose,
-                            started_at: Instant::now(),
-                            progress_t: if cfg.reduce_motion { 1.0 } else { 0.0 },
-                            reverse_spring: Spring1D::new(0.0, OMEGA_OPEN),
-                            wait_started: if cfg.reduce_motion { Some(Instant::now()) } else { None },
-                            soft_return_start: None,
-                            full_srv: None,
-                            full_img_arc: None,
-                            handoff_spawned: false,
-                            reveal_new: Arc::new(AtomicBool::new(cfg.reduce_motion)),
-                            desktop_ready: None,
-                            side_snapshots,
-                            we_live_reveal_ms: Some(cfg.we_reveal_delay_ms),
-                        });
-                    } else {
-                        dismiss_spring.pos = cur_vis_alpha.clamp(0.05, 1.0);
-                        dismiss_spring.vel = 0.0;
-                        dismiss_spring.set_target(0.0);
-                        request_close(
-                            PendingClose::Dismiss,
-                            &mut closing_since,
-                            &mut close_start_alpha,
-                            cur_vis_alpha,
-                            &mut pending_close,
-                            &mut last_predecoded_path,
-                        );
-                    }
+                    // Launch True Live Reveal (cuts away the real static desktop wallpaper via GPU
+                    // shader to reveal the LIVE 16:9 Wallpaper Engine scene — NEVER stretches 1:1
+                    // square preview.jpg across the screen!).
+                    let pre_old = predecoded_old_slot.lock().ok().and_then(|mut g| g.take());
+                    spawn_we_live_reveal_async(cfg.clone(), exe, proj_json, mon_override, pre_old);
+                    dismiss_spring.pos = cur_vis_alpha.clamp(0.05, 1.0);
+                    dismiss_spring.vel = 0.0;
+                    dismiss_spring.set_target(0.0);
+                    request_close(
+                        PendingClose::Dismiss,
+                        &mut closing_since,
+                        &mut close_start_alpha,
+                        cur_vis_alpha,
+                        &mut pending_close,
+                        &mut last_predecoded_path,
+                    );
                 } else {
                     toast_text = "Wallpaper Engine not found (check Settings)".into();
                     toast_until = Instant::now() + Duration::from_millis(1600);

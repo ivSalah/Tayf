@@ -31,8 +31,12 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT,
     D3D11_USAGE_IMMUTABLE, D3D11_USAGE_STAGING, D3D11_VIEWPORT,
 };
+use windows::Win32::Graphics::DirectComposition::{
+    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+};
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISwapChain1, DXGI_ERROR_DEVICE_REMOVED,
@@ -49,8 +53,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, PeekMessageW, RegisterClassW, SetWindowPos, ShowWindow, TranslateMessage,
     GWL_STYLE, GW_HWNDNEXT, HWND_BOTTOM, IDC_ARROW, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WINDOWPOS, WM_WINDOWPOSCHANGING, WNDCLASSW,
-    WS_CHILD, WS_CLIPSIBLINGS, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-    WS_POPUP,
+    WS_CHILD, WS_CLIPSIBLINGS, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const TRANSITION_MUTEX_NAME: &str = "Local\\WallFlow_TransitionRunning_v1";
@@ -384,6 +388,34 @@ pub struct TransitionCB {
 }
 
 impl TransitionCB {
+    pub fn fullscreen_cutout(
+        progress: f32,
+        mode: f32,
+        aspect: f32,
+        origin: [f32; 2],
+        old_uv_scale: [f32; 2],
+    ) -> Self {
+        Self {
+            progress,
+            mode,
+            aspect,
+            feather: FIXED_FEATHER,
+            origin,
+            old_uv_scale,
+            new_uv_scale: [1.0, 1.0],
+            intensity: FIXED_INTENSITY,
+            has_card: 0.0,
+            card_center_uv: [0.5, 0.5],
+            card_half_uv: [0.5, 0.5],
+            card_skew_x: 0.0,
+            card_rot_rad: 0.0,
+            card_rad_uv: 0.0,
+            alpha_mask_only: 2.0, // True Live Reveal Cutout: cuts `oldTex` to transparent (alpha 1 -> 0)
+            sub_rect_origin_uv: [0.0, 0.0],
+            sub_rect_size_uv: [1.0, 1.0],
+        }
+    }
+
     pub fn fullscreen(
         progress: f32,
         mode: f32,
@@ -2372,4 +2404,633 @@ pub fn bench_click_to_first_frame(cfg: &AppConfig) -> Result<(f64, f64, String),
     before_runs.sort_by(|a, b| a.total_cmp(b));
     after_runs.sort_by(|a, b| a.total_cmp(b));
     Ok((before_runs[1], after_runs[1], img_desc))
+}
+
+/// True Live Reveal for Wallpaper Engine:
+/// Never stretches a 1:1 square `preview.jpg` across a 16:9 monitor!
+/// - If Wallpaper Engine is ALREADY running (switching WE A -> WE B): invokes `openWallpaper`
+///   directly so Wallpaper Engine performs its own native live crossfade between running scenes.
+/// - If switching from a static wallpaper -> WE (cold-start from 0 MB):
+///   1. Locks the exact current static desktop wallpaper (`oldTex`) onto a premultiplied-alpha
+///      DirectComposition overlay behind desktop icons & behind the transparent taskbar.
+///   2. Spawns `wallpaper64.exe -control openWallpaper` hidden behind that overlay.
+///   3. Waits cleanly for Wallpaper Engine's live window to appear + settle (100% preemptible).
+///   4. Runs your chosen GPU HLSL shader (`Circle`, `Ripple`, `Wave`, `Diagonal`, `Burn`, `Zoom`,
+///      `Expand`) with `AlphaMaskOnly = 2.0` to cut away `oldTex` (`alpha: 1 -> 0`) and reveal the
+///      REAL, live, moving 16:9 Wallpaper Engine scene right underneath!
+pub fn spawn_we_live_reveal_async(
+    cfg: AppConfig,
+    we_exe: PathBuf,
+    project_json: PathBuf,
+    mon_override: Option<i32>,
+    predecoded_old: Option<Vec<(RECT, Arc<RgbaImage>)>>,
+) {
+    let my_gen = cancel_active_transition();
+    let handle = std::thread::spawn(move || {
+        if TRANSITION_CANCEL_GEN.load(Ordering::Acquire) != my_gen {
+            return;
+        }
+        let _com = crate::win_util::ComGuard::new();
+        let effective_target = mon_override.unwrap_or(cfg.target_monitor);
+        let we_mon = if effective_target >= 0 {
+            Some(effective_target)
+        } else {
+            None
+        };
+
+        // Case A: Wallpaper Engine is already running (WE -> WE switch). Let WE live-crossfade
+        // cleanly without flashing a stale static wallpaper over the active live scene!
+        if crate::wallpaper_engine::is_wallpaper_engine_running() {
+            let _ = crate::wallpaper_engine::apply_wallpaper_engine(&we_exe, &project_json, we_mon);
+            return;
+        }
+
+        // Case B: Static wallpaper -> Wallpaper Engine (True Live Reveal via DirectComposition cutout).
+        let Some(_guard) = TransitionGuard::acquire_preempting_for_gen(my_gen) else {
+            let _ = crate::wallpaper_engine::apply_wallpaper_engine(&we_exe, &project_json, we_mon);
+            return;
+        };
+        run_we_live_reveal_inner(&cfg, &we_exe, &project_json, effective_target, we_mon, predecoded_old, my_gen);
+    });
+    store_active_transition_handle(handle);
+}
+
+struct LiveRevealOverlay {
+    width: u32,
+    height: u32,
+    hwnd: HWND,
+    is_workerw_child: bool,
+    swap: IDXGISwapChain1,
+    rtv: ID3D11RenderTargetView,
+    _dcomp_target: IDCompositionTarget,
+    _dcomp_visual: IDCompositionVisual,
+    old_srv: ID3D11ShaderResourceView,
+    old_uv_scale: [f32; 2],
+    origin: [f32; 2],
+}
+
+fn run_we_live_reveal_inner(
+    cfg: &AppConfig,
+    we_exe: &Path,
+    project_json: &Path,
+    effective_target: i32,
+    we_mon: Option<i32>,
+    predecoded_old: Option<Vec<(RECT, Arc<RgbaImage>)>>,
+    my_gen: u64,
+) {
+    let is_canceled = || TRANSITION_CANCEL_GEN.load(Ordering::Acquire) != my_gen;
+    let all_monitors = enum_monitors();
+    if all_monitors.is_empty() {
+        let _ = crate::wallpaper_engine::apply_wallpaper_engine(we_exe, project_json, we_mon);
+        return;
+    }
+    let targets: Vec<MonitorRect> =
+        if effective_target >= 0 && (effective_target as usize) < all_monitors.len() {
+            vec![all_monitors[effective_target as usize]]
+        } else {
+            all_monitors.clone()
+        };
+    let max_w = targets
+        .iter()
+        .map(|m| m.width() as u32)
+        .max()
+        .unwrap_or(1920)
+        .clamp(1280, 3840);
+    let cursor = cursor_pos();
+
+    let Some((dev, ctx, factory)) = create_d3d11_device() else {
+        let _ = crate::wallpaper_engine::apply_wallpaper_engine(we_exe, project_json, we_mon);
+        return;
+    };
+    let Ok(shaders) = get_shader_bytecodes() else {
+        let _ = crate::wallpaper_engine::apply_wallpaper_engine(we_exe, project_json, we_mon);
+        return;
+    };
+
+    unsafe {
+        let Ok(dxgi_dev) = dev.cast::<IDXGIDevice>() else {
+            let _ = crate::wallpaper_engine::apply_wallpaper_engine(we_exe, project_json, we_mon);
+            return;
+        };
+        let Ok(dcomp): Result<IDCompositionDevice, _> = DCompositionCreateDevice(&dxgi_dev) else {
+            let _ = crate::wallpaper_engine::apply_wallpaper_engine(we_exe, project_json, we_mon);
+            return;
+        };
+
+        let mut vs: Option<ID3D11VertexShader> = None;
+        let mut ps: Option<ID3D11PixelShader> = None;
+        if dev.CreateVertexShader(&shaders.trans_vs, None, Some(&mut vs)).is_err()
+            || dev.CreatePixelShader(&shaders.trans_ps, None, Some(&mut ps)).is_err()
+        {
+            let _ = crate::wallpaper_engine::apply_wallpaper_engine(we_exe, project_json, we_mon);
+            return;
+        }
+        let (vs, ps) = (vs.unwrap(), ps.unwrap());
+
+        let samp_desc = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            ..Default::default()
+        };
+        let mut sampler: Option<ID3D11SamplerState> = None;
+        let cb_desc = D3D11_BUFFER_DESC {
+            ByteWidth: std::mem::size_of::<TransitionCB>() as u32,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            ..Default::default()
+        };
+        let mut cb: Option<ID3D11Buffer> = None;
+        if dev.CreateSamplerState(&samp_desc, Some(&mut sampler)).is_err()
+            || dev.CreateBuffer(&cb_desc, None, Some(&mut cb)).is_err()
+        {
+            let _ = crate::wallpaper_engine::apply_wallpaper_engine(we_exe, project_json, we_mon);
+            return;
+        }
+        let (sampler, cb) = (sampler.unwrap(), cb.unwrap());
+
+        let dummy_img = RgbaImage {
+            width: 1,
+            height: 1,
+            orig_width: 1,
+            orig_height: 1,
+            pixels: vec![0, 0, 0, 0],
+        };
+        let Some(dummy_srv) = create_texture_srv(&dev, &dummy_img) else {
+            let _ = crate::wallpaper_engine::apply_wallpaper_engine(we_exe, project_json, we_mon);
+            return;
+        };
+
+        let cls_name = to_wide_null("WallFlowRustLiveRevealOverlay");
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let arrow = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(overlay_wndproc),
+            hInstance: hinst.into(),
+            hCursor: arrow,
+            lpszClassName: PCWSTR(cls_name.as_ptr()),
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+
+        let desktop_host = find_desktop_host();
+        let host_parent = desktop_host.map(|h| match h {
+            DesktopHost::ProgmanRaised { progman, .. } => progman,
+            DesktopHost::ClassicWorkerW { workerw } => workerw,
+        });
+        let initial_workerws = match desktop_host {
+            Some(DesktopHost::ProgmanRaised { progman, .. }) => progman_workerw_children(progman),
+            _ => Vec::new(),
+        };
+
+        let mut rng = rand::thread_rng();
+        let resolved = if cfg.transition == TransitionKind::Random {
+            TransitionKind::CONCRETE[rng.gen_range(0..TransitionKind::CONCRETE.len())]
+        } else {
+            cfg.transition
+        };
+        let rand_corner = rng.gen_range(0..4);
+
+        let mut overlays: Vec<LiveRevealOverlay> = Vec::with_capacity(targets.len());
+        for mon in &targets {
+            if is_canceled() {
+                break;
+            }
+            let pre_old_ref = predecoded_old.as_ref().and_then(|list| {
+                list.iter()
+                    .find(|(r, _)| r.left == mon.bounds.left && r.top == mon.bounds.top)
+                    .map(|(_, img)| img.as_ref())
+            });
+            let fallback_old = if pre_old_ref.is_none() {
+                get_wallpaper_for_monitor(mon.bounds)
+                    .and_then(|p| decode_image_file_wic(&p, max_w))
+            } else {
+                None
+            };
+            let Some(oi) = pre_old_ref.or(fallback_old.as_ref()) else {
+                continue;
+            };
+            let Some(old_srv) = create_texture_srv(&dev, oi) else {
+                continue;
+            };
+
+            let try_create_dcomp = |hwnd: HWND, ow: u32, oh: u32| -> Option<(
+                IDXGISwapChain1,
+                ID3D11RenderTargetView,
+                IDCompositionTarget,
+                IDCompositionVisual,
+            )> {
+                let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+                    Width: ow,
+                    Height: oh,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                    BufferCount: 2,
+                    Scaling: DXGI_SCALING_STRETCH,
+                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                    AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                    ..Default::default()
+                };
+                let swap = factory.CreateSwapChainForComposition(&dev, &sc_desc, None).ok()?;
+                let back: ID3D11Texture2D = swap.GetBuffer(0).ok()?;
+                let mut rtv: Option<ID3D11RenderTargetView> = None;
+                dev.CreateRenderTargetView(&back, None, Some(&mut rtv)).ok()?;
+                let rtv = rtv?;
+                let target = dcomp.CreateTargetForHwnd(hwnd, true).ok()?;
+                let visual = dcomp.CreateVisual().ok()?;
+                visual.SetContent(&swap).ok()?;
+                target.SetRoot(&visual).ok()?;
+                Some((swap, rtv, target, visual))
+            };
+
+            struct BuiltDComp {
+                hwnd: HWND,
+                ow: u32,
+                oh: u32,
+                is_child: bool,
+                swap: IDXGISwapChain1,
+                rtv: ID3D11RenderTargetView,
+                target: IDCompositionTarget,
+                visual: IDCompositionVisual,
+            }
+            let mut built: Option<BuiltDComp> = None;
+            if let Some(host) = host_parent {
+                let host_dpi = GetWindowDpiAwarenessContext(host);
+                let prev_dpi = if !host_dpi.0.is_null() {
+                    Some(SetThreadDpiAwarenessContext(host_dpi))
+                } else {
+                    None
+                };
+                let mut pt = POINT { x: mon.bounds.left, y: mon.bounds.top };
+                let _ = ScreenToClient(host, &mut pt);
+                let mw = mon.width().max(1) as u32;
+                let mh = mon.height().max(1) as u32;
+                let created = CreateWindowExW(
+                    WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+                    PCWSTR(cls_name.as_ptr()),
+                    PCWSTR::null(),
+                    WS_CHILD | WS_CLIPSIBLINGS | WS_DISABLED,
+                    pt.x,
+                    pt.y,
+                    mw as i32,
+                    mh as i32,
+                    host,
+                    None,
+                    hinst,
+                    None,
+                );
+                if let Some(pd) = prev_dpi {
+                    let _ = SetThreadDpiAwarenessContext(pd);
+                }
+                if let Ok(h) = created {
+                    if let Some((swap, rtv, target, visual)) = try_create_dcomp(h, mw, mh) {
+                        built = Some(BuiltDComp { hwnd: h, ow: mw, oh: mh, is_child: true, swap, rtv, target, visual });
+                    } else {
+                        let _ = DestroyWindow(h);
+                    }
+                }
+            }
+            if built.is_none() {
+                let safe = mon.work;
+                let sw = (safe.right - safe.left).max(1) as u32;
+                let sh = (safe.bottom - safe.top).max(1) as u32;
+                if let Ok(h) = CreateWindowExW(
+                    WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+                    PCWSTR(cls_name.as_ptr()),
+                    PCWSTR::null(),
+                    WS_POPUP,
+                    safe.left,
+                    safe.top,
+                    sw as i32,
+                    sh as i32,
+                    None,
+                    None,
+                    hinst,
+                    None,
+                ) {
+                    if let Some((swap, rtv, target, visual)) = try_create_dcomp(h, sw, sh) {
+                        built = Some(BuiltDComp { hwnd: h, ow: sw, oh: sh, is_child: false, swap, rtv, target, visual });
+                    } else {
+                        let _ = DestroyWindow(h);
+                    }
+                }
+            }
+            let Some(BuiltDComp { hwnd, ow, oh, is_child, swap, rtv, target: dcomp_target, visual: dcomp_visual }) = built else {
+                continue;
+            };
+            let old_uv = uv_scale_uniform_to_fill(ow, oh, oi.width, oi.height);
+            let origin = resolve_origin(cfg.origin, cursor, mon.bounds, rand_corner);
+            overlays.push(LiveRevealOverlay {
+                width: ow,
+                height: oh,
+                hwnd,
+                is_workerw_child: is_child,
+                swap,
+                rtv,
+                _dcomp_target: dcomp_target,
+                _dcomp_visual: dcomp_visual,
+                old_srv,
+                old_uv_scale: old_uv,
+                origin,
+            });
+        }
+
+        if overlays.is_empty() || is_canceled() {
+            for ov in overlays {
+                let _ = DestroyWindow(ov.hwnd);
+            }
+            if !is_canceled() {
+                let _ = crate::wallpaper_engine::apply_wallpaper_engine(we_exe, project_json, we_mon);
+            }
+            return;
+        }
+
+        let _ = dcomp.Commit();
+        let mode_f = if cfg.reduce_motion {
+            7.0
+        } else {
+            (resolved as u32) as f32
+        };
+
+        let draw_all = |progress: f32, vsync: bool| -> bool {
+            let clear = [0.0f32, 0.0, 0.0, 0.0];
+            for (i, ov) in overlays.iter().enumerate() {
+                let vp = D3D11_VIEWPORT {
+                    TopLeftX: 0.0,
+                    TopLeftY: 0.0,
+                    Width: ov.width as f32,
+                    Height: ov.height as f32,
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
+                };
+                ctx.RSSetViewports(Some(&[vp]));
+                ctx.OMSetRenderTargets(Some(&[Some(ov.rtv.clone())]), None);
+                ctx.ClearRenderTargetView(&ov.rtv, &clear);
+                ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                ctx.VSSetShader(&vs, None);
+                ctx.PSSetShader(&ps, None);
+                ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
+                ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
+                let data = TransitionCB::fullscreen_cutout(
+                    progress,
+                    mode_f,
+                    ov.width as f32 / ov.height.max(1) as f32,
+                    ov.origin,
+                    ov.old_uv_scale,
+                );
+                ctx.UpdateSubresource(&cb, 0, None, &data as *const _ as *const _, 0, 0);
+                ctx.PSSetShaderResources(0, Some(&[Some(ov.old_srv.clone()), Some(dummy_srv.clone())]));
+                ctx.Draw(3, 0);
+                let sync = if vsync && i == 0 { 1 } else { 0 };
+                let hr = ov.swap.Present(sync, DXGI_PRESENT(0));
+                if hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET {
+                    return false;
+                }
+            }
+            true
+        };
+
+        let pin_behind_defview = |force: bool| {
+            if let Some(DesktopHost::ProgmanRaised { defview, .. }) = desktop_host {
+                let first_after = GetWindow(defview, GW_HWNDNEXT).unwrap_or_default();
+                let already_front = overlays.iter().any(|ov| ov.hwnd == first_after);
+                if force || !already_front {
+                    let mut after = defview;
+                    for ov in &overlays {
+                        if ov.is_workerw_child {
+                            let _ = SetWindowPos(
+                                ov.hwnd,
+                                after,
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                            );
+                            after = ov.hwnd;
+                        }
+                    }
+                }
+            }
+        };
+
+        // Present Frame 0 (100% opaque current static wallpaper) BEFORE showing -> zero flash!
+        draw_all(0.0, false);
+        for ov in &overlays {
+            let _ = ShowWindow(ov.hwnd, SW_SHOWNOACTIVATE);
+            if !ov.is_workerw_child {
+                let _ = SetWindowPos(
+                    ov.hwnd,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+        }
+        pin_behind_defview(true);
+        let _ = DwmFlush();
+
+        // Now launch Wallpaper Engine HIDDEN behind our opaque `oldTex` overlay!
+        let _ = crate::wallpaper_engine::apply_wallpaper_engine(we_exe, project_json, we_mon);
+
+        // Wait cleanly for Wallpaper Engine to spawn its live WorkerW / render window + settle beat,
+        // keeping our `oldTex` overlay pinned behind icons so the cold boot is 100% invisible!
+        let mut msg = MSG::default();
+        let boot_start = Instant::now();
+        let settle_ms = u64::from(cfg.we_reveal_delay_ms.clamp(180, 900));
+        let mut we_window_seen_at: Option<Instant> = None;
+        while !is_canceled() && boot_start.elapsed() < Duration::from_millis(1600) {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            pin_behind_defview(false);
+            if we_window_seen_at.is_none() {
+                let saw_new_workerw = match desktop_host {
+                    Some(DesktopHost::ProgmanRaised { progman, .. }) => progman_workerw_children(progman)
+                        .iter()
+                        .any(|w| !initial_workerws.contains(w) && !overlays.iter().any(|ov| ov.hwnd == *w)),
+                    _ => false,
+                };
+                if saw_new_workerw || (crate::wallpaper_engine::is_wallpaper_engine_running() && boot_start.elapsed() >= Duration::from_millis(550)) {
+                    we_window_seen_at = Some(Instant::now());
+                }
+            }
+            if let Some(seen) = we_window_seen_at {
+                if seen.elapsed() >= Duration::from_millis(settle_ms) {
+                    break;
+                }
+            }
+            let _ = DwmFlush();
+        }
+
+        // Now run the 180 Hz VSync GPU Cutout Transition (`oldTex` alpha 1 -> 0) revealing
+        // the REAL, LIVE, 16:9 running Wallpaper Engine scene right underneath!
+        let dur = if cfg.reduce_motion {
+            REDUCE_MOTION_DURATION_SECS
+        } else if resolved == TransitionKind::Expand {
+            crate::motion::EXPAND_DURATION_SECS
+        } else {
+            cfg.duration_secs.clamp(0.25, 2.0)
+        };
+        let anim_start = Instant::now();
+        while !is_canceled() {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            pin_behind_defview(false);
+            let raw_t = (anim_start.elapsed().as_secs_f32() / dur).clamp(0.0, 1.0);
+            let eased = if !cfg.reduce_motion && resolved == TransitionKind::Expand {
+                expand_bezier(raw_t)
+            } else {
+                ease_out_cubic(raw_t)
+            };
+            if !draw_all(eased, true) || raw_t >= 1.0 {
+                break;
+            }
+        }
+        if !is_canceled() {
+            let _ = draw_all(1.0, false);
+            let _ = DwmFlush();
+        }
+
+        for ov in overlays {
+            let _ = DestroyWindow(ov.hwnd);
+        }
+        drop(dummy_srv);
+        drop(cb);
+        drop(sampler);
+        drop(ps);
+        drop(vs);
+        drop(dcomp);
+        drop(ctx);
+        drop(factory);
+        drop(dev);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cutout_shader_renders_opaque_at_0_and_transparent_at_1() {
+        let Some((dev, ctx, _fac)) = create_d3d11_device() else {
+            return; // headless CI without GPU
+        };
+        let shaders = get_shader_bytecodes().expect("compile HLSL");
+        unsafe {
+            let mut vs: Option<ID3D11VertexShader> = None;
+            let mut ps: Option<ID3D11PixelShader> = None;
+            dev.CreateVertexShader(&shaders.trans_vs, None, Some(&mut vs)).unwrap();
+            dev.CreatePixelShader(&shaders.trans_ps, None, Some(&mut ps)).unwrap();
+            let (vs, ps) = (vs.unwrap(), ps.unwrap());
+
+            let rt_desc = D3D11_TEXTURE2D_DESC {
+                Width: 32,
+                Height: 32,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                ..Default::default()
+            };
+            let mut rt_tex: Option<ID3D11Texture2D> = None;
+            dev.CreateTexture2D(&rt_desc, None, Some(&mut rt_tex)).unwrap();
+            let rt_tex = rt_tex.unwrap();
+            let mut rtv: Option<ID3D11RenderTargetView> = None;
+            dev.CreateRenderTargetView(&rt_tex, None, Some(&mut rtv)).unwrap();
+            let rtv = rtv.unwrap();
+
+            let mut st_desc = rt_desc;
+            st_desc.Usage = D3D11_USAGE_STAGING;
+            st_desc.BindFlags = 0;
+            st_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            let mut st_tex: Option<ID3D11Texture2D> = None;
+            dev.CreateTexture2D(&st_desc, None, Some(&mut st_tex)).unwrap();
+            let st_tex = st_tex.unwrap();
+
+            let red_img = RgbaImage {
+                width: 2,
+                height: 2,
+                orig_width: 2,
+                orig_height: 2,
+                pixels: vec![220, 40, 40, 255, 220, 40, 40, 255, 220, 40, 40, 255, 220, 40, 40, 255],
+            };
+            let old_srv = create_texture_srv(&dev, &red_img).unwrap();
+            let dummy_srv = old_srv.clone();
+
+            let samp_desc = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                ..Default::default()
+            };
+            let mut sampler: Option<ID3D11SamplerState> = None;
+            dev.CreateSamplerState(&samp_desc, Some(&mut sampler)).unwrap();
+            let sampler = sampler.unwrap();
+
+            let cb_desc = D3D11_BUFFER_DESC {
+                ByteWidth: std::mem::size_of::<TransitionCB>() as u32,
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                ..Default::default()
+            };
+            let mut cb: Option<ID3D11Buffer> = None;
+            dev.CreateBuffer(&cb_desc, None, Some(&mut cb)).unwrap();
+            let cb = cb.unwrap();
+
+            let sample_center = |progress: f32| -> [u8; 4] {
+                let clear = [0.0f32; 4];
+                let vp = D3D11_VIEWPORT {
+                    TopLeftX: 0.0,
+                    TopLeftY: 0.0,
+                    Width: 32.0,
+                    Height: 32.0,
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
+                };
+                ctx.RSSetViewports(Some(&[vp]));
+                ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+                ctx.ClearRenderTargetView(&rtv, &clear);
+                ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                ctx.VSSetShader(&vs, None);
+                ctx.PSSetShader(&ps, None);
+                ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
+                ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
+                let data = TransitionCB::fullscreen_cutout(
+                    progress,
+                    (TransitionKind::Ripple as u32) as f32,
+                    1.0,
+                    [0.5, 0.5],
+                    [1.0, 1.0],
+                );
+                ctx.UpdateSubresource(&cb, 0, None, &data as *const _ as *const _, 0, 0);
+                ctx.PSSetShaderResources(0, Some(&[Some(old_srv.clone()), Some(dummy_srv.clone())]));
+                ctx.Draw(3, 0);
+                ctx.CopyResource(&st_tex, &rt_tex);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                ctx.Map(&st_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
+                let ptr = mapped.pData as *const u8;
+                let off = (16 * mapped.RowPitch + 16 * 4) as usize;
+                let px = [*ptr.add(off), *ptr.add(off + 1), *ptr.add(off + 2), *ptr.add(off + 3)];
+                ctx.Unmap(&st_tex, 0);
+                px
+            };
+
+            let px0 = sample_center(0.0);
+            let px1 = sample_center(1.0);
+            assert!(px0[3] >= 245 && px0[2] >= 200, "p=0 must draw opaque oldTex, got {px0:?}");
+            assert!(px1[3] <= 5, "p=1 must cut away to transparent (live WE reveal), got {px1:?}");
+        }
+    }
 }
