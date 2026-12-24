@@ -820,6 +820,15 @@ impl SettingsApp {
             {
                 dirty = true;
             }
+            if ui
+                .checkbox(
+                    &mut self.cfg.feature_monitor_throw,
+                    "Monitor throw (press 1 or 2 to send wallpaper to that monitor only)",
+                )
+                .changed()
+            {
+                dirty = true;
+            }
         });
 
         // Day / Night folders

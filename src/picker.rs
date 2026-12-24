@@ -281,6 +281,7 @@ struct ExpandState {
     phase: ExpandPhase,
     item_idx: Option<usize>,
     path: PathBuf,
+    target_monitor_override: Option<i32>,
     start_pose: CardPose,
     started_at: Instant,
     progress_t: f32,
@@ -294,6 +295,14 @@ struct ExpandState {
     reveal_new: Arc<AtomicBool>,
     desktop_ready: Option<Arc<AtomicBool>>,
     side_snapshots: Vec<(usize, CardPose, f32)>,
+}
+
+struct ThrowAnim {
+    item_idx: usize,
+    start_pose: CardPose,
+    dir_x: f32,
+    dir_y: f32,
+    spring: Spring1D,
 }
 
 const POOL_SIZE: usize = 11;
@@ -313,7 +322,7 @@ impl Drop for WaitableHandle {
 
 enum PendingClose {
     Dismiss,
-    ApplyLocal(PathBuf),
+    ApplyLocal(PathBuf, Option<i32>),
     Random,
     OpenSettings,
 }
@@ -343,6 +352,7 @@ enum PickerExitAction {
     None,
     ApplyLocal {
         path: PathBuf,
+        target_monitor_override: Option<i32>,
         d3d: (ID3D11Device, ID3D11DeviceContext, IDXGIFactory2),
         predecoded_new: Option<PredecodedTransition>,
         predecoded_old: Option<PredecodedOldMonitors>,
@@ -813,8 +823,13 @@ pub fn run_picker() {
 
     match action {
         PickerExitAction::None => {}
-        PickerExitAction::ApplyLocal { path, d3d, predecoded_new, predecoded_old } => {
+        PickerExitAction::ApplyLocal { path, target_monitor_override, d3d, predecoded_new, predecoded_old } => {
+            let saved_mon = cfg.target_monitor;
+            if let Some(ov) = target_monitor_override {
+                cfg.target_monitor = ov;
+            }
             run_transition_fast(&mut cfg, &path, Some(d3d), predecoded_new, predecoded_old);
+            cfg.target_monitor = saved_mon;
         }
         PickerExitAction::Random => {
             run_random_transition(&mut cfg);
@@ -1391,6 +1406,9 @@ fn run_picker_loop(
         let mut peek_active = false;
         let mut peek_full_srv: Option<(PathBuf, ID3D11ShaderResourceView, u32, u32)> = None;
 
+        // Feature 3 (Monitor Throw): Keys 1/2 fly selected card toward a specific monitor only
+        let mut throw_anim: Option<ThrowAnim> = None;
+
         let mut mouse_x = -1000.0f32;
         let mut mouse_y = -1000.0f32;
         let mut drag_active = false;
@@ -1565,7 +1583,7 @@ fn run_picker_loop(
             if closing_since.is_some() {
                 return;
             }
-            if let PendingClose::ApplyLocal(ref p) = action {
+            if let PendingClose::ApplyLocal(ref p, _) = action {
                 start_predecode(p.clone(), last_path, &predecode_gen, &predecoded_new_slot);
             }
             *closing_since = Some(Instant::now());
@@ -1660,6 +1678,7 @@ fn run_picker_loop(
                                     phase: if cfg.reduce_motion { ExpandPhase::WaitDesktop } else { ExpandPhase::Growing },
                                     item_idx,
                                     path: local_path,
+                                    target_monitor_override: None,
                                     start_pose,
                                     started_at: Instant::now(),
                                     progress_t: if cfg.reduce_motion { 1.0 } else { 0.0 },
@@ -1676,7 +1695,7 @@ fn run_picker_loop(
                                 });
                             } else {
                                 request_close(
-                                    PendingClose::ApplyLocal(local_path),
+                                    PendingClose::ApplyLocal(local_path, None),
                                     &mut closing_since,
                                     &mut close_start_alpha,
                                     cur_vis_alpha,
@@ -1902,7 +1921,7 @@ fn run_picker_loop(
 
             // Helper closure for switching source or triggering local wallpaper apply cleanly.
             let mut switch_source_to: Option<SourceMode> = None;
-            let mut trigger_apply_local: Option<(PathBuf, Option<usize>)> = None;
+            let mut trigger_apply_local: Option<(PathBuf, Option<usize>, Option<i32>)> = None;
 
             let events: Vec<PickerEvent> = {
                 let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -2117,7 +2136,7 @@ fn run_picker_loop(
                                             &mut download_status,
                                         );
                                     } else {
-                                        trigger_apply_local = Some((it.full_path.clone(), Some(ds.item_idx)));
+                                        trigger_apply_local = Some((it.full_path.clone(), Some(ds.item_idx), None));
                                     }
                                 }
                             } else {
@@ -2161,7 +2180,7 @@ fn run_picker_loop(
                                         &mut download_status,
                                     );
                                 } else {
-                                    trigger_apply_local = Some((it.full_path.clone(), Some(ds.item_idx)));
+                                    trigger_apply_local = Some((it.full_path.clone(), Some(ds.item_idx), None));
                                 }
                             }
                         }
@@ -2267,7 +2286,7 @@ fn run_picker_loop(
                                         &mut download_status,
                                     );
                                 } else {
-                                    trigger_apply_local = Some((it.full_path.clone(), Some(item_idx)));
+                                    trigger_apply_local = Some((it.full_path.clone(), Some(item_idx), None));
                                 }
                             }
                         }
@@ -2450,13 +2469,13 @@ fn run_picker_loop(
                                                 .eq_ignore_ascii_case(&cfg.previous_wallpaper)
                                     });
                                     if let Some(idx) = prev_idx {
-                                        trigger_apply_local = Some((prev_p, Some(idx)));
+                                        trigger_apply_local = Some((prev_p, Some(idx), None));
                                     } else {
                                         dismiss_spring.pos = cur_vis_alpha.clamp(0.05, 1.0);
                                         dismiss_spring.vel = 0.0;
                                         dismiss_spring.set_target(0.0);
                                         request_close(
-                                            PendingClose::ApplyLocal(prev_p),
+                                            PendingClose::ApplyLocal(prev_p, None),
                                             &mut closing_since,
                                             &mut close_start_alpha,
                                             cur_vis_alpha,
@@ -2466,6 +2485,95 @@ fn run_picker_loop(
                                     }
                                     toast_text = "Restoring previous wallpaper".into();
                                     toast_until = Instant::now() + Duration::from_millis(1200);
+                                }
+                            }
+                            // Feature 3 (Monitor throw): keys 1 / 2 send selected card flying to that monitor only
+                            0x31 | 0x32 | 0x61 | 0x62
+                                if cfg.feature_monitor_throw
+                                    && !filtered_indices.is_empty()
+                                    && download_rx.is_none() =>
+                            {
+                                let target_idx = if vk == 0x31 || vk == 0x61 { 0usize } else { 1usize };
+                                if target_idx >= all_monitors.len() {
+                                    toast_text = format!("Monitor {} not connected", target_idx + 1);
+                                    toast_until = Instant::now() + Duration::from_millis(1200);
+                                } else {
+                                    let ci = wrap_mod(scroll_spring.target.round() as i32, filtered_indices.len());
+                                    let item_idx = filtered_indices[ci];
+                                    let it = &all_items[item_idx];
+                                    if it.is_online {
+                                        toast_text = "Download first with Enter, or throw local wallpapers".into();
+                                        toast_until = Instant::now() + Duration::from_millis(1400);
+                                    } else if Some(target_idx) == active_mon_idx {
+                                        // Target is the active monitor: Expand ONLY onto this monitor!
+                                        trigger_apply_local = Some((it.full_path.clone(), Some(item_idx), Some(target_idx as i32)));
+                                        toast_text = format!("Monitor {}", target_idx + 1);
+                                        toast_until = Instant::now() + Duration::from_millis(900);
+                                    } else {
+                                        // Target is a DIFFERENT monitor: fly the selected card off-screen toward
+                                        // that monitor's real physical direction while crossfading ONLY that monitor!
+                                        let tm = all_monitors[target_idx];
+                                        let cur_cx = (mon.bounds.left + mon.bounds.right) as f32 * 0.5;
+                                        let cur_cy = (mon.bounds.top + mon.bounds.bottom) as f32 * 0.5;
+                                        let tgt_cx = (tm.bounds.left + tm.bounds.right) as f32 * 0.5;
+                                        let tgt_cy = (tm.bounds.top + tm.bounds.bottom) as f32 * 0.5;
+                                        let vx = tgt_cx - cur_cx;
+                                        let vy = tgt_cy - cur_cy;
+                                        let vlen = (vx * vx + vy * vy).sqrt().max(1.0);
+                                        let start_pose = drawn_slots
+                                            .iter()
+                                            .find(|s| s.item_idx == item_idx)
+                                            .map(|s| s.pose)
+                                            .unwrap_or_else(|| {
+                                                compute_style_pose(cfg.picker_style, cfg.card_edges, 0.0, cx, cy, wf, stage_avail_h, dpi, radius_card)
+                                            });
+                                        if !cfg.reduce_motion {
+                                            let mut sp = Spring1D::new(0.0, OMEGA_OPEN);
+                                            sp.set_target(1.0);
+                                            throw_anim = Some(ThrowAnim {
+                                                item_idx,
+                                                start_pose,
+                                                dir_x: vx / vlen,
+                                                dir_y: vy / vlen,
+                                                spring: sp,
+                                            });
+                                        }
+                                        // Dispatch off-UI-thread single-monitor crossfade to target_idx only!
+                                        let throw_path = it.full_path.clone();
+                                        let pre_match = predecoded_new_slot.lock().ok().and_then(|g| {
+                                            g.as_ref().and_then(|p| {
+                                                if p.new_path.to_string_lossy().eq_ignore_ascii_case(&throw_path.to_string_lossy()) {
+                                                    Some((p.new_img.clone(), p.ready_path.clone()))
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                        });
+                                        let all_m = all_monitors.to_vec();
+                                        let rm = cfg.reduce_motion;
+                                        std::thread::spawn(move || {
+                                            let _com = ComGuard::new();
+                                            let (img_arc, rpath) = if let Some(hit) = pre_match {
+                                                hit
+                                            } else {
+                                                let Some(img) = decode_image_file_wic(&throw_path, max_mon_w) else { return; };
+                                                (Arc::new(img), prepare_wallpaper_for_windows(&throw_path))
+                                            };
+                                            let _ = spawn_expand_desktop_handoff(ExpandHandoffRequest {
+                                                active_monitor: mon,
+                                                all_monitors: all_m,
+                                                target_monitor: target_idx as i32,
+                                                new_path: throw_path,
+                                                ready_path: rpath,
+                                                new_img: img_arc,
+                                                predecoded_old: None,
+                                                reduce_motion: rm,
+                                                reveal_new: Arc::new(AtomicBool::new(true)),
+                                            });
+                                        });
+                                        toast_text = format!("Sent to Monitor {}", target_idx + 1);
+                                        toast_until = Instant::now() + Duration::from_millis(1200);
+                                    }
                                 }
                             }
                             0x42 => {
@@ -2536,9 +2644,10 @@ fn run_picker_loop(
                 }
             }
 
-            if let Some((apply_path, clicked_item_idx)) = trigger_apply_local {
+            if let Some((apply_path, clicked_item_idx, mon_override)) = trigger_apply_local {
+                let effective_target = mon_override.unwrap_or(cfg.target_monitor);
                 let expand_here = cfg.transition == TransitionKind::Expand
-                    && (cfg.target_monitor < 0 || Some(cfg.target_monitor as usize) == active_mon_idx);
+                    && (effective_target < 0 || Some(effective_target as usize) == active_mon_idx);
                 if expand_here {
                     start_predecode(apply_path.clone(), &mut last_predecoded_path, &predecode_gen, &predecoded_new_slot);
                     let chosen_slot = clicked_item_idx
@@ -2576,6 +2685,7 @@ fn run_picker_loop(
                         phase: if cfg.reduce_motion { ExpandPhase::WaitDesktop } else { ExpandPhase::Growing },
                         item_idx: chosen_idx,
                         path: apply_path,
+                        target_monitor_override: mon_override,
                         start_pose,
                         started_at: Instant::now(),
                         progress_t: if cfg.reduce_motion { 1.0 } else { 0.0 },
@@ -2595,7 +2705,7 @@ fn run_picker_loop(
                     dismiss_spring.vel = 0.0;
                     dismiss_spring.set_target(0.0);
                     request_close(
-                        PendingClose::ApplyLocal(apply_path),
+                        PendingClose::ApplyLocal(apply_path, mon_override),
                         &mut closing_since,
                         &mut close_start_alpha,
                         cur_vis_alpha,
@@ -2749,7 +2859,7 @@ fn run_picker_loop(
                                 exp.desktop_ready = spawn_expand_desktop_handoff(ExpandHandoffRequest {
                                     active_monitor: mon,
                                     all_monitors: all_monitors.to_vec(),
-                                    target_monitor: cfg.target_monitor,
+                                    target_monitor: exp.target_monitor_override.unwrap_or(cfg.target_monitor),
                                     new_path: exp.path.clone(),
                                     ready_path: rpath,
                                     new_img: img_arc,
@@ -2785,7 +2895,7 @@ fn run_picker_loop(
                                 exp.desktop_ready = spawn_expand_desktop_handoff(ExpandHandoffRequest {
                                     active_monitor: mon,
                                     all_monitors: all_monitors.to_vec(),
-                                    target_monitor: cfg.target_monitor,
+                                    target_monitor: exp.target_monitor_override.unwrap_or(cfg.target_monitor),
                                     new_path: exp.path.clone(),
                                     ready_path: rpath,
                                     new_img: img_arc,
@@ -2822,6 +2932,13 @@ fn run_picker_loop(
             }
             if expand_finished_reversing {
                 expand_state = None;
+            }
+
+            if let Some(ref mut ta) = throw_anim {
+                ta.spring.step(dt);
+                if ta.spring.pos >= 0.985 {
+                    throw_anim = None;
+                }
             }
 
             // Build carousel poses (with Open shrink + outward stagger, continuous poses, and smooth hover lift).
@@ -3288,6 +3405,46 @@ fn run_picker_loop(
                     ctx.PSSetShaderResources(0, Some(&[Some(tex_srv)]));
                     ctx.Draw(4, 0);
                 }
+
+                // Feature 3 (Monitor Throw): flying card ghost gliding smoothly toward target monitor bezel
+                if let Some(ref ta) = throw_anim {
+                    if let Some(it) = all_items.get(ta.item_idx) {
+                        let tp = ta.spring.pos.clamp(0.0, 1.0);
+                        let fly_x = ta.start_pose.x + ta.dir_x * (wf * 0.68) * tp;
+                        let fly_y = ta.start_pose.y + ta.dir_y * (hf * 0.35) * tp - (28.0 * dpi) * (tp * std::f32::consts::PI).sin();
+                        let fly_sc = ta.start_pose.scale * (1.06 - 0.18 * tp);
+                        let hw = (ta.start_pose.w * fly_sc * 0.5).max(8.0);
+                        let hh = (ta.start_pose.h * fly_sc * 0.5).max(8.0);
+                        let (tex_srv, uv_sc) = if let Some(ref srv) = it.srv {
+                            (srv.clone(), uv_scale_uniform_to_fill((hw * 2.0) as u32, (hh * 2.0) as u32, it.img_w, it.img_h))
+                        } else {
+                            (placeholder_srv.clone(), [1.0, 1.0])
+                        };
+                        let fly_cb = CardCB {
+                            viewport_size: [wf, hf],
+                            center_px: [fly_x, fly_y],
+                            half_size_px: [hw, hh],
+                            uv_scale: uv_sc,
+                            rotation_rad: (ta.dir_x * 6.5 * tp).to_radians(),
+                            skew_x: ta.start_pose.skew_x * (1.0 - tp),
+                            tilt_y: 0.0,
+                            corner_rad_px: ta.start_pose.corner_rad,
+                            opacity: (1.0 - tp * tp).clamp(0.0, 1.0),
+                            border_px: ta.start_pose.border_px,
+                            depth_dim: 1.0,
+                            shadow_strength: 0.24 * (1.0 - tp),
+                            border_color: [cur_accent[0], cur_accent[1], cur_accent[2], 0.85],
+                            pass_mode: 0.0,
+                            backdrop_dim: 0.0,
+                            uv_offset: [0.0, 0.0],
+                            wp_pos_mode: 0.0,
+                            pad_extra: [0.0; 3],
+                        };
+                        ctx.UpdateSubresource(&cb, 0, None, &fly_cb as *const _ as *const _, 0, 0);
+                        ctx.PSSetShaderResources(0, Some(&[Some(tex_srv)]));
+                        ctx.Draw(4, 0);
+                    }
+                }
             } else {
                 // During the first few ms while local directory scan finishes, shrink the live
                 // current wallpaper into the hero card pose so Open never flashes blank.
@@ -3445,6 +3602,46 @@ fn run_picker_loop(
                     ctx.UpdateSubresource(&cb, 0, None, &card_cb as *const _ as *const _, 0, 0);
                     ctx.PSSetShaderResources(0, Some(&[Some(tex_srv)]));
                     ctx.Draw(4, 0);
+                }
+
+                // Feature 3 (Monitor Throw): flying card ghost gliding smoothly toward target monitor bezel
+                if let Some(ref ta) = throw_anim {
+                    if let Some(it) = all_items.get(ta.item_idx) {
+                        let tp = ta.spring.pos.clamp(0.0, 1.0);
+                        let fly_x = ta.start_pose.x + ta.dir_x * (wf * 0.68) * tp;
+                        let fly_y = ta.start_pose.y + ta.dir_y * (hf * 0.35) * tp - (28.0 * dpi) * (tp * std::f32::consts::PI).sin();
+                        let fly_sc = ta.start_pose.scale * (1.06 - 0.18 * tp);
+                        let hw = (ta.start_pose.w * fly_sc * 0.5).max(8.0);
+                        let hh = (ta.start_pose.h * fly_sc * 0.5).max(8.0);
+                        let (tex_srv, uv_sc) = if let Some(ref srv) = it.srv {
+                            (srv.clone(), uv_scale_uniform_to_fill((hw * 2.0) as u32, (hh * 2.0) as u32, it.img_w, it.img_h))
+                        } else {
+                            (placeholder_srv.clone(), [1.0, 1.0])
+                        };
+                        let fly_cb = CardCB {
+                            viewport_size: [wf, hf],
+                            center_px: [fly_x, fly_y],
+                            half_size_px: [hw, hh],
+                            uv_scale: uv_sc,
+                            rotation_rad: (ta.dir_x * 6.5 * tp).to_radians(),
+                            skew_x: ta.start_pose.skew_x * (1.0 - tp),
+                            tilt_y: 0.0,
+                            corner_rad_px: ta.start_pose.corner_rad,
+                            opacity: (1.0 - tp * tp).clamp(0.0, 1.0),
+                            border_px: ta.start_pose.border_px,
+                            depth_dim: 1.0,
+                            shadow_strength: 0.24 * (1.0 - tp),
+                            border_color: [cur_accent[0], cur_accent[1], cur_accent[2], 0.85],
+                            pass_mode: 0.0,
+                            backdrop_dim: 0.0,
+                            uv_offset: [0.0, 0.0],
+                            wp_pos_mode: 0.0,
+                            pad_extra: [0.0; 3],
+                        };
+                        ctx.UpdateSubresource(&cb, 0, None, &fly_cb as *const _ as *const _, 0, 0);
+                        ctx.PSSetShaderResources(0, Some(&[Some(tex_srv)]));
+                        ctx.Draw(4, 0);
+                    }
                 }
             }
 
@@ -4041,8 +4238,9 @@ fn run_picker_loop(
         let pre_old = predecoded_old_slot.lock().ok().and_then(|mut g| g.take());
 
         match pending_close {
-            Some(PendingClose::ApplyLocal(path)) => PickerExitAction::ApplyLocal {
+            Some(PendingClose::ApplyLocal(path, target_monitor_override)) => PickerExitAction::ApplyLocal {
                 path,
+                target_monitor_override,
                 d3d: (dev, ctx, factory),
                 predecoded_new: pre_new,
                 predecoded_old: pre_old,
