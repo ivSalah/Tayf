@@ -1109,6 +1109,7 @@ fn run_picker_loop(
         let mut filtered_indices: Vec<usize> = Vec::new();
         let mut favorites_only = false;
         let mut is_searching = false;
+        let mut ignore_next_char = false;
         let mut search_query = String::new();
 
         let mut download_rx: Option<Receiver<DownloadMsg>> = None;
@@ -1961,12 +1962,18 @@ fn run_picker_loop(
                             }
                             0xBF => {
                                 is_searching = true;
+                                // Swallow the paired WM_CHAR ('/' on English or 'ظ' on Arabic) from this keystroke.
+                                ignore_next_char = true;
                             }
                             _ => {}
                         },
                         _ => {}
                     },
-                    PickerEvent::Char(ch) if is_searching && !ch.is_control() && ch != '/' => {
+                    PickerEvent::Char(ch) if is_searching && !ch.is_control() => {
+                        if ignore_next_char {
+                            ignore_next_char = false;
+                            continue;
+                        }
                         search_query.push(ch);
                         if cfg.source_mode == SourceMode::Local {
                             rebuild_filter(
@@ -3961,4 +3968,245 @@ pub fn self_test_directcomposition() -> Result<[u8; 4], String> {
         let _ = DestroyWindow(hwnd);
         Ok(center_bgra)
     }
+}
+
+/// Verifies Arabic keyboard shortcuts (physical VK codes on Arabic HKL if installed) and
+/// Arabic filename pipeline (UTF-8 listing, WIC decode, thumb cache, search filter, DirectWrite render).
+pub fn verify_arabic_shortcuts_and_filenames() -> Result<String, String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyboardLayoutList, MapVirtualKeyExW, ToUnicodeEx, HKL, MAPVK_VSC_TO_VK,
+    };
+
+    let mut details = Vec::new();
+
+    // 1. Read-only check of installed Windows keyboard layouts (never modifies system layouts).
+    let mut hkls = [HKL::default(); 32];
+    let n_layouts = unsafe { GetKeyboardLayoutList(Some(&mut hkls)) }.max(0) as usize;
+    let ar_hkl = hkls[..n_layouts]
+        .iter()
+        .copied()
+        .find(|h| ((h.0 as usize) & 0x3FF) == 0x01);
+
+    // Physical AT scan codes and expected Win32 VK codes used by WallFlow shortcuts.
+    let shortcut_map: [(&str, u32, u32); 12] = [
+        ("W (Picker/Source)", 0x11, 0x57),
+        ("S (Style)", 0x1F, 0x53),
+        ("T (Transition)", 0x14, 0x54),
+        ("B (Blur)", 0x30, 0x42),
+        ("C (Settings)", 0x2E, 0x43),
+        ("V (Favorite)", 0x2F, 0x56),
+        ("Q (Favorites filter)", 0x10, 0x51),
+        ("R (Random)", 0x13, 0x52),
+        ("M (Monitor)", 0x32, 0x4D),
+        ("A (Left)", 0x1E, 0x41),
+        ("D (Right)", 0x20, 0x44),
+        ("/ (Search)", 0x35, 0xBF),
+    ];
+
+    if let Some(hkl) = ar_hkl {
+        let mut mapped_chars = Vec::new();
+        for (label, sc, expected_vk) in shortcut_map {
+            let vk = unsafe { MapVirtualKeyExW(sc, MAPVK_VSC_TO_VK, hkl) };
+            if vk != expected_vk {
+                return Err(format!(
+                    "Arabic HKL 0x{:x}: scan 0x{:x} ({label}) mapped to VK 0x{:x}, expected 0x{:x}",
+                    hkl.0 as usize, sc, vk, expected_vk
+                ));
+            }
+            let ks = [0u8; 256];
+            let mut u16buf = [0u16; 8];
+            let cnt = unsafe { ToUnicodeEx(vk, sc, &ks, &mut u16buf, 0, hkl) };
+            if cnt > 0 {
+                let s = String::from_utf16_lossy(&u16buf[..cnt as usize]);
+                mapped_chars.push(format!("{}=0x{:X}('{}')", label.split(' ').next().unwrap_or(""), vk, s));
+            }
+        }
+        details.push(format!(
+            "ARABIC_HKL=FOUND (0x{:08x}, all 12 physical VKs verified: {})",
+            hkl.0 as usize,
+            mapped_chars.join(", ")
+        ));
+    } else {
+        details.push(format!(
+            "ARABIC_HKL=NOT_INSTALLED (installed_layouts={n_layouts}; all 12 shortcuts use layout-independent Win32 VK codes)"
+        ));
+    }
+
+    // 2. End-to-end Arabic filename pipeline in isolated temp folder (create real BMP images -> list -> WIC decode -> thumb cache -> search -> DirectWrite + D2D render).
+    let tmp_dir = crate::config::AppConfig::cache_dir().join("verify_arabic_tmp");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let pipeline_res: Result<String, String> = (|| {
+        std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("mkdir: {e}"))?;
+
+        // Build a valid 32x18 uncompressed 24-bpp BMP (zero external crate needed)
+        let mut bmp = Vec::with_capacity(54 + 32 * 18 * 3);
+        let pixel_bytes = (32 * 18 * 3) as u32;
+        let file_size = 54 + pixel_bytes;
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&file_size.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&32i32.to_le_bytes());
+        bmp.extend_from_slice(&18i32.to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&24u16.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&pixel_bytes.to_le_bytes());
+        bmp.extend_from_slice(&[0u8; 16]);
+        for _ in 0..(32 * 18) {
+            bmp.extend_from_slice(&[247, 162, 122]);
+        }
+
+        let name1 = "خلفية_جبال_الغروب";
+        let name2 = "سماء_الليل_١";
+        let p1 = tmp_dir.join(format!("{name1}.bmp"));
+        let p2 = tmp_dir.join(format!("{name2}.bmp"));
+        std::fs::write(&p1, &bmp).map_err(|e| format!("write p1: {e}"))?;
+        std::fs::write(&p2, &bmp).map_err(|e| format!("write p2: {e}"))?;
+
+        let listed = list_local_wallpapers(&tmp_dir.to_string_lossy());
+        if listed.len() != 2 {
+            return Err(format!("Expected 2 Arabic files listed, got {}", listed.len()));
+        }
+        let stems: Vec<String> = listed
+            .iter()
+            .map(|p| p.file_stem().unwrap_or_default().to_string_lossy().into_owned())
+            .collect();
+        if !stems.iter().any(|s| s == name1) || !stems.iter().any(|s| s == name2) {
+            return Err(format!("Arabic stems corrupted: {stems:?}"));
+        }
+
+        // Decode via WIC using UTF-16 path
+        let img = decode_image_file_wic(&p1, 960).ok_or("WIC decode failed for Arabic path")?;
+        if img.width != 32 || img.height != 18 {
+            return Err(format!("Unexpected decoded Arabic image size {}x{}", img.width, img.height));
+        }
+
+        // Arabic substring search matching
+        let matched: Vec<&String> = stems
+            .iter()
+            .filter(|s| s.to_lowercase().contains("جبال"))
+            .collect();
+        if matched.len() != 1 || matched[0] != name1 {
+            return Err(format!("Arabic search filter failed: {matched:?}"));
+        }
+
+        // DirectWrite + Direct2D real glyph layout & rasterization test with Segoe UI
+        let (dev, ctx, _) = create_d3d11_device().ok_or("D3D11 device failed")?;
+        let (dw_width, lit_pixels) = unsafe {
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+                .map_err(|e| format!("DWrite: {e}"))?;
+            let font_w = to_wide_null("Segoe UI");
+            let loc = to_wide_null("");
+            let fmt = dwrite
+                .CreateTextFormat(
+                    PCWSTR(font_w.as_ptr()),
+                    None,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    18.0,
+                    PCWSTR(loc.as_ptr()),
+                )
+                .map_err(|e| format!("CreateTextFormat: {e}"))?;
+            let sample = format!("★ {name1}   ·   1 / 2   ·   32 × 18");
+            let (layout, metrics) = create_text_layout(&dwrite, &fmt, &sample, 480.0, 40.0, false)
+                .ok_or("DirectWrite layout failed for Arabic string")?;
+            if metrics.width < 40.0 || metrics.height < 10.0 {
+                return Err(format!("Arabic text metrics too small: {:.1}x{:.1}", metrics.width, metrics.height));
+            }
+
+            // Render Arabic text onto an offscreen D3D11/D2D surface and count visible non-zero pixels
+            let rt_desc = D3D11_TEXTURE2D_DESC {
+                Width: 480,
+                Height: 48,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                ..Default::default()
+            };
+            let mut tex: Option<ID3D11Texture2D> = None;
+            dev.CreateTexture2D(&rt_desc, None, Some(&mut tex))
+                .map_err(|e| format!("Arabic RT: {e}"))?;
+            let tex = tex.ok_or("null Arabic RT")?;
+            let mut rtv: Option<ID3D11RenderTargetView> = None;
+            dev.CreateRenderTargetView(&tex, None, Some(&mut rtv))
+                .map_err(|e| format!("Arabic RTV: {e}"))?;
+            let rtv = rtv.ok_or("null Arabic RTV")?;
+            ctx.ClearRenderTargetView(&rtv, &[0.0f32; 4]);
+            drop(rtv);
+
+            let d2d_factory: ID2D1Factory =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
+                    .map_err(|e| format!("D2D: {e}"))?;
+            let surf: IDXGISurface = tex.cast().map_err(|e| format!("Surf: {e}"))?;
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            let d2d_rt = d2d_factory
+                .CreateDxgiSurfaceRenderTarget(&surf, &rt_props)
+                .map_err(|e| format!("D2DRT: {e}"))?;
+            let brush = d2d_rt
+                .CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)
+                .map_err(|e| format!("Brush: {e}"))?;
+            d2d_rt.BeginDraw();
+            d2d_rt.DrawTextLayout(
+                D2D_POINT_2F { x: 8.0, y: 8.0 },
+                &layout,
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+            d2d_rt.EndDraw(None, None).map_err(|e| format!("EndDraw: {e}"))?;
+
+            let st_desc = D3D11_TEXTURE2D_DESC {
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                ..rt_desc
+            };
+            let mut staging: Option<ID3D11Texture2D> = None;
+            dev.CreateTexture2D(&st_desc, None, Some(&mut staging))
+                .map_err(|e| format!("Staging: {e}"))?;
+            let staging = staging.ok_or("null staging")?;
+            ctx.CopyResource(&staging, &tex);
+
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .map_err(|e| format!("Map: {e}"))?;
+            let pitch = mapped.RowPitch as usize;
+            let ptr = mapped.pData as *const u8;
+            let mut lit = 0usize;
+            for y in 0..48usize {
+                let row = ptr.add(y * pitch);
+                for x in 0..480usize {
+                    if *row.add(x * 4 + 3) > 64 {
+                        lit += 1;
+                    }
+                }
+            }
+            ctx.Unmap(&staging, 0);
+            (metrics.width, lit)
+        };
+        if lit_pixels < 120 {
+            return Err(format!("Arabic DirectWrite rasterized too few pixels ({lit_pixels})"));
+        }
+
+        Ok(format!(
+            "ARABIC_FILENAMES=OK (2/2 listed, WIC 32x18 OK, search match OK, DirectWrite Segoe UI width={dw_width:.1}px, lit_px={lit_pixels})"
+        ))
+    })();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    details.push(pipeline_res?);
+    Ok(details.join("\n"))
 }

@@ -83,10 +83,23 @@ pub fn search_wallhaven(
         _ => "toplist",
     };
     let cat = if categories.len() == 3 { categories } else { "111" };
-    let mut pur = if purity.len() == 3 { purity } else { "100" };
-    if api_key.trim().is_empty() && pur == "111" {
-        pur = "110";
-    }
+    let pur_owned: String;
+    let pur: &str = if purity.len() == 3 {
+        if api_key.trim().is_empty() && purity.as_bytes()[2] == b'1' {
+            // Wallhaven requires an API key for NSFW; strip the NSFW bit cleanly when no key is set.
+            let prefix = &purity[0..2];
+            pur_owned = if prefix == "00" {
+                "100".to_string()
+            } else {
+                format!("{prefix}0")
+            };
+            &pur_owned
+        } else {
+            purity
+        }
+    } else {
+        "100"
+    };
 
     let mut req = api_agent()
         .get("https://wallhaven.cc/api/v1/search")
