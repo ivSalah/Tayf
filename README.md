@@ -212,6 +212,16 @@ pwsh .\scripts\package-release.ps1
 
 ---
 
+## 🔒 Privacy & Security
+
+- **Zero Telemetry**: No analytics, no background update polling, and no hidden network traffic.
+- **DPAPI-Encrypted Secrets**: Optional Wallhaven API keys are encrypted locally with Windows DPAPI and stripped from exported presets.
+- **Transparent Releases**: Every official release includes a reproducible `SHA256SUMS.txt` checksum built directly via [GitHub Actions](.github/workflows/ci-release.yml).
+
+See [SECURITY.md](SECURITY.md) for full details.
+
+---
+
 <div dir="rtl" align="right">
 
 ## 🌙 النسخة العربية
@@ -231,6 +241,16 @@ pwsh .\scripts\package-release.ps1
 ---
 
 <div align="center">
+
+<p>
+  <a href="CHANGELOG.md">Changelog</a>
+  &nbsp;·&nbsp;
+  <a href="CONTRIBUTING.md">Contributing</a>
+  &nbsp;·&nbsp;
+  <a href="SECURITY.md">Security</a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/ivSalah/Tayf/issues">Report a Bug</a>
+</p>
 
 MIT License © 2026 [ivSalah](https://github.com/ivSalah) · Built with Rust &amp; Direct3D 11
 

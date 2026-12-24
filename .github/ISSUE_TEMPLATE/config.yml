@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Latest Release & Downloads
+    url: https://github.com/ivSalah/Tayf/releases/latest
+    about: Download the latest portable build of Tayf (طيف) for Windows 10/11.
+  - name: Changelog
+    url: https://github.com/ivSalah/Tayf/blob/main/CHANGELOG.md
+    about: Read what changed in each version of Tayf.

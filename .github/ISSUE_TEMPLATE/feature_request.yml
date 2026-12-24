@@ -1,0 +1,20 @@
+name: Feature Request
+description: Suggest a new transition, picker layout, or workflow improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Feature idea
+      description: Describe the feature and how it improves the desktop experience while keeping Tayf lightweight.
+      placeholder: e.g. Add a new HLSL transition or CLI subcommand...
+    validations:
+      required: true
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Why is it useful?
+      description: Share your workflow or use case (multi-monitor, tiling WM, Arabic UX, etc.).
+    validations:
+      required: false

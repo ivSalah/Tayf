@@ -1,0 +1,49 @@
+name: Bug Report
+description: Report a visual glitch, crash, or unexpected behavior in Tayf
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for helping make **Tayf (طيف)** smoother and more reliable!
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue clearly and what you expected to happen instead.
+      placeholder: e.g. When switching rapidly with Ripple on a 165 Hz monitor...
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open Tayf with Alt+W
+        2. Switch source to ...
+        3. Press Enter
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Tayf version
+      placeholder: v0.5.0
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Windows version, GPU & monitor setup
+      placeholder: e.g. Windows 11 24H2, RTX 4060, 2 monitors (1440p 165Hz + 1080p 60Hz), TranslucentTB
+    validations:
+      required: true
+  - type: dropdown
+    id: language
+    attributes:
+      label: App language
+      options:
+        - English
+        - العربية (Arabic)
+    validations:
+      required: false
