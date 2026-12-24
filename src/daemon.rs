@@ -211,7 +211,7 @@ pub fn run_daemon(start_silent: bool) {
         if let Ok(mut guard) = LAST_AUTO_TICK.lock() {
             *guard = Some(Instant::now());
         }
-        let _ = SetTimer(hwnd, AUTO_TIMER_ID, 30_000, None);
+        let _ = SetTimer(hwnd, AUTO_TIMER_ID, 15_000, None);
 
         // Warm precompiled HLSL shader bytecodes on background thread (0.2ms from disk cache!)
         std::thread::spawn(|| {
@@ -234,6 +234,7 @@ pub fn run_daemon(start_silent: bool) {
         }
 
         SHUTDOWN.store(true, Ordering::Relaxed);
+        transition::release_warm_d3d11_now();
         let _ = KillTimer(hwnd, AUTO_TIMER_ID);
         let _ = UnregisterHotKey(hwnd, HK_PICKER);
         let _ = UnregisterHotKey(hwnd, HK_RANDOM);
@@ -265,6 +266,9 @@ unsafe extern "system" fn daemon_wndproc(
             return LRESULT(0);
         }
         WM_TIMER if wparam.0 == AUTO_TIMER_ID => {
+            if !picker::is_picker_active() {
+                transition::release_warm_d3d11_if_expired(transition::WARM_D3D_TTL);
+            }
             let cfg = AppConfig::load();
             if cfg.auto_switch_minutes > 0 {
                 let due = LAST_AUTO_TICK

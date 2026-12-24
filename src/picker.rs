@@ -2,17 +2,19 @@ use crate::config::{AppConfig, CardEdges, PickerStyle, SourceMode};
 use crate::daemon::open_or_focus_settings;
 use crate::shaders::get_shader_bytecodes;
 use crate::transition::{
-    create_d3d11_device, create_texture_srv, run_random_transition, run_transition_fast,
-    uv_scale_uniform_to_fill, PredecodedTransition,
+    create_d3d11_device, create_texture_srv, park_warm_d3d11, release_warm_d3d11_now,
+    run_random_transition, run_transition_fast, take_or_create_d3d11, uv_scale_uniform_to_fill,
+    PredecodedTransition,
 };
 use crate::wallhaven::{
     download_bytes, download_to_folder_with_progress, search_wallhaven, WallhavenEntry,
 };
 use crate::win_util::{
-    blur_wallpaper_for_backdrop, decode_image_bytes_wic, decode_image_file_wic, enum_monitors,
-    extract_vibrant_accent, get_wallpaper_for_monitor, init_dpi_and_com, list_local_wallpapers,
-    load_or_build_cached_thumb, monitor_at_cursor, prepare_wallpaper_for_windows, to_wide_null,
-    trim_working_set, window_dpi_scale, DEFAULT_ACCENT, MonitorRect, RgbaImage,
+    blur_wallpaper_for_backdrop, current_memory_mb, decode_image_bytes_wic, decode_image_file_wic,
+    enum_monitors, extract_vibrant_accent, get_wallpaper_for_monitor, init_dpi_and_com,
+    list_local_wallpapers, load_or_build_cached_thumb, monitor_at_cursor,
+    prepare_wallpaper_for_windows, to_wide_null, trim_working_set, window_dpi_scale,
+    DEFAULT_ACCENT, MonitorRect, RgbaImage,
 };
 use rayon::prelude::*;
 use std::path::PathBuf;
@@ -678,19 +680,32 @@ fn run_picker_loop(
     let predecoded_new_slot: Arc<Mutex<Option<PredecodedTransition>>> = Arc::new(Mutex::new(None));
     let predecode_gen = Arc::new(AtomicU64::new(0));
 
-    let Some((dev, ctx, factory)) = create_d3d11_device() else {
+    let Ok(shaders) = get_shader_bytecodes() else {
         return PickerExitAction::None;
     };
-    let Ok(shaders) = get_shader_bytecodes() else {
+
+    let Some(((mut dev, mut ctx, mut factory), was_warm)) = take_or_create_d3d11() else {
         return PickerExitAction::None;
     };
 
     unsafe {
         let mut vs: Option<ID3D11VertexShader> = None;
         let mut ps: Option<ID3D11PixelShader> = None;
-        if dev.CreateVertexShader(&shaders.picker_vs, None, Some(&mut vs)).is_err()
-            || dev.CreatePixelShader(&shaders.picker_ps, None, Some(&mut ps)).is_err()
-        {
+        let mut shader_ok = dev.CreateVertexShader(&shaders.picker_vs, None, Some(&mut vs)).is_ok()
+            && dev.CreatePixelShader(&shaders.picker_ps, None, Some(&mut ps)).is_ok();
+        if !shader_ok && was_warm {
+            // Warm device was invalidated (e.g. GPU driver reset/sleep): retry once fresh.
+            if let Some((d, c, f)) = create_d3d11_device() {
+                dev = d;
+                ctx = c;
+                factory = f;
+                vs = None;
+                ps = None;
+                shader_ok = dev.CreateVertexShader(&shaders.picker_vs, None, Some(&mut vs)).is_ok()
+                    && dev.CreatePixelShader(&shaders.picker_ps, None, Some(&mut ps)).is_ok();
+            }
+        }
+        if !shader_ok {
             return PickerExitAction::None;
         }
         let (Some(vs), Some(ps)) = (vs, ps) else {
@@ -2667,9 +2682,29 @@ fn run_picker_loop(
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = DestroyWindow(hwnd);
 
+        // Drop every texture, brush, format, swapchain, D2D, DComp, and shader resource BEFORE
+        // parking the clean D3D11 device warm for 5 minutes (ensures zero leaked swapchain VRAM).
         drop(sharp_backdrop);
         drop(blurred_backdrop);
         drop(all_items);
+        drop(brush_surface);
+        drop(brush_border);
+        drop(brush_text);
+        drop(brush_muted);
+        drop(brush_accent);
+        drop(brush_accent_fill);
+        drop(brush_shadow);
+        drop(brush_hover_fill);
+        drop(fmt_day);
+        drop(fmt_date);
+        drop(fmt_time);
+        drop(fmt_title);
+        drop(fmt_body);
+        drop(fmt_search);
+        drop(fmt_seg);
+        drop(fmt_hint_key);
+        drop(fmt_hint_lbl);
+        drop(dwrite);
         drop(d2d_rt);
         drop(dxgi_surface);
         drop(d2d_factory);
@@ -2679,6 +2714,13 @@ fn run_picker_loop(
         drop(dcomp_target);
         drop(dcomp);
         drop(swap);
+        drop(dummy_srv);
+        drop(placeholder_srv);
+        drop(cb);
+        drop(blend);
+        drop(sampler);
+        drop(ps);
+        drop(vs);
 
         let pre_new = predecoded_new_slot.lock().ok().and_then(|mut g| g.take());
         let pre_old = predecoded_old_slot.lock().ok().and_then(|mut g| g.take());
@@ -2691,21 +2733,15 @@ fn run_picker_loop(
                 predecoded_old: pre_old,
             },
             Some(PendingClose::Random) => {
-                drop(dev);
-                drop(ctx);
-                drop(factory);
+                park_warm_d3d11(dev, ctx, factory);
                 PickerExitAction::Random
             }
             Some(PendingClose::OpenSettings) => {
-                drop(dev);
-                drop(ctx);
-                drop(factory);
+                park_warm_d3d11(dev, ctx, factory);
                 PickerExitAction::OpenSettings
             }
             Some(PendingClose::Dismiss) | None => {
-                drop(dev);
-                drop(ctx);
-                drop(factory);
+                park_warm_d3d11(dev, ctx, factory);
                 PickerExitAction::None
             }
         }
@@ -2744,15 +2780,13 @@ pub fn step_critically_damped_spring(
     }
 }
 
-/// Verifies frame-rate independence (60Hz vs 144Hz vs 240Hz), zero overshoot (even with large
-/// initial drag velocity), and 160 ms open / 120 ms close ease-out timing bounds.
+/// Verifies frame-rate independence (60 / 120 / 144 / 165 / 240 Hz), zero overshoot (even with
+/// large drag flicks or rapid wheel bursts), and 160 ms open / 120 ms close ease-out timing bounds.
 pub fn self_test_spring_and_timings() -> Result<(), String> {
-    let simulate = |hz: u32, init_vel: f32| -> Result<(f32, f32), String> {
+    let simulate = |hz: u32, init_vel: f32, target: f32| -> Result<(f32, f32), String> {
         let mut pos = 0.0f32;
         let mut vel = init_vel;
-        let target = 1.0f32;
         let dt = 1.0 / hz as f32;
-        // 0.25 s is an exact integer frame count at 60 Hz (15), 144 Hz (36), and 240 Hz (60).
         let steps_250ms = ((0.25 * hz as f32).round() as u32).max(1);
         let mut max_pos = 0.0f32;
         let mut pos_at_250ms = 0.0f32;
@@ -2765,8 +2799,8 @@ pub fn self_test_spring_and_timings() -> Result<(), String> {
                 pos_at_250ms = pos;
             }
         }
-        if max_pos > 1.0001 {
-            return Err(format!("Spring overshot target at {hz}Hz (max={max_pos:.6})"));
+        if max_pos > target + 0.0001 {
+            return Err(format!("Spring overshot target {target} at {hz}Hz (max={max_pos:.6})"));
         }
         if (pos - target).abs() > 0.001 {
             return Err(format!("Spring failed to settle at {hz}Hz (pos={pos:.6})"));
@@ -2774,16 +2808,23 @@ pub fn self_test_spring_and_timings() -> Result<(), String> {
         Ok((pos_at_250ms, max_pos))
     };
 
-    let (p60, _) = simulate(60, 0.0)?;
-    let (p144, _) = simulate(144, 0.0)?;
-    let (p240, _) = simulate(240, 0.0)?;
-    if (p60 - p144).abs() > 0.0001 || (p144 - p240).abs() > 0.0001 {
+    let (p60, _) = simulate(60, 0.0, 1.0)?;
+    let (p120, _) = simulate(120, 0.0, 1.0)?;
+    let (p144, _) = simulate(144, 0.0, 1.0)?;
+    let (p240, _) = simulate(240, 0.0, 1.0)?;
+    if (p60 - p120).abs() > 0.0001
+        || (p120 - p144).abs() > 0.0001
+        || (p144 - p240).abs() > 0.0001
+    {
         return Err(format!(
-            "Spring is not frame-rate independent: 60Hz={p60:.5}, 144Hz={p144:.5}, 240Hz={p240:.5}"
+            "Spring is not frame-rate independent: 60Hz={p60:.5}, 120Hz={p120:.5}, 144Hz={p144:.5}, 240Hz={p240:.5}"
         ));
     }
-    // Even with a fast drag release velocity (60 cards/sec), must not overshoot!
-    let _ = simulate(144, 60.0)?;
+    // Check 165 Hz and fast drag flicks + multi-card jumps at 60 / 144 / 165 / 240 Hz with zero overshoot
+    for hz in [60u32, 120, 144, 165, 240] {
+        let _ = simulate(hz, 60.0, 1.0)?;
+        let _ = simulate(hz, 45.0, 5.0)?;
+    }
 
     // Check 160 ms open & 120 ms close ease-out endpoints
     if (ease_out_cubic(0.0) - 0.0).abs() > 1e-6 || (ease_out_cubic(1.0) - 1.0).abs() > 1e-6 {
@@ -2795,9 +2836,24 @@ pub fn self_test_spring_and_timings() -> Result<(), String> {
     Ok(())
 }
 
-/// Measures real monitor-sized Picker open latency from entry to first DComp SwapChain Present.
+pub struct PickerOpenBench {
+    pub cold_median_ms: f64,
+    pub cold_runs: Vec<f64>,
+    pub cold_breakdown: String,
+    pub warm_median_ms: f64,
+    pub warm_runs: Vec<f64>,
+    pub warm_breakdown: String,
+    pub initial_ram_mb: (f64, f64),
+    pub warm_ram_mb: (f64, f64),
+    pub released_ram_mb: (f64, f64),
+}
+
+/// Measures real monitor-sized Picker open latency & idle RAM in BOTH states:
+/// - Cold / Released (no cached D3D11 device; fresh creation)
+/// - Warm (reusing the 5-minute parked D3D11 device)
+///
 /// Uses an offscreen hidden popup at the real active monitor's dimensions so nothing flashes or changes settings.
-pub fn bench_picker_open_ms() -> Result<(f64, Vec<f64>, String), String> {
+pub fn bench_picker_open_states() -> Result<PickerOpenBench, String> {
     let mons = enum_monitors();
     let mon = mons.first().copied().ok_or("No monitor detected")?;
     let w = (mon.work.right - mon.work.left).max(320) as u32;
@@ -2805,18 +2861,19 @@ pub fn bench_picker_open_ms() -> Result<(f64, Vec<f64>, String), String> {
     let wf = w as f32;
     let hf = h as f32;
 
-    // Ensure shader disk cache is warmed (as daemon does at boot).
+    // Ensure shader disk cache is warmed (as daemon does at boot) and start cleanly cold.
     let _ = get_shader_bytecodes()?;
+    release_warm_d3d11_now();
+    let initial_ram_mb = current_memory_mb();
 
-    let mut samples = Vec::with_capacity(3);
-    let mut last_breakdown = String::new();
-    for _ in 0..3 {
+    let run_once = |keep_warm: bool| -> Result<(f64, String, bool), String> {
         let t0 = Instant::now();
-        let (dev, ctx, factory) = create_d3d11_device().ok_or("D3D11 device failed")?;
+        let ((dev, ctx, factory), was_warm) =
+            take_or_create_d3d11().ok_or("D3D11 device failed")?;
         let t_d3d = t0.elapsed().as_secs_f64() * 1000.0;
         let shaders = get_shader_bytecodes()?;
 
-        unsafe {
+        let (elapsed_ms, breakdown) = unsafe {
             let mut vs: Option<ID3D11VertexShader> = None;
             let mut ps: Option<ID3D11PixelShader> = None;
             dev.CreateVertexShader(&shaders.picker_vs, None, Some(&mut vs))
@@ -2965,12 +3022,12 @@ pub fn bench_picker_open_ms() -> Result<(f64, Vec<f64>, String), String> {
             ctx.ClearRenderTargetView(&rtv, &clear);
             let vp = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: wf, Height: hf, MinDepth: 0.0, MaxDepth: 1.0 };
             ctx.RSSetViewports(Some(&[vp]));
-            ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None);
+            ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
             ctx.OMSetBlendState(&blend, None, 0xFFFFFFFF);
             ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
             ctx.VSSetShader(&vs, None);
             ctx.PSSetShader(&ps, None);
-            ctx.PSSetSamplers(0, Some(&[Some(sampler)]));
+            ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
             ctx.VSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
             ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
             let bg_cb = CardCB {
@@ -3010,7 +3067,7 @@ pub fn bench_picker_open_ms() -> Result<(f64, Vec<f64>, String), String> {
                     opacity: p.opacity,
                     border_px: p.border_px,
                     depth_dim: p.depth_dim,
-                    shadow_strength: 0.28,
+                    shadow_strength: 0.18,
                     border_color: DEFAULT_ACCENT,
                     pass_mode: 0.0,
                     backdrop_dim: 0.0,
@@ -3037,17 +3094,86 @@ pub fn bench_picker_open_ms() -> Result<(f64, Vec<f64>, String), String> {
             let _ = swap.Present(0, DXGI_PRESENT(0));
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let t_frame0 = elapsed_ms - t_d3d - t_swap_dcomp - t_d2d;
-            last_breakdown = format!(
+            let breakdown = format!(
                 "d3d_init={t_d3d:.1}ms, swap_dcomp={t_swap_dcomp:.1}ms, d2d_dwrite={t_d2d:.1}ms, frame0={t_frame0:.1}ms"
             );
-            samples.push(elapsed_ms);
 
             let _ = DestroyWindow(hwnd);
+            drop(brush);
+            drop(fmt);
+            drop(dwrite);
+            drop(d2d_rt);
+            drop(dxgi_surface);
+            drop(d2d_factory);
+            drop(rtv);
+            drop(back);
+            drop(visual);
+            drop(target);
+            drop(dcomp);
+            drop(swap);
+            drop(dummy_srv);
+            drop(cb);
+            drop(blend);
+            drop(sampler);
+            drop(ps);
+            drop(vs);
+            (elapsed_ms, breakdown)
+        };
+
+        if keep_warm {
+            park_warm_d3d11(dev, ctx, factory);
+        } else {
+            drop(dev);
+            drop(ctx);
+            drop(factory);
+            trim_working_set();
         }
+        Ok((elapsed_ms, breakdown, was_warm))
+    };
+
+    // 1. Cold state (3 runs, releasing D3D11 each time)
+    let mut cold_runs = Vec::with_capacity(3);
+    let mut cold_breakdown = String::new();
+    for _ in 0..3 {
+        let (ms, bd, _) = run_once(false)?;
+        cold_runs.push(ms);
+        cold_breakdown = bd;
     }
-    let mut sorted = samples.clone();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    Ok((sorted[sorted.len() / 2], samples, last_breakdown))
+
+    // 2. Warm the cache with one open/close, then measure 3 warm opens & warm idle RAM.
+    let _ = run_once(true)?;
+    let mut warm_runs = Vec::with_capacity(3);
+    let mut warm_breakdown = String::new();
+    for _ in 0..3 {
+        let (ms, bd, was_warm) = run_once(true)?;
+        if !was_warm {
+            return Err("Warm benchmark run unexpectedly created a cold device".into());
+        }
+        warm_runs.push(ms);
+        warm_breakdown = bd;
+    }
+    let warm_ram_mb = current_memory_mb();
+
+    // 3. Release warm D3D11 device (as happens after 5 min idle) & measure released idle RAM.
+    release_warm_d3d11_now();
+    let released_ram_mb = current_memory_mb();
+
+    let mut cold_sorted = cold_runs.clone();
+    cold_sorted.sort_by(|a, b| a.total_cmp(b));
+    let mut warm_sorted = warm_runs.clone();
+    warm_sorted.sort_by(|a, b| a.total_cmp(b));
+
+    Ok(PickerOpenBench {
+        cold_median_ms: cold_sorted[cold_sorted.len() / 2],
+        cold_runs,
+        cold_breakdown,
+        warm_median_ms: warm_sorted[warm_sorted.len() / 2],
+        warm_runs,
+        warm_breakdown,
+        initial_ram_mb,
+        warm_ram_mb,
+        released_ram_mb,
+    })
 }
 
 fn wrap_mod(val: i32, m: usize) -> usize {

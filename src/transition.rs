@@ -10,7 +10,7 @@ use rand::Rng;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{
@@ -33,7 +33,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, DXGI_PRESENT, DXGI_SCALING_STRETCH,
+    IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISwapChain1, DXGI_PRESENT, DXGI_SCALING_STRETCH,
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Graphics::Dwm::DwmFlush;
@@ -55,6 +55,149 @@ const FIXED_FEATHER: f32 = 0.055;
 const FIXED_INTENSITY: f32 = 1.0;
 const FIXED_HOLD_MS: f32 = 420.0;
 static TRANSITION_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+/// Keep the D3D11 device warm for 5 minutes after the picker / transition finishes, then release it.
+pub const WARM_D3D_TTL: Duration = Duration::from_secs(300);
+
+pub type D3D11Bundle = (ID3D11Device, ID3D11DeviceContext, IDXGIFactory2);
+
+struct WarmD3DEntry {
+    dev: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    factory: IDXGIFactory2,
+    last_used: Instant,
+}
+
+// SAFETY: Ownership is moved exclusively in/out under WARM_D3D mutex (never accessed concurrently),
+// and the D3D11 device is created thread-safe (without SINGLETHREADED flag).
+unsafe impl Send for WarmD3DEntry {}
+
+static WARM_D3D: Mutex<Option<WarmD3DEntry>> = Mutex::new(None);
+
+/// Returns `(d3d_bundle, was_warm)`. Reuses a warm D3D11 device if one was used within the last
+/// 5 minutes and is still healthy; otherwise creates a fresh hardware device.
+pub fn take_or_create_d3d11() -> Option<(D3D11Bundle, bool)> {
+    let cached = WARM_D3D
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(entry) = cached {
+        let healthy = unsafe { entry.dev.GetDeviceRemovedReason().is_ok() };
+        if healthy && entry.last_used.elapsed() < WARM_D3D_TTL {
+            return Some(((entry.dev, entry.ctx, entry.factory), true));
+        }
+        drop(entry);
+    }
+    create_d3d11_device().map(|d| (d, false))
+}
+
+/// Parks a clean D3D11 device (with all swapchains/textures already dropped) for up to 5 minutes.
+/// Calls `ClearState` + `Flush` + `IDXGIDevice3::Trim` + `trim_working_set` to keep idle RAM low.
+pub fn park_warm_d3d11(dev: ID3D11Device, ctx: ID3D11DeviceContext, factory: IDXGIFactory2) {
+    unsafe {
+        if dev.GetDeviceRemovedReason().is_err() {
+            drop(ctx);
+            drop(factory);
+            drop(dev);
+            trim_working_set();
+            return;
+        }
+        ctx.ClearState();
+        ctx.Flush();
+        if let Ok(dxgi3) = dev.cast::<IDXGIDevice3>() {
+            dxgi3.Trim();
+        }
+    }
+    let old = {
+        let mut guard = WARM_D3D.lock().unwrap_or_else(|e| e.into_inner());
+        guard.replace(WarmD3DEntry {
+            dev,
+            ctx,
+            factory,
+            last_used: Instant::now(),
+        })
+    };
+    drop(old);
+    trim_working_set();
+}
+
+/// Releases the parked D3D11 device if it has been idle for at least `ttl`. Returns true if released.
+pub fn release_warm_d3d11_if_expired(ttl: Duration) -> bool {
+    let to_drop = {
+        let mut guard = WARM_D3D.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|e| e.last_used.elapsed() >= ttl) {
+            guard.take()
+        } else {
+            None
+        }
+    };
+    if let Some(entry) = to_drop {
+        drop(entry);
+        trim_working_set();
+        true
+    } else {
+        false
+    }
+}
+
+/// Unconditionally drops any parked warm D3D11 device and trims the working set.
+pub fn release_warm_d3d11_now() -> bool {
+    let to_drop = WARM_D3D
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(entry) = to_drop {
+        drop(entry);
+        trim_working_set();
+        true
+    } else {
+        false
+    }
+}
+
+pub fn is_warm_d3d11_cached() -> bool {
+    WARM_D3D
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+}
+
+/// Verifies cold creation -> warm park -> warm reuse -> expiry hold -> expiry release.
+pub fn self_test_warm_d3d_cache() -> Result<(), String> {
+    release_warm_d3d11_now();
+    if is_warm_d3d11_cached() {
+        return Err("Cache was not empty after release_warm_d3d11_now".into());
+    }
+    let ((dev, ctx, fac), was_warm_1) =
+        take_or_create_d3d11().ok_or("Cold take_or_create_d3d11 failed")?;
+    if was_warm_1 {
+        return Err("First acquisition should be cold (was_warm=false)".into());
+    }
+    park_warm_d3d11(dev, ctx, fac);
+    if !is_warm_d3d11_cached() {
+        return Err("Device was not parked in warm cache".into());
+    }
+    let ((dev2, ctx2, fac2), was_warm_2) =
+        take_or_create_d3d11().ok_or("Warm take_or_create_d3d11 failed")?;
+    if !was_warm_2 {
+        return Err("Second acquisition should reuse warm D3D11 device".into());
+    }
+    park_warm_d3d11(dev2, ctx2, fac2);
+
+    // Must NOT release before TTL (5 min)
+    if release_warm_d3d11_if_expired(WARM_D3D_TTL) {
+        return Err("Warm device released prematurely before 5-minute TTL".into());
+    }
+    std::thread::sleep(Duration::from_millis(25));
+    // Must release once elapsed >= TTL
+    if !release_warm_d3d11_if_expired(Duration::from_millis(15)) {
+        return Err("Warm device did not release after TTL elapsed".into());
+    }
+    if is_warm_d3d11_cached() {
+        return Err("Warm device still present after expiry release".into());
+    }
+    Ok(())
+}
 
 fn ease_out_smooth(t: f32) -> f32 {
     let u = 1.0 - t.clamp(0.0, 1.0);
@@ -322,7 +465,7 @@ pub fn run_transition_fast(
     };
     let rand_corner = rng.gen_range(0..4);
 
-    let (dev, ctx, factory) = match reused_d3d.or_else(create_d3d11_device) {
+    let (dev, ctx, factory) = match reused_d3d.or_else(|| take_or_create_d3d11().map(|(d, _)| d)) {
         Some(v) => v,
         None => {
             let single = if targets.len() == 1 && all_monitors.len() > 1 {
@@ -792,13 +935,16 @@ pub fn run_transition_fast(
         for ov in overlays {
             let _ = DestroyWindow(ov.hwnd);
         }
+        drop(new_srv);
+        drop(cb);
+        drop(sampler);
+        drop(ps);
+        drop(vs);
     }
 
-    // Release 100% of temporary GPU/decoded memory right back to Windows!
-    drop(dev);
-    drop(ctx);
-    drop(factory);
-    trim_working_set();
+    // Keep the clean D3D11 device warm for 5 minutes (swapchains/textures already freed),
+    // then the daemon timer releases it back to cold idle RAM automatically.
+    park_warm_d3d11(dev, ctx, factory);
 }
 
 pub fn self_test_transition_shader() -> Result<[u8; 4], String> {

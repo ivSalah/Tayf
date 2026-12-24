@@ -16,6 +16,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::ProcessStatus::{
     K32EmptyWorkingSet, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
@@ -91,14 +92,26 @@ pub fn trim_working_set() {
 }
 
 pub fn current_working_set_mb() -> f64 {
+    current_memory_mb().0
+}
+
+/// Returns `(working_set_mb, private_commit_mb)` for the current process.
+pub fn current_memory_mb() -> (f64, f64) {
     unsafe {
-        let mut pmc = PROCESS_MEMORY_COUNTERS::default();
-        let cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, cb).as_bool() {
-            return pmc.WorkingSetSize as f64 / (1024.0 * 1024.0);
+        let mut pmc = PROCESS_MEMORY_COUNTERS_EX::default();
+        let cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        if K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS,
+            cb,
+        )
+        .as_bool()
+        {
+            const MB: f64 = 1024.0 * 1024.0;
+            return (pmc.WorkingSetSize as f64 / MB, pmc.PrivateUsage as f64 / MB);
         }
     }
-    0.0
+    (0.0, 0.0)
 }
 
 pub fn cursor_pos() -> POINT {

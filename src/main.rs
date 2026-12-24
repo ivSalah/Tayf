@@ -228,6 +228,15 @@ fn run_self_test(out_path: Option<&str>) {
         }
     }
 
+    // 14. Verify 5-minute warm D3D11 device cache lifecycle (cold -> park -> warm reuse -> expiry release).
+    match transition::self_test_warm_d3d_cache() {
+        Ok(()) => lines.push("WARM_D3D_CACHE_LIFECYCLE=OK (TTL=300s)".into()),
+        Err(e) => {
+            lines.push(format!("WARM_D3D_CACHE_LIFECYCLE=FAIL ({e})"));
+            ok = false;
+        }
+    }
+
     lines.push(format!("RESULT={}", if ok { "PASS" } else { "FAIL" }));
     let report = lines.join("\n");
     if let Some(p) = out_path {
@@ -247,19 +256,49 @@ fn run_self_test(out_path: Option<&str>) {
 fn run_benchmark(out_path: Option<&str>) {
     let mut lines = Vec::new();
     let cfg = config::AppConfig::load();
-    lines.push(format!("STARTUP_WORKING_SET_MB={:.2}", win_util::current_working_set_mb()));
+    let (start_ws, start_priv) = win_util::current_memory_mb();
+    lines.push(format!(
+        "STARTUP_IDLE_RAM_MB=WS:{start_ws:.2} Private:{start_priv:.2}"
+    ));
 
-    match picker::bench_picker_open_ms() {
-        Ok((med, runs, breakdown)) => {
+    match picker::bench_picker_open_states() {
+        Ok(b) => {
             lines.push(format!(
-                "PICKER_OPEN_MS_MEDIAN={med:.2} (runs={:.2}, {:.2}, {:.2})",
-                runs.first().copied().unwrap_or(0.0),
-                runs.get(1).copied().unwrap_or(0.0),
-                runs.get(2).copied().unwrap_or(0.0)
+                "IDLE_RAM_INITIAL_TRIMMED_MB=WS:{:.2} Private:{:.2}",
+                b.initial_ram_mb.0, b.initial_ram_mb.1
             ));
-            lines.push(format!("PICKER_OPEN_BREAKDOWN={breakdown}"));
+            lines.push(format!(
+                "PICKER_OPEN_COLD_MS_MEDIAN={:.2} (runs={:.2}, {:.2}, {:.2})",
+                b.cold_median_ms,
+                b.cold_runs.first().copied().unwrap_or(0.0),
+                b.cold_runs.get(1).copied().unwrap_or(0.0),
+                b.cold_runs.get(2).copied().unwrap_or(0.0)
+            ));
+            lines.push(format!("PICKER_OPEN_COLD_BREAKDOWN={}", b.cold_breakdown));
+            lines.push(format!(
+                "PICKER_OPEN_WARM_MS_MEDIAN={:.2} (runs={:.2}, {:.2}, {:.2})",
+                b.warm_median_ms,
+                b.warm_runs.first().copied().unwrap_or(0.0),
+                b.warm_runs.get(1).copied().unwrap_or(0.0),
+                b.warm_runs.get(2).copied().unwrap_or(0.0)
+            ));
+            lines.push(format!("PICKER_OPEN_WARM_BREAKDOWN={}", b.warm_breakdown));
+            let speedup = if b.warm_median_ms > 0.01 {
+                b.cold_median_ms / b.warm_median_ms
+            } else {
+                0.0
+            };
+            lines.push(format!("PICKER_OPEN_WARM_SPEEDUP={speedup:.2}x"));
+            lines.push(format!(
+                "IDLE_RAM_WARM_5MIN_MB=WS:{:.2} Private:{:.2}",
+                b.warm_ram_mb.0, b.warm_ram_mb.1
+            ));
+            lines.push(format!(
+                "IDLE_RAM_RELEASED_POST_5MIN_MB=WS:{:.2} Private:{:.2}",
+                b.released_ram_mb.0, b.released_ram_mb.1
+            ));
         }
-        Err(e) => lines.push(format!("PICKER_OPEN_MS=ERR ({e})")),
+        Err(e) => lines.push(format!("PICKER_OPEN_BENCH=ERR ({e})")),
     }
 
     match transition::bench_click_to_first_frame(&cfg) {
@@ -273,10 +312,10 @@ fn run_benchmark(out_path: Option<&str>) {
         Err(e) => lines.push(format!("CLICK_TO_FIRST_FRAME=ERR ({e})")),
     }
 
-    win_util::trim_working_set();
+    transition::release_warm_d3d11_now();
+    let (end_ws, end_priv) = win_util::current_memory_mb();
     lines.push(format!(
-        "POST_BENCH_TRIMMED_WORKING_SET_MB={:.2}",
-        win_util::current_working_set_mb()
+        "POST_BENCH_RELEASED_RAM_MB=WS:{end_ws:.2} Private:{end_priv:.2}"
     ));
 
     let report = lines.join("\n");
