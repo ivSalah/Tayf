@@ -212,11 +212,76 @@ enum LoadState {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum ColorMood {
+    All,
+    Warm,
+    Emerald,
+    Cool,
+    Violet,
+    Mono,
+}
+
+impl ColorMood {
+    const ALL_DOTS: &'static [(ColorMood, &'static str, (f32, f32, f32))] = &[
+        (ColorMood::All, "All", (0.604, 0.631, 0.678)),
+        (ColorMood::Warm, "Warm", (0.878, 0.545, 0.420)),
+        (ColorMood::Emerald, "Emerald", (0.424, 0.761, 0.553)),
+        (ColorMood::Cool, "Cool", (0.478, 0.635, 0.969)),
+        (ColorMood::Violet, "Violet", (0.706, 0.541, 0.937)),
+        (ColorMood::Mono, "Neutral", (0.553, 0.580, 0.635)),
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Warm => "Warm",
+            Self::Emerald => "Emerald",
+            Self::Cool => "Cool",
+            Self::Violet => "Violet",
+            Self::Mono => "Neutral",
+        }
+    }
+}
+
+fn classify_color_mood(rgb: [f32; 4]) -> ColorMood {
+    let (r, g, b) = (rgb[0], rgb[1], rgb[2]);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    let sat = if max > 0.001 { delta / max } else { 0.0 };
+    if sat < 0.16 || max < 0.14 {
+        return ColorMood::Mono;
+    }
+    let mut hue = if delta < 0.0001 {
+        0.0
+    } else if (max - r).abs() < 0.0001 {
+        60.0 * (((g - b) / delta) % 6.0)
+    } else if (max - g).abs() < 0.0001 {
+        60.0 * ((b - r) / delta + 2.0)
+    } else {
+        60.0 * ((r - g) / delta + 4.0)
+    };
+    if hue < 0.0 {
+        hue += 360.0;
+    }
+    if !(55.0..330.0).contains(&hue) {
+        ColorMood::Warm
+    } else if hue < 175.0 {
+        ColorMood::Emerald
+    } else if hue < 255.0 {
+        ColorMood::Cool
+    } else {
+        ColorMood::Violet
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum StateAction {
     OpenSettings,
     Retry,
     ClearSearch,
     ClearFavorites,
+    ClearMood,
     SwitchSource,
 }
 
@@ -1380,6 +1445,7 @@ fn run_picker_loop(
         let mut all_items: Vec<PickerItem> = Vec::new();
         let mut filtered_indices: Vec<usize> = Vec::new();
         let mut favorites_only = false;
+        let mut active_mood = ColorMood::All;
         let mut is_searching = false;
         let mut ignore_next_char = false;
         let mut search_query = String::new();
@@ -1461,6 +1527,7 @@ fn run_picker_loop(
         let rebuild_filter = |all: &[PickerItem],
                               cfg: &AppConfig,
                               fav_only: bool,
+                              mood: ColorMood,
                               query: &str,
                               out: &mut Vec<usize>| {
             out.clear();
@@ -1469,12 +1536,47 @@ fn run_picker_loop(
                 if !item.is_online && fav_only && !cfg.is_favorite(&item.full_path.to_string_lossy()) {
                     continue;
                 }
+                if mood != ColorMood::All
+                    && (item.thumb_state != ThumbState::Loaded
+                        || classify_color_mood(item.accent) != mood)
+                {
+                    continue;
+                }
                 if !q.is_empty() && !item.is_online && !item.name.to_lowercase().contains(&q) {
                     continue;
                 }
                 out.push(i);
             }
         };
+
+        // Minimal color mood dot hit rects sitting quietly to the right of search_rect (zero overlap!).
+        let mood_pill_h = (search_rect.bottom - search_rect.top) * 0.78;
+        let mood_cy = (search_rect.top + search_rect.bottom) * 0.5;
+        let mood_dot_r = (5.5 * ui_s).clamp(4.0, 8.0);
+        let mood_dot_gap = (19.0 * ui_s).clamp(14.0, 26.0);
+        let mood_pad_x = 12.0 * ui_s;
+        let mood_pill_w = mood_pad_x * 2.0 + mood_dot_gap * (ColorMood::ALL_DOTS.len() as f32 - 1.0) + mood_dot_r * 2.0;
+        let mood_pill_rect = D2D_RECT_F {
+            left: search_rect.right + 12.0 * ui_s,
+            top: mood_cy - mood_pill_h * 0.5,
+            right: search_rect.right + 12.0 * ui_s + mood_pill_w,
+            bottom: mood_cy + mood_pill_h * 0.5,
+        };
+        let show_mood_dots = cfg.feature_color_mood && mood_pill_rect.right < wf - 20.0 * ui_s;
+        struct MoodDot {
+            mood: ColorMood,
+            x: f32,
+            y: f32,
+            rgb: (f32, f32, f32),
+        }
+        let mood_dot_centers: Vec<MoodDot> = ColorMood::ALL_DOTS
+            .iter()
+            .enumerate()
+            .map(|(i, &(mood, _, rgb))| {
+                let x = mood_pill_rect.left + mood_pad_x + mood_dot_r + i as f32 * mood_dot_gap;
+                MoodDot { mood, x, y: mood_cy, rgb }
+            })
+            .collect();
 
         let begin_online_download = |id: String,
                                      url: String,
@@ -1744,7 +1846,7 @@ fn run_picker_loop(
                                 hover_spring: Spring1D::new(0.0, OMEGA_HOVER),
                             });
                         }
-                        rebuild_filter(&all_items, cfg, favorites_only, &search_query, &mut filtered_indices);
+                        rebuild_filter(&all_items, cfg, favorites_only, active_mood, &search_query, &mut filtered_indices);
                         load_state = if all_items.is_empty() {
                             LoadState::Empty
                         } else {
@@ -1797,7 +1899,7 @@ fn run_picker_loop(
                                 hover_spring: Spring1D::new(0.0, OMEGA_HOVER),
                             });
                         }
-                        rebuild_filter(&all_items, cfg, favorites_only, &search_query, &mut filtered_indices);
+                        rebuild_filter(&all_items, cfg, favorites_only, active_mood, &search_query, &mut filtered_indices);
                         load_state = if all_items.is_empty() {
                             LoadState::Empty
                         } else {
@@ -1812,6 +1914,9 @@ fn run_picker_loop(
                                 item.accent = accent;
                                 item.srv = Some(srv);
                                 item.thumb_state = ThumbState::Loaded;
+                                if active_mood != ColorMood::All {
+                                    rebuild_filter(&all_items, cfg, favorites_only, active_mood, &search_query, &mut filtered_indices);
+                                }
                             } else {
                                 item.thumb_state = ThumbState::Failed;
                             }
@@ -1841,6 +1946,9 @@ fn run_picker_loop(
                                 item.accent = accent;
                                 item.srv = Some(srv);
                                 item.thumb_state = ThumbState::Loaded;
+                                if active_mood != ColorMood::All {
+                                    rebuild_filter(&all_items, cfg, favorites_only, active_mood, &search_query, &mut filtered_indices);
+                                }
                             } else {
                                 item.thumb_state = ThumbState::Failed;
                             }
@@ -2028,6 +2136,7 @@ fn run_picker_loop(
                         mouse_y = my;
                         if !rect_contains(search_rect, mx, my)
                             && !rect_contains(seg_outer, mx, my)
+                            && !(show_mood_dots && rect_contains(mood_pill_rect, mx, my))
                             && state_btn_hit.map(|(r, _)| !rect_contains(r, mx, my)).unwrap_or(true)
                         {
                             drag_active = true;
@@ -2055,6 +2164,21 @@ fn run_picker_loop(
                             scroll_spring.set_target(proj);
                         } else if rect_contains(search_rect, mx, my) {
                             is_searching = true;
+                        } else if show_mood_dots && rect_contains(mood_pill_rect, mx, my) {
+                            is_searching = false;
+                            if let Some(dot) = mood_dot_centers.iter().min_by(|a, b| {
+                                (a.x - mx).abs().total_cmp(&(b.x - mx).abs())
+                            }) {
+                                active_mood = if active_mood == dot.mood {
+                                    ColorMood::All
+                                } else {
+                                    dot.mood
+                                };
+                                rebuild_filter(&all_items, cfg, favorites_only, active_mood, &search_query, &mut filtered_indices);
+                                scroll_spring.snap(0.0);
+                                toast_text = format!("Mood · {}", active_mood.name());
+                                toast_until = Instant::now() + Duration::from_millis(1100);
+                            }
                         } else if rect_contains(seg_local_rect, mx, my) {
                             is_searching = false;
                             if cfg.source_mode != SourceMode::Local {
@@ -2088,11 +2212,15 @@ fn run_picker_loop(
                                     StateAction::ClearSearch => {
                                         is_searching = false;
                                         search_query.clear();
-                                        rebuild_filter(&all_items, cfg, favorites_only, "", &mut filtered_indices);
+                                        rebuild_filter(&all_items, cfg, favorites_only, active_mood, "", &mut filtered_indices);
                                     }
                                     StateAction::ClearFavorites => {
                                         favorites_only = false;
-                                        rebuild_filter(&all_items, cfg, false, &search_query, &mut filtered_indices);
+                                        rebuild_filter(&all_items, cfg, false, active_mood, &search_query, &mut filtered_indices);
+                                    }
+                                    StateAction::ClearMood => {
+                                        active_mood = ColorMood::All;
+                                        rebuild_filter(&all_items, cfg, favorites_only, ColorMood::All, &search_query, &mut filtered_indices);
                                     }
                                     StateAction::SwitchSource => {
                                         let next = match cfg.source_mode {
@@ -2209,10 +2337,11 @@ fn run_picker_loop(
                             if peek_active || peek_spring.pos > 0.05 {
                                 peek_active = false;
                                 peek_spring.set_target(0.0);
-                            } else if is_searching || !search_query.is_empty() {
+                            } else if is_searching || !search_query.is_empty() || active_mood != ColorMood::All {
                                 is_searching = false;
                                 search_query.clear();
-                                rebuild_filter(&all_items, cfg, favorites_only, "", &mut filtered_indices);
+                                active_mood = ColorMood::All;
+                                rebuild_filter(&all_items, cfg, favorites_only, ColorMood::All, "", &mut filtered_indices);
                             } else {
                                 if !cfg.reduce_motion && open_spring.pos < 0.85 {
                                     reverse_open_on_close = true;
@@ -2294,7 +2423,7 @@ fn run_picker_loop(
                             if search_query.pop().is_none() {
                                 is_searching = false;
                             }
-                            rebuild_filter(&all_items, cfg, favorites_only, &search_query, &mut filtered_indices);
+                            rebuild_filter(&all_items, cfg, favorites_only, active_mood, &search_query, &mut filtered_indices);
                             scroll_spring.snap(0.0);
                         }
                         0x27 | 0x28 | 0x44 if !is_searching || vk != 0x44 => {
@@ -2405,6 +2534,7 @@ fn run_picker_loop(
                                         &all_items,
                                         cfg,
                                         favorites_only,
+                                        active_mood,
                                         &search_query,
                                         &mut filtered_indices,
                                     );
@@ -2416,6 +2546,7 @@ fn run_picker_loop(
                                     &all_items,
                                     cfg,
                                     favorites_only,
+                                    active_mood,
                                     &search_query,
                                     &mut filtered_indices,
                                 );
@@ -2425,6 +2556,7 @@ fn run_picker_loop(
                                         &all_items,
                                         cfg,
                                         false,
+                                        active_mood,
                                         &search_query,
                                         &mut filtered_indices,
                                     );
@@ -2634,6 +2766,7 @@ fn run_picker_loop(
                                 &all_items,
                                 cfg,
                                 favorites_only,
+                                active_mood,
                                 &search_query,
                                 &mut filtered_indices,
                             );
@@ -2721,6 +2854,7 @@ fn run_picker_loop(
                 all_items.clear();
                 filtered_indices.clear();
                 search_query.clear();
+                active_mood = ColorMood::All;
                 scroll_spring.snap(0.0);
                 download_rx = None;
                 download_status = None;
@@ -3793,6 +3927,33 @@ fn run_picker_loop(
                 DWRITE_MEASURING_MODE_NATURAL,
             );
 
+            // 2b. Minimal Color Mood filter dots (quiet pill beside search box, zero overlap).
+            if show_mood_dots {
+                let mood_rad = mood_pill_h * 0.5;
+                draw_rounded_soft_shadow(&d2d_rt, mood_pill_rect, mood_rad, &brush_shadow, ui_s, shadow_strength * 0.55 * open_ease);
+                let mood_rr = D2D1_ROUNDED_RECT { rect: mood_pill_rect, radiusX: mood_rad, radiusY: mood_rad };
+                d2d_rt.FillRoundedRectangle(&mood_rr, &brush_surface);
+                d2d_rt.DrawRoundedRectangle(&mood_rr, &brush_border, 1.0 * ui_s, None);
+                for dot in &mood_dot_centers {
+                    let (m, dx, dy, (dr, dg, db)) = (dot.mood, dot.x, dot.y, dot.rgb);
+                    let selected = active_mood == m;
+                    let hovered = ((mouse_x - dx).powi(2) + (mouse_y - dy).powi(2)).sqrt() <= mood_dot_r + 4.0 * ui_s;
+                    let r = if selected { mood_dot_r * 1.15 } else if hovered { mood_dot_r * 1.08 } else { mood_dot_r * 0.88 };
+                    let ell = D2D1_ELLIPSE { point: D2D_POINT_2F { x: dx, y: dy }, radiusX: r, radiusY: r };
+                    if m == ColorMood::All {
+                        d2d_rt.DrawEllipse(&ell, if selected { &brush_text } else { &brush_muted }, if selected { 1.8 * ui_s } else { 1.3 * ui_s }, None);
+                    } else {
+                        brush_star.SetColor(&D2D1_COLOR_F { r: dr, g: dg, b: db, a: (if selected || hovered { 0.98 } else { 0.72 }) * open_ease });
+                        d2d_rt.FillEllipse(&ell, &brush_star);
+                        if selected {
+                            let ring = D2D1_ELLIPSE { point: D2D_POINT_2F { x: dx, y: dy }, radiusX: r + 2.5 * ui_s, radiusY: r + 2.5 * ui_s };
+                            d2d_rt.DrawEllipse(&ring, &brush_text, 1.3 * ui_s, None);
+                        }
+                    }
+                }
+                brush_star.SetColor(&D2D1_COLOR_F { r: 0.96, g: 0.79, b: 0.42, a: 0.98 * open_ease });
+            }
+
             // 3. Clickable Local / Wallhaven segmented toggle (top-right).
             draw_rounded_soft_shadow(&d2d_rt, seg_outer, ctrl_rad, &brush_shadow, ui_s, shadow_strength * 0.65 * open_ease);
             let seg_rr = D2D1_ROUNDED_RECT { rect: seg_outer, radiusX: ctrl_rad, radiusY: ctrl_rad };
@@ -3866,6 +4027,13 @@ fn run_picker_loop(
                                 format!("Nothing matched \"{}\". Try another name or clear search.", search_query),
                                 "Clear Search",
                                 StateAction::ClearSearch,
+                            )
+                        } else if active_mood != ColorMood::All {
+                            (
+                                "No matching color mood",
+                                format!("No loaded wallpapers matched the {} mood.", active_mood.name()),
+                                "Show All Colors",
+                                StateAction::ClearMood,
                             )
                         } else if favorites_only {
                             (

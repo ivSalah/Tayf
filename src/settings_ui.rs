@@ -829,6 +829,15 @@ impl SettingsApp {
             {
                 dirty = true;
             }
+            if ui
+                .checkbox(
+                    &mut self.cfg.feature_color_mood,
+                    "Color mood (minimal color dots to filter wallpapers by dominant tone)",
+                )
+                .changed()
+            {
+                dirty = true;
+            }
         });
 
         // Day / Night folders
