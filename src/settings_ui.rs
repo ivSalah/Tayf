@@ -838,6 +838,15 @@ impl SettingsApp {
             {
                 dirty = true;
             }
+            if ui
+                .checkbox(
+                    &mut self.cfg.feature_surprise_me,
+                    "Surprise me (press R to spin to a random wallpaper)",
+                )
+                .changed()
+            {
+                dirty = true;
+            }
         });
 
         // Day / Night folders

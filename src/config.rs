@@ -311,6 +311,7 @@ pub struct AppConfig {
     pub feature_undo: bool,
     pub feature_monitor_throw: bool,
     pub feature_color_mood: bool,
+    pub feature_surprise_me: bool,
 
     // State
     pub favorites: Vec<String>,
@@ -363,6 +364,7 @@ impl Default for AppConfig {
             feature_undo: true,
             feature_monitor_throw: true,
             feature_color_mood: true,
+            feature_surprise_me: true,
             favorites: Vec::new(),
             last_wallpaper: String::new(),
             previous_wallpaper: String::new(),

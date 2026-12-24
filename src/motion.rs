@@ -164,6 +164,8 @@ pub const OMEGA_HOVER: f32 = 22.0;
 pub const OMEGA_PEEK: f32 = 20.0;
 pub const OMEGA_MORPH: f32 = 17.5;
 pub const OMEGA_ACCENT: f32 = 10.0;
+/// Surprise-me spin decay rate: x(t) = x0 * e^(-5 t) -> within half a card of a 20-card spin in ~0.7 s.
+pub const SURPRISE_OMEGA: f32 = 5.0;
 pub const MOMENTUM_DECAY_LAMBDA: f32 = 5.2;
 pub const EXPAND_DURATION_SECS: f32 = 0.500;
 pub const SOFT_RETURN_DURATION_SECS: f32 = 0.160;
@@ -269,6 +271,31 @@ pub fn self_test_motion() -> Result<(), String> {
         return Err(format!(
             "expand_bezier mismatch: b0={b0}, b30={b30:.4}, b50={b50:.4}, b70={b70:.4}, b1={b1}"
         ));
+    }
+
+    // Verify Surprise-me spin: monotonic deceleration, zero overshoot, lands within 0.02 card
+    // in under 1.6 s at both 60 Hz and 180 Hz (max spin distance is 28 cards).
+    for hz in [60.0_f32, 180.0] {
+        let steps = 28.0_f32;
+        let mut s = Spring1D::new(0.0, SURPRISE_OMEGA);
+        s.set_target(steps);
+        s.vel = SURPRISE_OMEGA * steps;
+        let dt = 1.0 / hz;
+        let mut t = 0.0_f32;
+        let mut prev_pos = 0.0_f32;
+        let mut prev_vel = s.vel;
+        while (s.pos - s.target).abs() >= 0.02 && t < 3.0 {
+            s.step(dt);
+            t += dt;
+            if s.pos > steps + 1e-4 || s.pos < prev_pos - 1e-5 || s.vel > prev_vel + 1e-3 {
+                return Err(format!("Surprise spin not monotonic/decelerating at {hz} Hz (t={t:.3})"));
+            }
+            prev_pos = s.pos;
+            prev_vel = s.vel;
+        }
+        if t >= 1.6 {
+            return Err(format!("Surprise spin too slow at {hz} Hz: {t:.3}s"));
+        }
     }
     Ok(())
 }

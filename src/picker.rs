@@ -4,7 +4,7 @@ use crate::motion::{
     ease_out_cubic, expand_bezier, project_momentum_target, Spring1D, SpringColor,
     EXPAND_DURATION_SECS, MOMENTUM_DECAY_LAMBDA, OMEGA_ACCENT, OMEGA_CLOSE, OMEGA_HOVER,
     OMEGA_MORPH, OMEGA_OPEN, OMEGA_PEEK, OMEGA_SCROLL, REDUCE_MOTION_DURATION_SECS,
-    SOFT_RETURN_DURATION_SECS,
+    SOFT_RETURN_DURATION_SECS, SURPRISE_OMEGA,
 };
 use crate::shaders::get_shader_bytecodes;
 use crate::transition::{
@@ -1469,6 +1469,8 @@ fn run_picker_loop(
 
         // Feature 1 (Peek): Hold Space to smoothly preview selected wallpaper full screen
         let mut peek_spring = Spring1D::new(0.0, OMEGA_PEEK);
+        // Feature 5 (Surprise me): R spins the carousel with exponential momentum decay.
+        let mut surprise_spinning = false;
         let mut peek_active = false;
         let mut peek_full_srv: Option<(PathBuf, ID3D11ShaderResourceView, u32, u32)> = None;
 
@@ -2039,6 +2041,17 @@ fn run_picker_loop(
                 if closing_since.is_some() {
                     continue;
                 }
+                // Any real user input interrupts a Surprise spin from its live position.
+                if surprise_spinning
+                    && matches!(
+                        ev,
+                        PickerEvent::KeyDown(..) | PickerEvent::Wheel(_) | PickerEvent::MouseDown(..)
+                    )
+                {
+                    surprise_spinning = false;
+                    scroll_spring.omega = OMEGA_SCROLL;
+                    scroll_spring.set_target(scroll_spring.pos.round());
+                }
                 // Mid-flight interruptibility during Expand (before desktop handoff commits at ~220 ms)
                 if let Some(ref mut exp) = expand_state {
                     let can_cancel = exp.phase == ExpandPhase::Growing && !exp.handoff_spawned;
@@ -2574,6 +2587,36 @@ fn run_picker_loop(
                                 if matches!(load_state, LoadState::Error { .. }) {
                                     load_state = LoadState::Loading;
                                     active_gen = start_source_load(cfg, None, &source_gen, &src_tx);
+                                } else if cfg.feature_surprise_me && filtered_indices.len() > 1 {
+                                    use rand::Rng;
+                                    let n = filtered_indices.len();
+                                    let mut rng = rand::thread_rng();
+                                    // Distinct pick (1..n steps away) plus full laps so the spin
+                                    // always travels at least 12 cards.
+                                    let offset = rng.gen_range(1..n);
+                                    let mut steps = offset;
+                                    while steps < 12 {
+                                        steps += n;
+                                    }
+                                    let base = scroll_spring.pos.round();
+                                    let target = base + steps as f32;
+                                    // Large libraries: start the spin 20 cards before the pick so it
+                                    // never streaks through thousands of cards (stays readable).
+                                    let spin_from = if steps > 28 { target - 20.0 } else { base };
+                                    if cfg.reduce_motion {
+                                        scroll_spring.snap(target);
+                                        toast_text = "Surprise pick (Enter to apply)".into();
+                                        toast_until = Instant::now() + Duration::from_millis(1400);
+                                    } else {
+                                        // v = omega * distance gives x(t) = x0 * e^(-omega t):
+                                        // pure exponential momentum decay, zero overshoot.
+                                        let dist = target - spin_from;
+                                        scroll_spring.omega = SURPRISE_OMEGA;
+                                        scroll_spring.pos = spin_from;
+                                        scroll_spring.set_target(target);
+                                        scroll_spring.vel = SURPRISE_OMEGA * dist;
+                                        surprise_spinning = true;
+                                    }
                                 } else {
                                     dismiss_spring.pos = cur_vis_alpha.clamp(0.05, 1.0);
                                     dismiss_spring.vel = 0.0;
@@ -2907,6 +2950,16 @@ fn run_picker_loop(
 
             if !drag_active && expand_state.is_none() {
                 scroll_spring.step(dt);
+            }
+            if surprise_spinning && (scroll_spring.pos - scroll_spring.target).abs() < 0.02 {
+                surprise_spinning = false;
+                scroll_spring.omega = OMEGA_SCROLL;
+                if !filtered_indices.is_empty() {
+                    let ci = wrap_mod(scroll_spring.target.round() as i32, filtered_indices.len());
+                    let name = all_items[filtered_indices[ci]].name.clone();
+                    toast_text = format!("Surprise · {name} (Enter to apply)");
+                    toast_until = Instant::now() + Duration::from_millis(1800);
+                }
             }
             let smooth_index = scroll_spring.pos;
 
