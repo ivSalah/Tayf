@@ -2437,6 +2437,37 @@ fn run_picker_loop(
                                     );
                                 }
                             }
+                            0x5A if cfg.feature_undo && download_rx.is_none() => {
+                                if cfg.previous_wallpaper.is_empty() {
+                                    toast_text = "No previous wallpaper yet".into();
+                                    toast_until = Instant::now() + Duration::from_millis(1200);
+                                } else {
+                                    let prev_p = PathBuf::from(&cfg.previous_wallpaper);
+                                    let prev_idx = all_items.iter().position(|it| {
+                                        !it.is_online
+                                            && it.full_path
+                                                .to_string_lossy()
+                                                .eq_ignore_ascii_case(&cfg.previous_wallpaper)
+                                    });
+                                    if let Some(idx) = prev_idx {
+                                        trigger_apply_local = Some((prev_p, Some(idx)));
+                                    } else {
+                                        dismiss_spring.pos = cur_vis_alpha.clamp(0.05, 1.0);
+                                        dismiss_spring.vel = 0.0;
+                                        dismiss_spring.set_target(0.0);
+                                        request_close(
+                                            PendingClose::ApplyLocal(prev_p),
+                                            &mut closing_since,
+                                            &mut close_start_alpha,
+                                            cur_vis_alpha,
+                                            &mut pending_close,
+                                            &mut last_predecoded_path,
+                                        );
+                                    }
+                                    toast_text = "Restoring previous wallpaper".into();
+                                    toast_until = Instant::now() + Duration::from_millis(1200);
+                                }
+                            }
                             0x42 => {
                                 cfg.backdrop_mode = cfg.backdrop_mode.next();
                                 cfg.background_blur = cfg.backdrop_mode == BackdropMode::Blurred;

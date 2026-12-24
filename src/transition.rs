@@ -396,6 +396,9 @@ fn run_expand_desktop_handoff_inner(req: ExpandHandoffRequest, desktop_ready: &A
 
     let new_path_str = req.new_path.to_string_lossy().into_owned();
     AppConfig::update_on_disk(|disk| {
+        if !disk.last_wallpaper.is_empty() && !disk.last_wallpaper.eq_ignore_ascii_case(&new_path_str) {
+            disk.previous_wallpaper = disk.last_wallpaper.clone();
+        }
         disk.last_wallpaper = new_path_str;
     });
 
@@ -1062,8 +1065,14 @@ pub fn run_transition_fast(
     };
 
     let new_path_str = new_path.to_string_lossy().into_owned();
+    if !cfg.last_wallpaper.is_empty() && !cfg.last_wallpaper.eq_ignore_ascii_case(&new_path_str) {
+        cfg.previous_wallpaper = cfg.last_wallpaper.clone();
+    }
     cfg.last_wallpaper = new_path_str.clone();
     AppConfig::update_on_disk(|disk| {
+        if !disk.last_wallpaper.is_empty() && !disk.last_wallpaper.eq_ignore_ascii_case(&new_path_str) {
+            disk.previous_wallpaper = disk.last_wallpaper.clone();
+        }
         disk.last_wallpaper = new_path_str;
     });
 

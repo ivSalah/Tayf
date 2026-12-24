@@ -308,10 +308,12 @@ pub struct AppConfig {
 
     // Creative Features (each toggleable in Settings)
     pub feature_peek: bool,
+    pub feature_undo: bool,
 
     // State
     pub favorites: Vec<String>,
     pub last_wallpaper: String,
+    pub previous_wallpaper: String,
 }
 
 impl Default for AppConfig {
@@ -356,8 +358,10 @@ impl Default for AppConfig {
             instant_mode: true,
             reduce_motion: false,
             feature_peek: true,
+            feature_undo: true,
             favorites: Vec::new(),
             last_wallpaper: String::new(),
+            previous_wallpaper: String::new(),
         }
     }
 }

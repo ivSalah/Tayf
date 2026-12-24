@@ -811,6 +811,15 @@ impl SettingsApp {
             {
                 dirty = true;
             }
+            if ui
+                .checkbox(
+                    &mut self.cfg.feature_undo,
+                    "Undo (press Z in picker to restore the previous wallpaper)",
+                )
+                .changed()
+            {
+                dirty = true;
+            }
         });
 
         // Day / Night folders
