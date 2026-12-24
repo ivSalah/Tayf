@@ -734,6 +734,18 @@ impl SettingsApp {
         Self::show_card(ui, |ui| {
             Self::card_label(ui, "Startup & auto-switch");
             if ui
+                .checkbox(
+                    &mut self.cfg.instant_mode,
+                    "Instant mode (keep GPU warm for 5 min for instant opens)",
+                )
+                .changed()
+            {
+                dirty = true;
+                if !self.cfg.instant_mode {
+                    crate::daemon::shutdown_gpu_helper();
+                }
+            }
+            if ui
                 .checkbox(&mut self.startup, "Start silently in the tray with Windows")
                 .changed()
             {

@@ -13,10 +13,10 @@ use crate::win_util::{
     blur_wallpaper_for_backdrop, current_memory_mb, decode_image_bytes_wic, decode_image_file_wic,
     enum_monitors, extract_vibrant_accent, get_wallpaper_for_monitor, init_dpi_and_com,
     list_local_wallpapers, load_or_build_cached_thumb, monitor_at_cursor,
-    prepare_wallpaper_for_windows, to_wide_null, trim_working_set, window_dpi_scale, ComGuard,
-    MonitorRect, RgbaImage, DEFAULT_ACCENT,
+    prepare_wallpaper_for_windows, to_wide_null, window_dpi_scale, ComGuard, MonitorRect,
+    RgbaImage, DEFAULT_ACCENT,
 };
-use rayon::prelude::*;
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -56,8 +56,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIFactory2, IDXGISurface, DXGI_PRESENT, DXGI_SCALING_STRETCH,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIDevice, IDXGIFactory2, IDXGISurface, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -66,9 +67,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW,
     LoadCursorW, PeekMessageW, RegisterClassW, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
     ShowWindow, TranslateMessage, CS_DBLCLKS, GWLP_USERDATA, IDC_ARROW, MSG, PM_REMOVE, SW_HIDE,
-    SW_SHOW, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETCURSOR, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SW_SHOW, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
+    WM_SETCURSOR, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 // Calm design palette tokens
@@ -295,8 +296,32 @@ enum PickerExitAction {
 
 static PICKER_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-pub fn is_picker_active() -> bool {
-    PICKER_ACTIVE.load(Ordering::Acquire)
+thread_local! {
+    /// Cached per-helper-thread D2D & DirectWrite factories so repeated Picker opens never churn
+    /// COM/driver factory pools across 50+ warm cycles.
+    static CACHED_D2D_DWRITE: RefCell<Option<(ID2D1Factory, IDWriteFactory)>> = const { RefCell::new(None) };
+}
+
+fn get_or_create_d2d_dwrite() -> Option<(ID2D1Factory, IDWriteFactory)> {
+    CACHED_D2D_DWRITE.with(|cell| {
+        let mut opt = cell.borrow_mut();
+        if let Some(pair) = opt.as_ref() {
+            return Some(pair.clone());
+        }
+        unsafe {
+            let d2d: ID2D1Factory =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?;
+            let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+            *opt = Some((d2d.clone(), dw.clone()));
+            Some((d2d, dw))
+        }
+    })
+}
+
+pub fn release_cached_picker_factories() {
+    CACHED_D2D_DWRITE.with(|cell| {
+        cell.borrow_mut().take();
+    });
 }
 
 fn rect_contains(r: D2D_RECT_F, x: f32, y: f32) -> bool {
@@ -378,10 +403,14 @@ unsafe extern "system" fn picker_wndproc(
     if !ptr.is_null() {
         let evs = &*ptr;
         match msg {
-            WM_CLOSE => {
+            WM_CLOSE | WM_DISPLAYCHANGE | WM_DPICHANGED => {
                 if let Ok(mut q) = evs.queue.lock() {
                     q.push(PickerEvent::CloseRequested);
                 }
+                return LRESULT(0);
+            }
+            WM_NCDESTROY => {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 return LRESULT(0);
             }
             WM_MOUSEWHEEL => {
@@ -470,9 +499,7 @@ pub fn run_picker() {
     PICKER_ACTIVE.store(false, Ordering::Release);
 
     match action {
-        PickerExitAction::None => {
-            trim_working_set();
-        }
+        PickerExitAction::None => {}
         PickerExitAction::ApplyLocal { path, d3d, predecoded_new, predecoded_old } => {
             run_transition_fast(&mut cfg, &path, Some(d3d), predecoded_new, predecoded_old);
         }
@@ -480,7 +507,6 @@ pub fn run_picker() {
             run_random_transition(&mut cfg);
         }
         PickerExitAction::OpenSettings => {
-            trim_working_set();
             open_or_focus_settings();
         }
     }
@@ -509,8 +535,8 @@ fn spawn_local_thumb_workers(
     let (res_tx, res_rx) = mpsc::channel::<LocalThumbResult>();
     let shared_rx = Arc::new(Mutex::new(job_rx));
     let worker_count = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 6))
-        .unwrap_or(4);
+        .map(|n| n.get().clamp(2, 3))
+        .unwrap_or(2);
 
     for _ in 0..worker_count {
         let rx = shared_rx.clone();
@@ -573,25 +599,48 @@ fn spawn_wallhaven_loader(
                     gen_id,
                     entries: entries.clone(),
                 });
-                entries.into_par_iter().enumerate().for_each(|(idx, e)| {
-                    if active_gen.load(Ordering::Acquire) != gen_id {
-                        return;
-                    }
-                    if let Ok(bytes) = download_bytes(&e.thumb_url) {
-                        if active_gen.load(Ordering::Acquire) != gen_id {
-                            return;
+                // Bounded 3-worker thumbnail downloader (no global rayon thread-pool bloat!)
+                let queue = Arc::new(Mutex::new(
+                    entries.into_iter().enumerate().collect::<std::collections::VecDeque<_>>(),
+                ));
+                let mut joins = Vec::with_capacity(3);
+                for _ in 0..3 {
+                    let q_ref = queue.clone();
+                    let gen_ref = active_gen.clone();
+                    let tx_c = tx.clone();
+                    joins.push(std::thread::spawn(move || {
+                        let _com = ComGuard::new();
+                        loop {
+                            if gen_ref.load(Ordering::Acquire) != gen_id {
+                                break;
+                            }
+                            let next = q_ref.lock().ok().and_then(|mut g| g.pop_front());
+                            let Some((idx, e)) = next else { break; };
+                            if let Ok(bytes) = download_bytes(&e.thumb_url) {
+                                if gen_ref.load(Ordering::Acquire) != gen_id {
+                                    break;
+                                }
+                                if let Some(img) = decode_image_bytes_wic(&bytes, 800) {
+                                    let accent = extract_vibrant_accent(&img);
+                                    if tx_c
+                                        .send(SourceMsg::WallhavenThumb {
+                                            gen_id,
+                                            index: idx,
+                                            img,
+                                            accent,
+                                        })
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
                         }
-                        if let Some(img) = decode_image_bytes_wic(&bytes, 800) {
-                            let accent = extract_vibrant_accent(&img);
-                            let _ = tx.send(SourceMsg::WallhavenThumb {
-                                gen_id,
-                                index: idx,
-                                img,
-                                accent,
-                            });
-                        }
-                    }
-                });
+                    }));
+                }
+                for j in joins {
+                    let _ = j.join();
+                }
             }
             Err(message) => {
                 if active_gen.load(Ordering::Acquire) == gen_id {
@@ -877,13 +926,13 @@ fn run_picker_loop(
             return PickerExitAction::None;
         };
 
-        let Ok(d2d_factory): Result<ID2D1Factory, _> =
-            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
-        else {
+        let Some((d2d_factory, dwrite)) = get_or_create_d2d_dwrite() else {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(hwnd);
             return PickerExitAction::None;
         };
         let Ok(dxgi_surface): Result<IDXGISurface, _> = back.cast() else {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(hwnd);
             return PickerExitAction::None;
         };
@@ -900,6 +949,7 @@ fn run_picker_loop(
         let Ok(d2d_rt): Result<ID2D1RenderTarget, _> =
             d2d_factory.CreateDxgiSurfaceRenderTarget(&dxgi_surface, &rt_props)
         else {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(hwnd);
             return PickerExitAction::None;
         };
@@ -923,15 +973,11 @@ fn run_picker_loop(
             d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.45 }, None),
             d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.08 }, None),
         ) else {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(hwnd);
             return PickerExitAction::None;
         };
 
-        let Ok(dwrite): Result<IDWriteFactory, _> = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
-        else {
-            let _ = DestroyWindow(hwnd);
-            return PickerExitAction::None;
-        };
         let font_segoe = to_wide_null("Segoe UI");
         let font_light = to_wide_null("Segoe UI Light");
         let locale = to_wide_null("");
@@ -1227,39 +1273,54 @@ fn run_picker_loop(
             best.map(|(i, _)| i)
         };
 
+        // Single dedicated predecode worker thread (prevents spawning overlapping 4K decode threads on scroll!)
+        let (predecode_tx, predecode_rx) = mpsc::channel::<(u64, PathBuf)>();
+        {
+            let gen_ref = predecode_gen.clone();
+            let slot_c = predecoded_new_slot.clone();
+            std::thread::spawn(move || {
+                let _com = ComGuard::new();
+                while let Ok((mut gen_id, mut path)) = predecode_rx.recv() {
+                    // Drain stale queued requests so only the latest hovered wallpaper is decoded
+                    while let Ok((ng, np)) = predecode_rx.try_recv() {
+                        gen_id = ng;
+                        path = np;
+                    }
+                    if gen_ref.load(Ordering::Acquire) != gen_id {
+                        continue;
+                    }
+                    if let Some(img) = decode_image_file_wic(&path, max_mon_w) {
+                        if gen_ref.load(Ordering::Acquire) != gen_id {
+                            continue;
+                        }
+                        let ready_path = prepare_wallpaper_for_windows(&path);
+                        if gen_ref.load(Ordering::Acquire) == gen_id {
+                            if let Ok(mut guard) = slot_c.lock() {
+                                *guard = Some(PredecodedTransition {
+                                    new_path: path,
+                                    ready_path,
+                                    new_img: img,
+                                });
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
         let start_predecode = |path: PathBuf,
                                last_path: &mut PathBuf,
                                gen_counter: &Arc<AtomicU64>,
-                               slot: &Arc<Mutex<Option<PredecodedTransition>>>| {
+                               _slot: &Arc<Mutex<Option<PredecodedTransition>>>| {
             if path == *last_path || path.as_os_str().is_empty() {
                 return;
             }
             *last_path = path.clone();
             let gen_id = gen_counter.fetch_add(1, Ordering::AcqRel) + 1;
-            let gen_ref = gen_counter.clone();
-            let slot_c = slot.clone();
-            std::thread::spawn(move || {
-                let _com = ComGuard::new();
-                if gen_ref.load(Ordering::Acquire) != gen_id {
-                    return;
-                }
-                if let Some(img) = decode_image_file_wic(&path, max_mon_w) {
-                    if gen_ref.load(Ordering::Acquire) != gen_id {
-                        return;
-                    }
-                    let ready_path = prepare_wallpaper_for_windows(&path);
-                    if gen_ref.load(Ordering::Acquire) == gen_id {
-                        if let Ok(mut guard) = slot_c.lock() {
-                            *guard = Some(PredecodedTransition {
-                                new_path: path,
-                                ready_path,
-                                new_img: img,
-                            });
-                        }
-                    }
-                }
-            });
+            let _ = predecode_tx.send((gen_id, path));
         };
+
+        let mut device_lost = false;
 
         let request_close = |action: PendingClose,
                                  closing_since: &mut Option<Instant>,
@@ -2680,16 +2741,23 @@ fn run_picker_loop(
             }
 
             let _ = d2d_rt.EndDraw(None, None);
-            let _ = swap.Present(1, DXGI_PRESENT(0));
+            let hr = swap.Present(1, DXGI_PRESENT(0));
+            if hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET {
+                device_lost = true;
+                running = false;
+            }
         }
 
         // Cancel background workers cleanly before releasing picker resources.
         source_gen.fetch_add(1, Ordering::AcqRel);
+        predecode_gen.fetch_add(1, Ordering::AcqRel);
+        drop(predecode_tx);
+        drop(thumb_job_tx);
         let _ = ShowWindow(hwnd, SW_HIDE);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = DestroyWindow(hwnd);
 
-        // Drop every texture, brush, format, swapchain, D2D, DComp, and shader resource BEFORE
+        // Drop every texture, brush, format, swapchain, D2D RT, DComp, and shader resource BEFORE
         // parking the clean D3D11 device warm for 5 minutes (ensures zero leaked swapchain VRAM).
         drop(sharp_backdrop);
         drop(blurred_backdrop);
@@ -2728,6 +2796,14 @@ fn run_picker_loop(
         drop(sampler);
         drop(ps);
         drop(vs);
+
+        if device_lost {
+            release_cached_picker_factories();
+            drop(ctx);
+            drop(factory);
+            drop(dev);
+            return PickerExitAction::None;
+        }
 
         let pre_new = predecoded_new_slot.lock().ok().and_then(|mut g| g.take());
         let pre_old = predecoded_old_slot.lock().ok().and_then(|mut g| g.take());
@@ -3133,7 +3209,6 @@ pub fn bench_picker_open_states() -> Result<PickerOpenBench, String> {
             drop(dev);
             drop(ctx);
             drop(factory);
-            trim_working_set();
         }
         Ok((elapsed_ms, breakdown, was_warm))
     };

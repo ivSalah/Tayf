@@ -23,8 +23,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::ProcessStatus::{
-    K32EmptyWorkingSet, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
-    PROCESS_MEMORY_COUNTERS_EX,
+    K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
@@ -127,12 +126,6 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 fn unique_tmp_suffix() -> String {
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("{}.{seq}.tmp", std::process::id())
-}
-
-pub fn trim_working_set() {
-    unsafe {
-        let _ = K32EmptyWorkingSet(GetCurrentProcess());
-    }
 }
 
 pub fn current_working_set_mb() -> f64 {

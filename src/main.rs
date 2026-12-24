@@ -42,6 +42,13 @@ fn main() {
                 daemon::run_daemon(true);
                 return;
             }
+            "--gpu-helper" => {
+                let action = args
+                    .iter()
+                    .find_map(|a| a.strip_prefix("--action="));
+                daemon::run_gpu_helper(action);
+                return;
+            }
             "--self-test" => {
                 let report_path = args.get(2).cloned();
                 run_self_test(report_path.as_deref());

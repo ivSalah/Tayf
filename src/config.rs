@@ -258,6 +258,9 @@ pub struct AppConfig {
     pub day_folder: String,
     pub night_folder: String,
 
+    // Performance & Motion
+    pub instant_mode: bool,
+
     // State
     pub favorites: Vec<String>,
     pub last_wallpaper: String,
@@ -301,6 +304,7 @@ impl Default for AppConfig {
             use_day_night_folders: false,
             day_folder: String::new(),
             night_folder: String::new(),
+            instant_mode: true,
             favorites: Vec::new(),
             last_wallpaper: String::new(),
         }

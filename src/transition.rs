@@ -4,7 +4,7 @@ use crate::win_util::{
     client_area_animations_enabled, cursor_pos, decode_image_file_wic, enum_monitors,
     find_desktop_host, get_wallpaper_for_monitor, list_local_wallpapers,
     prepare_wallpaper_for_windows, progman_workerw_children, set_windows_wallpaper, to_wide_null,
-    transcoded_wallpaper_path, trim_working_set, DesktopHost, MonitorRect, RgbaImage,
+    transcoded_wallpaper_path, DesktopHost, MonitorRect, RgbaImage,
 };
 use rand::Rng;
 use std::fs;
@@ -33,8 +33,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISwapChain1, DXGI_PRESENT, DXGI_SCALING_STRETCH,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISwapChain1, DXGI_ERROR_DEVICE_REMOVED,
+    DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
@@ -92,14 +93,13 @@ pub fn take_or_create_d3d11() -> Option<(D3D11Bundle, bool)> {
 }
 
 /// Parks a clean D3D11 device (with all swapchains/textures already dropped) for up to 5 minutes.
-/// Calls `ClearState` + `Flush` + `IDXGIDevice3::Trim` + `trim_working_set` to keep idle RAM low.
+/// Calls `ClearState` + `Flush` + `IDXGIDevice3::Trim` (no WorkingSet trimming tricks).
 pub fn park_warm_d3d11(dev: ID3D11Device, ctx: ID3D11DeviceContext, factory: IDXGIFactory2) {
     unsafe {
         if dev.GetDeviceRemovedReason().is_err() {
             drop(ctx);
             drop(factory);
             drop(dev);
-            trim_working_set();
             return;
         }
         ctx.ClearState();
@@ -118,7 +118,6 @@ pub fn park_warm_d3d11(dev: ID3D11Device, ctx: ID3D11DeviceContext, factory: IDX
         })
     };
     drop(old);
-    trim_working_set();
 }
 
 /// Releases the parked D3D11 device if it has been idle for at least `ttl`. Returns true if released.
@@ -133,14 +132,13 @@ pub fn release_warm_d3d11_if_expired(ttl: Duration) -> bool {
     };
     if let Some(entry) = to_drop {
         drop(entry);
-        trim_working_set();
         true
     } else {
         false
     }
 }
 
-/// Unconditionally drops any parked warm D3D11 device and trims the working set.
+/// Unconditionally drops any parked warm D3D11 device.
 pub fn release_warm_d3d11_now() -> bool {
     let to_drop = WARM_D3D
         .lock()
@@ -148,7 +146,6 @@ pub fn release_warm_d3d11_now() -> bool {
         .take();
     if let Some(entry) = to_drop {
         drop(entry);
-        trim_working_set();
         true
     } else {
         false
@@ -693,7 +690,7 @@ pub fn run_transition_fast(
             return;
         }
 
-        let draw_all = |progress: f32, vsync: bool| {
+        let draw_all = |progress: f32, vsync: bool| -> bool {
             ctx.OMSetBlendState(None, None, 0xFFFFFFFF);
             ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             ctx.VSSetShader(&vs, None);
@@ -701,6 +698,7 @@ pub fn run_transition_fast(
             ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
             ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
 
+            let mut device_ok = true;
             for (i, ov) in overlays.iter().enumerate() {
                 let vp = D3D11_VIEWPORT {
                     TopLeftX: 0.0,
@@ -728,8 +726,12 @@ pub fn run_transition_fast(
                 ctx.PSSetShaderResources(0, Some(&[Some(ov.old_srv.clone()), Some(new_srv.clone())]));
                 ctx.Draw(3, 0);
                 let sync_interval = if vsync && i == 0 { 1 } else { 0 };
-                let _ = ov.swap.Present(sync_interval, DXGI_PRESENT(0));
+                let hr = ov.swap.Present(sync_interval, DXGI_PRESENT(0));
+                if hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET {
+                    device_ok = false;
+                }
             }
+            device_ok
         };
 
         // Pin Progman child overlays immediately behind SHELLDLL_DefView so Explorer's
@@ -814,6 +816,7 @@ pub fn run_transition_fast(
         let dur = cfg.duration_secs.clamp(0.20, 2.50);
         let start = Instant::now();
         let mut msg = MSG::default();
+        let mut device_lost = false;
         loop {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 let _ = TranslateMessage(&msg);
@@ -825,14 +828,19 @@ pub fn run_transition_fast(
 
             let raw_t = (start.elapsed().as_secs_f32() / dur).clamp(0.0, 1.0);
             let eased = ease_out_smooth(raw_t);
-            draw_all(eased, true);
+            if !draw_all(eased, true) {
+                device_lost = true;
+                break;
+            }
 
             if raw_t >= 1.0 {
                 break;
             }
         }
-        pin_behind_defview(false);
-        draw_all(1.0, true);
+        if !device_lost {
+            pin_behind_defview(false);
+            let _ = draw_all(1.0, true);
+        }
 
         if !all_are_desktop_children {
             set_windows_wallpaper(&ready_path, single_bounds);
@@ -940,10 +948,15 @@ pub fn run_transition_fast(
         drop(sampler);
         drop(ps);
         drop(vs);
+        if device_lost {
+            drop(ctx);
+            drop(factory);
+            drop(dev);
+            return;
+        }
     }
 
-    // Keep the clean D3D11 device warm for 5 minutes (swapchains/textures already freed),
-    // then the daemon timer releases it back to cold idle RAM automatically.
+    // Keep the clean D3D11 device warm for 5 minutes inside the isolated GPU helper process.
     park_warm_d3d11(dev, ctx, factory);
 }
 
