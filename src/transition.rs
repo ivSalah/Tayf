@@ -281,6 +281,15 @@ const _: () = {
     assert!(std::mem::offset_of!(TransitionCB, pad0) == 44);
 };
 
+/// Drop guard: syncs the Windows accent (only if the user opted in) when a transition exits.
+struct AccentSyncOnExit([f32; 4]);
+
+impl Drop for AccentSyncOnExit {
+    fn drop(&mut self) {
+        crate::win_util::sync_windows_accent_if_enabled(self.0);
+    }
+}
+
 struct MonitorOverlay {
     width: u32,
     height: u32,
@@ -401,6 +410,8 @@ fn run_expand_desktop_handoff_inner(req: ExpandHandoffRequest, desktop_ready: &A
         }
         disk.last_wallpaper = new_path_str;
     });
+    // Accent sync (opt-in) runs when this handoff returns, after the animation has finished.
+    let _accent_sync = AccentSyncOnExit(crate::win_util::extract_vibrant_accent(&req.new_img));
 
     let max_w = targets
         .iter()
@@ -1075,6 +1086,8 @@ pub fn run_transition_fast(
         }
         disk.last_wallpaper = new_path_str;
     });
+    // Accent sync (opt-in) runs when this transition returns, after the animation has finished.
+    let _accent_sync = AccentSyncOnExit(crate::win_util::extract_vibrant_accent(&new_img));
 
     let mut rng = rand::thread_rng();
     let resolved = if cfg.transition == TransitionKind::Random {

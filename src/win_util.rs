@@ -1329,3 +1329,261 @@ pub fn self_test_embedded_exe_icon() -> Result<(i32, i32), String> {
         Ok((bm.bmWidth, bm.bmHeight))
     }
 }
+
+// ---- Accent sync (opt-in, restorable): Windows accent color <-> applied wallpaper ----
+
+const DWM_KEY: &str = "Software\\Microsoft\\Windows\\DWM";
+const ACCENT_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent";
+
+fn reg_read_raw(sub: &str, name: &str) -> Option<(u32, Vec<u8>)> {
+    use windows::Win32::System::Registry::REG_VALUE_TYPE;
+    unsafe {
+        let sub_w = to_wide_null(sub);
+        let name_w = to_wide_null(name);
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(sub_w.as_ptr()), 0, KEY_READ, &mut hkey).is_err() {
+            return None;
+        }
+        let mut size = 0u32;
+        let mut ty = REG_VALUE_TYPE::default();
+        let ok = RegQueryValueExW(hkey, PCWSTR(name_w.as_ptr()), None, Some(&mut ty), None, Some(&mut size))
+            .is_ok();
+        let result = if ok && size > 0 && size <= 4096 {
+            let mut buf = vec![0u8; size as usize];
+            if RegQueryValueExW(
+                hkey,
+                PCWSTR(name_w.as_ptr()),
+                None,
+                Some(&mut ty),
+                Some(buf.as_mut_ptr()),
+                Some(&mut size),
+            )
+            .is_ok()
+            {
+                buf.truncate(size as usize);
+                Some((ty.0, buf))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let _ = RegCloseKey(hkey);
+        result
+    }
+}
+
+fn reg_read_dword(sub: &str, name: &str) -> Option<u32> {
+    let (ty, buf) = reg_read_raw(sub, name)?;
+    if ty == windows::Win32::System::Registry::REG_DWORD.0 && buf.len() == 4 {
+        Some(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]))
+    } else {
+        None
+    }
+}
+
+fn reg_read_binary(sub: &str, name: &str) -> Option<Vec<u8>> {
+    let (ty, buf) = reg_read_raw(sub, name)?;
+    (ty == windows::Win32::System::Registry::REG_BINARY.0).then_some(buf)
+}
+
+/// Writes (`Some`) or deletes (`None`) a value. `binary == false` means REG_DWORD.
+fn reg_write_value(sub: &str, name: &str, data: Option<&[u8]>, binary: bool) {
+    use windows::Win32::System::Registry::{REG_BINARY, REG_DWORD};
+    unsafe {
+        let sub_w = to_wide_null(sub);
+        let name_w = to_wide_null(name);
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(sub_w.as_ptr()), 0, KEY_WRITE, &mut hkey).is_err() {
+            return;
+        }
+        match data {
+            Some(bytes) => {
+                let ty = if binary { REG_BINARY } else { REG_DWORD };
+                let _ = RegSetValueExW(hkey, PCWSTR(name_w.as_ptr()), 0, ty, Some(bytes));
+            }
+            None => {
+                let _ = RegDeleteValueW(hkey, PCWSTR(name_w.as_ptr()));
+            }
+        }
+        let _ = RegCloseKey(hkey);
+    }
+}
+
+fn broadcast_immersive_color_change() {
+    use windows::Win32::UI::WindowsAndMessaging::{HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE};
+    let s = to_wide_null("ImmersiveColorSet");
+    unsafe {
+        let _ = SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            WPARAM(0),
+            LPARAM(s.as_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            300,
+            None,
+        );
+    }
+}
+
+pub fn read_windows_accent() -> crate::config::SavedWindowsAccent {
+    crate::config::SavedWindowsAccent {
+        dwm_accent_color: reg_read_dword(DWM_KEY, "AccentColor"),
+        dwm_colorization_color: reg_read_dword(DWM_KEY, "ColorizationColor"),
+        dwm_colorization_afterglow: reg_read_dword(DWM_KEY, "ColorizationAfterglow"),
+        explorer_accent_color_menu: reg_read_dword(ACCENT_KEY, "AccentColorMenu"),
+        explorer_start_color_menu: reg_read_dword(ACCENT_KEY, "StartColorMenu"),
+        explorer_accent_palette: reg_read_binary(ACCENT_KEY, "AccentPalette"),
+    }
+}
+
+/// Pure math: converts a 0..1 RGB accent into Windows' registry encodings.
+/// Returns `(abgr_accent, abgr_start, argb_colorization, palette_32_bytes)`.
+pub fn accent_registry_values(rgb: [f32; 4]) -> (u32, u32, u32, [u8; 32]) {
+    let base = [
+        (rgb[0].clamp(0.0, 1.0) * 255.0).round(),
+        (rgb[1].clamp(0.0, 1.0) * 255.0).round(),
+        (rgb[2].clamp(0.0, 1.0) * 255.0).round(),
+    ];
+    // 8 shades: 3 lighter, base, 3 darker, near-black. Each entry is R, G, B, 0x00.
+    let shade = |f: f32| -> [u8; 3] {
+        let mut out = [0u8; 3];
+        for (i, c) in base.iter().enumerate() {
+            let v = if f >= 0.0 { c + (255.0 - c) * f } else { c * (1.0 + f) };
+            out[i] = v.round().clamp(0.0, 255.0) as u8;
+        }
+        out
+    };
+    let factors = [0.60_f32, 0.40, 0.20, 0.0, -0.25, -0.45, -0.65, -0.82];
+    let mut palette = [0u8; 32];
+    let mut shades = [[0u8; 3]; 8];
+    for (i, f) in factors.iter().enumerate() {
+        let s = shade(*f);
+        shades[i] = s;
+        palette[i * 4] = s[0];
+        palette[i * 4 + 1] = s[1];
+        palette[i * 4 + 2] = s[2];
+        palette[i * 4 + 3] = 0x00;
+    }
+    let abgr = |s: [u8; 3]| 0xFF00_0000 | ((s[2] as u32) << 16) | ((s[1] as u32) << 8) | s[0] as u32;
+    let b = shades[3];
+    let argb = 0xC400_0000 | ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+    (abgr(b), abgr(shades[5]), argb, palette)
+}
+
+pub fn apply_windows_accent_rgb(rgb: [f32; 4]) {
+    let (abgr, start, argb, palette) = accent_registry_values(rgb);
+    reg_write_value(ACCENT_KEY, "AccentPalette", Some(&palette), true);
+    reg_write_value(ACCENT_KEY, "AccentColorMenu", Some(&abgr.to_le_bytes()), false);
+    reg_write_value(ACCENT_KEY, "StartColorMenu", Some(&start.to_le_bytes()), false);
+    reg_write_value(DWM_KEY, "AccentColor", Some(&abgr.to_le_bytes()), false);
+    reg_write_value(DWM_KEY, "ColorizationColor", Some(&argb.to_le_bytes()), false);
+    reg_write_value(DWM_KEY, "ColorizationAfterglow", Some(&argb.to_le_bytes()), false);
+    broadcast_immersive_color_change();
+}
+
+/// Writes back the exact saved values (deleting any that did not exist before).
+pub fn restore_windows_accent(saved: &crate::config::SavedWindowsAccent) {
+    let d = |v: Option<u32>| v.map(|x| x.to_le_bytes());
+    reg_write_value(ACCENT_KEY, "AccentPalette", saved.explorer_accent_palette.as_deref(), true);
+    reg_write_value(ACCENT_KEY, "AccentColorMenu", d(saved.explorer_accent_color_menu).as_ref().map(|b| &b[..]), false);
+    reg_write_value(ACCENT_KEY, "StartColorMenu", d(saved.explorer_start_color_menu).as_ref().map(|b| &b[..]), false);
+    reg_write_value(DWM_KEY, "AccentColor", d(saved.dwm_accent_color).as_ref().map(|b| &b[..]), false);
+    reg_write_value(DWM_KEY, "ColorizationColor", d(saved.dwm_colorization_color).as_ref().map(|b| &b[..]), false);
+    reg_write_value(
+        DWM_KEY,
+        "ColorizationAfterglow",
+        d(saved.dwm_colorization_afterglow).as_ref().map(|b| &b[..]),
+        false,
+    );
+    broadcast_immersive_color_change();
+}
+
+/// Called (off the UI thread) after a wallpaper transition finishes. No-op unless the user
+/// enabled Accent sync. Snapshots the original Windows accent into config.json exactly once.
+pub fn sync_windows_accent_if_enabled(accent: [f32; 4]) {
+    let cfg = AppConfig::load();
+    if !cfg.feature_accent_sync {
+        return;
+    }
+    if cfg.saved_windows_accent.is_none() {
+        let snap = read_windows_accent();
+        AppConfig::update_on_disk(|disk| {
+            if disk.saved_windows_accent.is_none() {
+                disk.saved_windows_accent = Some(snap);
+            }
+        });
+    }
+    apply_windows_accent_rgb(accent);
+}
+
+/// Pure self-test of the accent encodings (never touches the live registry).
+pub fn self_test_accent_color_conversion() -> Result<(), String> {
+    // #7AA2F7 -> R=0x7A G=0xA2 B=0xF7
+    let (abgr, start, argb, pal) = accent_registry_values([122.0 / 255.0, 162.0 / 255.0, 247.0 / 255.0, 1.0]);
+    if abgr != 0xFFF7_A27A {
+        return Err(format!("ABGR mismatch: {abgr:08X}"));
+    }
+    if argb != 0xC47A_A2F7 {
+        return Err(format!("ARGB mismatch: {argb:08X}"));
+    }
+    if pal[12..16] != [0x7A, 0xA2, 0xF7, 0x00] {
+        return Err(format!("Palette base entry mismatch: {:?}", &pal[12..16]));
+    }
+    // Lighter shades must be brighter, darker shades darker, alpha bytes zero.
+    let lum = |i: usize| pal[i * 4] as u32 + pal[i * 4 + 1] as u32 + pal[i * 4 + 2] as u32;
+    for i in 0..7 {
+        if lum(i) < lum(i + 1) {
+            return Err(format!("Palette not ordered light->dark at {i}"));
+        }
+        if pal[i * 4 + 3] != 0 {
+            return Err("Palette alpha byte not zero".into());
+        }
+    }
+    let s5 = [pal[20], pal[21], pal[22]];
+    let expect_start = 0xFF00_0000 | ((s5[2] as u32) << 16) | ((s5[1] as u32) << 8) | s5[0] as u32;
+    if start != expect_start {
+        return Err("StartColorMenu does not match palette shade 5".into());
+    }
+    // Saved-accent JSON round trip (including absent values) must be exact.
+    let saved = crate::config::SavedWindowsAccent {
+        dwm_accent_color: Some(0xFFD7_7800),
+        dwm_colorization_color: None,
+        dwm_colorization_afterglow: Some(0xC400_78D7),
+        explorer_accent_color_menu: Some(0xFFD7_7800),
+        explorer_start_color_menu: None,
+        explorer_accent_palette: Some(pal.to_vec()),
+    };
+    let json = serde_json::to_string(&saved).map_err(|e| e.to_string())?;
+    let back: crate::config::SavedWindowsAccent = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+    if back != saved {
+        return Err("SavedWindowsAccent JSON round trip mismatch".into());
+    }
+    Ok(())
+}
+
+/// Live round trip for manual verification (`--verify-accent`): snapshot -> apply -> read back
+/// -> restore -> compare. Always restores the snapshot before returning.
+pub fn verify_accent_roundtrip_live() -> Result<String, String> {
+    let original = read_windows_accent();
+    let test_rgb = [122.0 / 255.0, 162.0 / 255.0, 247.0 / 255.0, 1.0];
+    apply_windows_accent_rgb(test_rgb);
+    let applied = read_windows_accent();
+    restore_windows_accent(&original);
+    let restored = read_windows_accent();
+    let (abgr, _, argb, pal) = accent_registry_values(test_rgb);
+    let applied_ok = applied.dwm_accent_color == Some(abgr)
+        && applied.dwm_colorization_color == Some(argb)
+        && applied.explorer_accent_color_menu == Some(abgr)
+        && applied.explorer_accent_palette.as_deref() == Some(&pal[..]);
+    if !applied_ok {
+        return Err("Applied accent values did not read back correctly".into());
+    }
+    if restored != original {
+        return Err("Restored accent differs from original snapshot".into());
+    }
+    Ok(format!(
+        "ACCENT_LIVE_ROUNDTRIP=OK (applied=#{:06X}, restored_exact=true)",
+        argb & 0x00FF_FFFF
+    ))
+}

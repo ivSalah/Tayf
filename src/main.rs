@@ -65,6 +65,20 @@ fn main() {
                 run_verify_round2(report_path.as_deref());
                 return;
             }
+            "--verify-accent" => {
+                let res = win_util::verify_accent_roundtrip_live();
+                let text = match &res {
+                    Ok(m) => m.clone(),
+                    Err(e) => format!("ACCENT_LIVE_ROUNDTRIP=FAIL ({e})"),
+                };
+                if let Some(p) = args.get(2) {
+                    let _ = std::fs::write(p, text);
+                }
+                if res.is_err() {
+                    std::process::exit(1);
+                }
+                return;
+            }
             _ => {}
         }
     }
@@ -257,6 +271,15 @@ fn run_self_test(out_path: Option<&str>) {
         Ok(()) => lines.push("WALLHAVEN_SECURITY_VALIDATION=OK".into()),
         Err(e) => {
             lines.push(format!("WALLHAVEN_SECURITY_VALIDATION=FAIL ({e})"));
+            ok = false;
+        }
+    }
+
+    // 16. Verify Accent sync registry encodings (pure math; never touches the live registry).
+    match win_util::self_test_accent_color_conversion() {
+        Ok(()) => lines.push("ACCENT_SYNC_ENCODING=OK".into()),
+        Err(e) => {
+            lines.push(format!("ACCENT_SYNC_ENCODING=FAIL ({e})"));
             ok = false;
         }
     }

@@ -265,6 +265,17 @@ impl<'de> Deserialize<'de> for SourceMode {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedWindowsAccent {
+    pub dwm_accent_color: Option<u32>,
+    pub dwm_colorization_color: Option<u32>,
+    pub dwm_colorization_afterglow: Option<u32>,
+    pub explorer_accent_color_menu: Option<u32>,
+    pub explorer_start_color_menu: Option<u32>,
+    pub explorer_accent_palette: Option<Vec<u8>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -312,6 +323,11 @@ pub struct AppConfig {
     pub feature_monitor_throw: bool,
     pub feature_color_mood: bool,
     pub feature_surprise_me: bool,
+    /// Opt-in: match the Windows accent color to each applied wallpaper (restorable).
+    pub feature_accent_sync: bool,
+    /// Exact original Windows accent registry values, captured once before the first sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_windows_accent: Option<SavedWindowsAccent>,
 
     // State
     pub favorites: Vec<String>,
@@ -365,6 +381,8 @@ impl Default for AppConfig {
             feature_monitor_throw: true,
             feature_color_mood: true,
             feature_surprise_me: true,
+            feature_accent_sync: false,
+            saved_windows_accent: None,
             favorites: Vec::new(),
             last_wallpaper: String::new(),
             previous_wallpaper: String::new(),

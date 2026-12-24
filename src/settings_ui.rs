@@ -45,6 +45,7 @@ struct SettingsApp {
     api_testing: bool,
     api_rx: Option<Receiver<Result<usize, String>>>,
     cache_status: String,
+    accent_status: String,
 }
 
 pub fn run_settings_window() {
@@ -96,6 +97,7 @@ pub fn run_settings_window() {
                 api_testing: false,
                 api_rx: None,
                 cache_status: String::new(),
+                accent_status: String::new(),
             }))
         }),
     );
@@ -846,6 +848,57 @@ impl SettingsApp {
                 .changed()
             {
                 dirty = true;
+            }
+            if ui
+                .checkbox(
+                    &mut self.cfg.feature_accent_sync,
+                    "Accent sync (match Windows accent color to applied wallpaper)",
+                )
+                .changed()
+            {
+                dirty = true;
+                if !self.cfg.feature_accent_sync {
+                    let saved = self
+                        .cfg
+                        .saved_windows_accent
+                        .take()
+                        .or_else(|| AppConfig::load().saved_windows_accent);
+                    self.baseline_cfg.saved_windows_accent = None;
+                    if let Some(saved) = saved {
+                        AppConfig::update_on_disk(|d| d.saved_windows_accent = None);
+                        std::thread::spawn(move || {
+                            crate::win_util::restore_windows_accent(&saved);
+                        });
+                        self.accent_status = "Original Windows accent restored.".into();
+                    }
+                } else {
+                    self.accent_status.clear();
+                }
+            }
+            if self.cfg.saved_windows_accent.is_some() {
+                ui.add_space(4.0);
+                if Self::action_button(ui, "Restore Windows accent", 190.0).clicked() {
+                    let saved = self
+                        .cfg
+                        .saved_windows_accent
+                        .take()
+                        .or_else(|| AppConfig::load().saved_windows_accent);
+                    self.baseline_cfg.saved_windows_accent = None;
+                    if let Some(saved) = saved {
+                        AppConfig::update_on_disk(|d| d.saved_windows_accent = None);
+                        std::thread::spawn(move || {
+                            crate::win_util::restore_windows_accent(&saved);
+                        });
+                        self.accent_status = "Original Windows accent restored.".into();
+                    }
+                }
+            }
+            if !self.accent_status.is_empty() {
+                ui.label(
+                    egui::RichText::new(&self.accent_status)
+                        .size(12.5)
+                        .color(COL_OK),
+                );
             }
         });
 
