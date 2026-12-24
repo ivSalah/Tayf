@@ -5,7 +5,6 @@ edition = "2021"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/ivSalah/Tayf"
-homepage = "https://github.com/ivSalah/Tayf"
 keywords = ["windows", "wallpaper", "direct3d11", "shaders", "wallpaper-engine"]
 categories = ["gui", "multimedia::images", "os::windows-apis"]
 description = "Tayf (طيف) — Ultra-lightweight (~3 MB idle) native Rust wallpaper picker, Direct3D 11 GPU shader transition engine, and zero-idle Wallpaper Engine controller for Windows 10/11"
