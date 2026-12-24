@@ -18,15 +18,16 @@ use crate::wallhaven::{
 use crate::win_util::{
     blur_wallpaper_for_backdrop, current_memory_mb, decode_image_bytes_wic, decode_image_file_wic,
     enum_monitors, extract_vibrant_accent, get_desktop_wallpaper_position,
-    get_wallpaper_for_monitor, init_dpi_and_com, list_local_wallpapers, load_or_build_cached_thumb,
+    get_wallpaper_for_monitor, init_dpi_and_com, list_local_wallpapers,
     monitor_at_cursor, prepare_wallpaper_for_windows, to_wide_null, window_dpi_scale, ComGuard,
-    DesktopWallpaperPosition, MonitorRect, RgbaImage, DEFAULT_ACCENT,
+    DesktopWallpaperPosition, MonitorRect, RgbaImage, WicDecoderSession, DEFAULT_ACCENT,
 };
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -75,12 +76,12 @@ use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW,
-    LoadCursorW, PeekMessageW, RegisterClassW, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
-    ShowWindow, TranslateMessage, CS_DBLCLKS, GWLP_USERDATA, IDC_ARROW, MSG, PM_REMOVE, SW_HIDE,
-    SW_SHOW, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_KEYUP,
-    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCDESTROY, WM_SETCURSOR, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    LoadCursorW, MsgWaitForMultipleObjects, PeekMessageW, RegisterClassW, SetCursor,
+    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_DBLCLKS,
+    GWLP_USERDATA, IDC_ARROW, MSG, PM_REMOVE, QS_ALLINPUT, SW_HIDE, SW_SHOW, WM_CHAR, WM_CLOSE,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETCURSOR,
+    WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 // Calm design palette tokens
@@ -152,6 +153,7 @@ enum ThumbState {
 
 struct PickerItem {
     name: String,
+    name_lower: String,
     full_path: PathBuf,
     is_online: bool,
     wh_id: String,
@@ -190,6 +192,8 @@ enum SourceMsg {
 struct LocalThumbJob {
     gen_id: u64,
     item_idx: usize,
+    /// Position inside the current filtered view (used for nearest-to-center priority).
+    filter_pos: usize,
     path: PathBuf,
     max_w: u32,
 }
@@ -197,7 +201,173 @@ struct LocalThumbJob {
 struct LocalThumbResult {
     gen_id: u64,
     item_idx: usize,
-    decoded: Option<(RgbaImage, [f32; 4])>,
+    decoded: Option<(Arc<RgbaImage>, [f32; 4])>,
+}
+
+/// Bounded in-memory LRU cache of decoded thumbnails inside the warm `--gpu-helper` process.
+/// Explicitly cleared in `release_cached_picker_factories()` on idle exit so idle RAM returns to ~3 MB.
+struct ThumbMemCache {
+    max_entries: usize,
+    entries: VecDeque<(String, Arc<RgbaImage>, [f32; 4])>,
+}
+
+impl ThumbMemCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            entries: VecDeque::with_capacity(max_entries.min(128)),
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<(Arc<RgbaImage>, [f32; 4])> {
+        let idx = self.entries.iter().position(|(k, _, _)| k == key)?;
+        let entry = self.entries.remove(idx)?;
+        let out = (Arc::clone(&entry.1), entry.2);
+        self.entries.push_front(entry);
+        Some(out)
+    }
+
+    fn insert(&mut self, key: String, img: Arc<RgbaImage>, accent: [f32; 4]) {
+        if let Some(idx) = self.entries.iter().position(|(k, _, _)| k == &key) {
+            self.entries.remove(idx);
+        }
+        while self.entries.len() >= self.max_entries {
+            self.entries.pop_back();
+        }
+        self.entries.push_front((key, img, accent));
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+type WarmDirEntry = (String, Option<std::time::SystemTime>, Vec<PathBuf>);
+
+static WARM_THUMB_MEM_CACHE: OnceLock<Mutex<ThumbMemCache>> = OnceLock::new();
+static WARM_DIR_CACHE: OnceLock<Mutex<Option<WarmDirEntry>>> = OnceLock::new();
+
+fn warm_thumb_cache() -> &'static Mutex<ThumbMemCache> {
+    WARM_THUMB_MEM_CACHE.get_or_init(|| Mutex::new(ThumbMemCache::new(96)))
+}
+
+fn warm_dir_cache() -> &'static Mutex<Option<WarmDirEntry>> {
+    WARM_DIR_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn thumb_mem_key(path: &std::path::Path, max_w: u32) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some(format!("{}|{}|{}|{}", path.to_string_lossy(), meta.len(), mtime, max_w))
+}
+
+/// Center-priority thumbnail work queue: workers always decode the card closest to the live
+/// scroll center first and discard stale scrolled-past jobs automatically.
+struct ThumbQueueState {
+    jobs: Vec<LocalThumbJob>,
+    center_pos: usize,
+    list_len: usize,
+    closed: bool,
+}
+
+struct PriorityThumbQueue {
+    inner: Mutex<ThumbQueueState>,
+    cv: Condvar,
+}
+
+impl PriorityThumbQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(ThumbQueueState {
+                jobs: Vec::new(),
+                center_pos: 0,
+                list_len: 1,
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn update_center(&self, center_pos: usize, list_len: usize) {
+        if let Ok(mut st) = self.inner.lock() {
+            st.center_pos = center_pos;
+            st.list_len = list_len.max(1);
+        }
+    }
+
+    fn push(&self, job: LocalThumbJob) {
+        if let Ok(mut st) = self.inner.lock() {
+            if st.closed {
+                return;
+            }
+            if !st.jobs.iter().any(|j| j.gen_id == job.gen_id && j.item_idx == job.item_idx) {
+                st.jobs.push(job);
+            }
+            self.cv.notify_one();
+        }
+    }
+
+    fn try_pop_nearest_locked(st: &mut ThumbQueueState, cur_gen: u64) -> Option<LocalThumbJob> {
+        let center = st.center_pos;
+        let len = st.list_len.max(1);
+        // Drop stale generation jobs and far-off-screen jobs (> 36 slots away) on fast scroll
+        st.jobs.retain(|j| {
+            j.gen_id == cur_gen && (len <= 72 || circular_dist(j.filter_pos, center, len) <= 36)
+        });
+        if st.jobs.is_empty() {
+            return None;
+        }
+        let mut best_i = 0usize;
+        let mut best_d = usize::MAX;
+        for (i, j) in st.jobs.iter().enumerate() {
+            let d = circular_dist(j.filter_pos, center, len);
+            if d < best_d {
+                best_d = d;
+                best_i = i;
+                if d == 0 {
+                    break;
+                }
+            }
+        }
+        Some(st.jobs.swap_remove(best_i))
+    }
+
+    fn pop_nearest(&self, active_gen: &AtomicU64) -> Option<LocalThumbJob> {
+        let mut st = self.inner.lock().ok()?;
+        loop {
+            let cur_gen = active_gen.load(Ordering::Acquire);
+            if let Some(job) = Self::try_pop_nearest_locked(&mut st, cur_gen) {
+                return Some(job);
+            }
+            if st.closed {
+                return None;
+            }
+            st = self.cv.wait(st).ok()?;
+        }
+    }
+
+    fn close(&self) {
+        if let Ok(mut st) = self.inner.lock() {
+            st.closed = true;
+            st.jobs.clear();
+            self.cv.notify_all();
+        }
+    }
+}
+
+fn circular_dist(a: usize, b: usize, len: usize) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let a = a % len;
+    let b = b % len;
+    let fwd = (a + len - b) % len;
+    fwd.min(len - fwd)
 }
 
 enum DownloadMsg {
@@ -413,7 +583,7 @@ struct SharedEvents {
     last_input_at: Mutex<Option<Instant>>,
 }
 
-type PredecodedOldMonitors = Vec<(RECT, RgbaImage)>;
+type PredecodedOldMonitors = Vec<(RECT, Arc<RgbaImage>)>;
 
 enum PickerExitAction {
     None,
@@ -695,6 +865,12 @@ pub fn release_cached_picker_factories() {
     CACHED_D2D_DWRITE.with(|cell| {
         cell.borrow_mut().take();
     });
+    if let Ok(mut tc) = warm_thumb_cache().lock() {
+        tc.clear();
+    }
+    if let Ok(mut dc) = warm_dir_cache().lock() {
+        *dc = None;
+    }
 }
 
 fn rect_contains(r: D2D_RECT_F, x: f32, y: f32) -> bool {
@@ -918,39 +1094,71 @@ fn spawn_local_scan(folder: String, gen_id: u64, tx: Sender<SourceMsg>) {
             });
             return;
         }
+        let dir_mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        if let Ok(guard) = warm_dir_cache().lock() {
+            if let Some((ref cached_dir, cached_mtime, ref cached_paths)) = *guard {
+                if cached_dir.eq_ignore_ascii_case(&folder)
+                    && cached_mtime.is_some()
+                    && cached_mtime == dir_mtime
+                {
+                    let _ = tx.send(SourceMsg::LocalPaths {
+                        gen_id,
+                        paths: cached_paths.clone(),
+                    });
+                    return;
+                }
+            }
+        }
         let paths = list_local_wallpapers(&folder);
+        if let Ok(mut guard) = warm_dir_cache().lock() {
+            *guard = Some((folder, dir_mtime, paths.clone()));
+        }
         let _ = tx.send(SourceMsg::LocalPaths { gen_id, paths });
     });
 }
 
 fn spawn_local_thumb_workers(
     active_gen: Arc<AtomicU64>,
-) -> (Sender<LocalThumbJob>, Receiver<LocalThumbResult>) {
-    let (job_tx, job_rx) = mpsc::channel::<LocalThumbJob>();
+) -> (Arc<PriorityThumbQueue>, Receiver<LocalThumbResult>) {
+    let queue = PriorityThumbQueue::new();
     let (res_tx, res_rx) = mpsc::channel::<LocalThumbResult>();
-    let shared_rx = Arc::new(Mutex::new(job_rx));
     let worker_count = std::thread::available_parallelism()
         .map(|n| n.get().clamp(2, 3))
         .unwrap_or(2);
 
     for _ in 0..worker_count {
-        let rx = shared_rx.clone();
+        let q = queue.clone();
         let tx = res_tx.clone();
         let gen_ref = active_gen.clone();
         std::thread::spawn(move || {
             let _com = ComGuard::new();
-            loop {
-                let job = match rx.lock() {
-                    Ok(guard) => match guard.recv() {
-                        Ok(j) => j,
-                        Err(_) => break,
-                    },
-                    Err(_) => break,
-                };
+            let wic = WicDecoderSession::new();
+            while let Some(job) = q.pop_nearest(&gen_ref) {
                 if gen_ref.load(Ordering::Acquire) != job.gen_id {
                     continue;
                 }
-                let decoded = load_or_build_cached_thumb(&job.path, job.max_w);
+                let mem_key = thumb_mem_key(&job.path, job.max_w);
+                let cached_mem = mem_key
+                    .as_deref()
+                    .and_then(|k| warm_thumb_cache().lock().ok().and_then(|mut c| c.get(k)));
+                let decoded = if let Some(hit) = cached_mem {
+                    Some(hit)
+                } else {
+                    let loaded = if let Some(ref session) = wic {
+                        session.load_or_build_cached_thumb(&job.path, job.max_w)
+                    } else {
+                        crate::win_util::load_or_build_cached_thumb(&job.path, job.max_w)
+                    };
+                    loaded.map(|(img, accent)| {
+                        let arc_img = Arc::new(img);
+                        if let Some(k) = mem_key {
+                            if let Ok(mut c) = warm_thumb_cache().lock() {
+                                c.insert(k, Arc::clone(&arc_img), accent);
+                            }
+                        }
+                        (arc_img, accent)
+                    })
+                };
                 if gen_ref.load(Ordering::Acquire) != job.gen_id {
                     continue;
                 }
@@ -967,7 +1175,7 @@ fn spawn_local_thumb_workers(
             }
         });
     }
-    (job_tx, res_rx)
+    (queue, res_rx)
 }
 
 fn spawn_wallhaven_loader(
@@ -1359,22 +1567,18 @@ fn run_picker_loop(
         };
 
         // 2. Background current-monitor wallpaper & cached blurred backdrop loader.
-        // Sends `sharp` IMMEDIATELY after WIC decode (~12 ms) so Open starts shrinking the real
-        // desktop wallpaper right away, then computes and sends `blurred` separately (~25 ms later).
+        // Decodes each monitor's wallpaper ONCE (sharing `Arc<RgbaImage>` with zero extra copy
+        // between `sharp_tx`, `blur_wallpaper_for_backdrop`, and `predecoded_old_slot`).
         let predecoded_old_slot: Arc<Mutex<Option<PredecodedOldMonitors>>> = Arc::new(Mutex::new(None));
-        let (sharp_tx, sharp_rx) = mpsc::channel::<(RgbaImage, Option<PathBuf>, DesktopWallpaperPosition)>();
+        let (sharp_tx, sharp_rx) = mpsc::channel::<(Arc<RgbaImage>, Option<PathBuf>, DesktopWallpaperPosition)>();
         let (blur_tx, blur_rx) = mpsc::channel::<RgbaImage>();
         {
             let slot = predecoded_old_slot.clone();
             let mon_rects: Vec<RECT> = all_monitors.iter().map(|m| m.bounds).collect();
             let active_bounds = mon.bounds;
-            let sharp_max_w = if cfg.backdrop_mode == BackdropMode::Wallpaper {
-                max_mon_w
-            } else {
-                max_mon_w.min(1600)
-            };
             std::thread::spawn(move || {
                 let _com = ComGuard::new();
+                let wic = WicDecoderSession::new();
                 let pos_mode = get_desktop_wallpaper_position();
                 let mut decoded = Vec::with_capacity(mon_rects.len());
                 let mut active_idx_for_blur: Option<usize> = None;
@@ -1391,16 +1595,18 @@ fn run_picker_loop(
                 }
                 for r in ordered_rects {
                     if let Some(p) = get_wallpaper_for_monitor(r) {
-                        if active_idx_for_blur.is_none() {
-                            if let Some(sharp) = decode_image_file_wic(&p, sharp_max_w) {
-                                let _ = sharp_tx.send((sharp, Some(p.clone()), pos_mode));
-                            }
-                        }
-                        if let Some(img) = decode_image_file_wic(&p, max_mon_w) {
+                        let img_opt = if let Some(ref session) = wic {
+                            session.decode_file(&p, max_mon_w)
+                        } else {
+                            decode_image_file_wic(&p, max_mon_w)
+                        };
+                        if let Some(img) = img_opt {
+                            let arc_img = Arc::new(img);
                             if active_idx_for_blur.is_none() {
+                                let _ = sharp_tx.send((Arc::clone(&arc_img), Some(p.clone()), pos_mode));
                                 active_idx_for_blur = Some(decoded.len());
                             }
-                            decoded.push((r, img));
+                            decoded.push((r, arc_img));
                         }
                     }
                 }
@@ -1417,10 +1623,10 @@ fn run_picker_loop(
         let predecoded_new_slot: Arc<Mutex<Option<PredecodedTransition>>> = Arc::new(Mutex::new(None));
         let predecode_gen = Arc::new(AtomicU64::new(0));
 
-        // 3. Source channel + windowed streaming thumbnail workers.
+        // 3. Source channel + center-priority windowed streaming thumbnail workers.
         let source_gen = Arc::new(AtomicU64::new(1));
         let (src_tx, src_rx) = mpsc::channel::<SourceMsg>();
-        let (thumb_job_tx, thumb_res_rx) = spawn_local_thumb_workers(source_gen.clone());
+        let (thumb_queue, thumb_res_rx) = spawn_local_thumb_workers(source_gen.clone());
 
         let start_source_load = |cfg: &AppConfig,
                                  query_override: Option<String>,
@@ -1551,7 +1757,7 @@ fn run_picker_loop(
                 {
                     continue;
                 }
-                if !q.is_empty() && !item.is_online && !item.name.to_lowercase().contains(&q) {
+                if !q.is_empty() && !item.is_online && !item.name_lower.contains(&q) {
                     continue;
                 }
                 out.push(i);
@@ -1637,6 +1843,7 @@ fn run_picker_loop(
             let slot_c = predecoded_new_slot.clone();
             std::thread::spawn(move || {
                 let _com = ComGuard::new();
+                let wic = WicDecoderSession::new();
                 while let Ok((mut gen_id, mut path)) = predecode_rx.recv() {
                     // Drain stale queued requests so only the latest hovered wallpaper is decoded
                     while let Ok((ng, np)) = predecode_rx.try_recv() {
@@ -1646,7 +1853,12 @@ fn run_picker_loop(
                     if gen_ref.load(Ordering::Acquire) != gen_id {
                         continue;
                     }
-                    if let Some(img) = decode_image_file_wic(&path, max_mon_w) {
+                    let img_opt = if let Some(ref session) = wic {
+                        session.decode_file(&path, max_mon_w)
+                    } else {
+                        decode_image_file_wic(&path, max_mon_w)
+                    };
+                    if let Some(img) = img_opt {
                         if gen_ref.load(Ordering::Acquire) != gen_id {
                             continue;
                         }
@@ -1684,6 +1896,9 @@ fn run_picker_loop(
         let mut perf_last_present: Option<Instant> = None;
         let mut perf_d2d_err_count: u32 = 0;
         let mut cached_meta: Option<(String, IDWriteTextLayout)> = None;
+        let mut last_evict_center: Option<usize> = None;
+        let mut frames_rendered: u32 = 0;
+        let mut was_idle_sleeping = false;
 
         let request_close = |action: PendingClose,
                                  closing_since: &mut Option<Instant>,
@@ -1703,21 +1918,34 @@ fn run_picker_loop(
         };
 
         while running {
-            // Lock DirectComposition frame pacing 1:1 to native desktop refresh rate (e.g., 180 Hz = 5.56 ms)
-            // + waitable latency=1 so input-to-screen is strictly <= 1 frame with zero 1,700 FPS spin!
-            let _ = DwmFlush();
-            if let Some(fw) = frame_waitable.0 {
-                let _ = WaitForSingleObject(fw, 20);
-            }
+            // When actively animating, lock DirectComposition 1:1 to native refresh rate (VBlank).
+            // When settled and idle, skip redundant 180 Hz GPU redraws and wake immediately on input!
+            let woke_from_idle = if was_idle_sleeping {
+                let _ = MsgWaitForMultipleObjects(None, false, 35, QS_ALLINPUT);
+                was_idle_sleeping = false;
+                true
+            } else {
+                let _ = DwmFlush();
+                if let Some(fw) = frame_waitable.0 {
+                    let _ = WaitForSingleObject(fw, 20);
+                }
+                false
+            };
             let frame_work_start = if perf_log_path.is_some() { Some(Instant::now()) } else { None };
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
 
+            let mut bg_dirty = frames_rendered < 3;
+
             // Refresh clock header once per second.
             if last_clock_poll.elapsed() >= Duration::from_secs(1) {
-                clock_header = format_clock_header();
+                let next_clock = format_clock_header();
+                if next_clock != clock_header {
+                    clock_header = next_clock;
+                    bg_dirty = true;
+                }
                 last_clock_poll = Instant::now();
             }
 
@@ -1734,6 +1962,7 @@ fn run_picker_loop(
                             sharp_img.orig_width,
                             sharp_img.orig_height,
                         ));
+                        bg_dirty = true;
                     }
                     active_desktop_wp_path = wp_path;
                 }
@@ -1747,6 +1976,7 @@ fn run_picker_loop(
                             blurred_img.orig_width,
                             blurred_img.orig_height,
                         ));
+                        bg_dirty = true;
                     }
                 }
             }
@@ -1840,8 +2070,10 @@ fn run_picker_loop(
                                 .unwrap_or_default()
                                 .to_string_lossy()
                                 .into_owned();
+                            let name_lower = name.to_lowercase();
                             all_items.push(PickerItem {
                                 name,
+                                name_lower,
                                 full_path: path,
                                 is_online: false,
                                 wh_id: String::new(),
@@ -1888,13 +2120,17 @@ fn run_picker_loop(
                             let p = all_items[filtered_indices[ci]].full_path.clone();
                             start_predecode(p, &mut last_predecoded_path, &predecode_gen, &predecoded_new_slot);
                         }
+                        bg_dirty = true;
                     }
                     SourceMsg::WallhavenEntries { gen_id, entries } if gen_id == active_gen => {
                         all_items.clear();
                         all_items.reserve(entries.len());
                         for e in entries {
+                            let name = format!("wallhaven-{}", e.id);
+                            let name_lower = name.to_lowercase();
                             all_items.push(PickerItem {
-                                name: format!("wallhaven-{}", e.id),
+                                name,
+                                name_lower,
                                 full_path: PathBuf::new(),
                                 is_online: true,
                                 wh_id: e.id,
@@ -1914,6 +2150,7 @@ fn run_picker_loop(
                         } else {
                             LoadState::Ready
                         };
+                        bg_dirty = true;
                     }
                     SourceMsg::WallhavenThumb { gen_id, index, img, accent } if gen_id == active_gen => {
                         if let Some(item) = all_items.get_mut(index) {
@@ -1923,9 +2160,12 @@ fn run_picker_loop(
                                 item.accent = accent;
                                 item.srv = Some(srv);
                                 item.thumb_state = ThumbState::Loaded;
-                                if active_mood != ColorMood::All {
+                                if active_mood != ColorMood::All
+                                    && classify_color_mood(accent) == active_mood
+                                {
                                     rebuild_filter(&all_items, cfg, favorites_only, active_mood, &search_query, &mut filtered_indices);
                                 }
+                                bg_dirty = true;
                             } else {
                                 item.thumb_state = ThumbState::Failed;
                             }
@@ -1935,6 +2175,7 @@ fn run_picker_loop(
                         all_items.clear();
                         filtered_indices.clear();
                         load_state = LoadState::Error { message, missing_folder };
+                        bg_dirty = true;
                     }
                     _ => {}
                 }
@@ -1955,9 +2196,12 @@ fn run_picker_loop(
                                 item.accent = accent;
                                 item.srv = Some(srv);
                                 item.thumb_state = ThumbState::Loaded;
-                                if active_mood != ColorMood::All {
+                                if active_mood != ColorMood::All
+                                    && classify_color_mood(accent) == active_mood
+                                {
                                     rebuild_filter(&all_items, cfg, favorites_only, active_mood, &search_query, &mut filtered_indices);
                                 }
+                                bg_dirty = true;
                             } else {
                                 item.thumb_state = ThumbState::Failed;
                             }
@@ -1968,10 +2212,11 @@ fn run_picker_loop(
                 }
             }
 
-            // 4. Windowed on-demand local thumbnail scheduling + VRAM eviction for large folders.
+            // 4. Center-priority windowed on-demand local thumbnail scheduling + O(1)-cadence VRAM eviction.
             if cfg.source_mode == SourceMode::Local && !filtered_indices.is_empty() {
                 let count = filtered_indices.len();
                 let center = wrap_mod(scroll_spring.target.round() as i32, count);
+                thumb_queue.update_center(center, count);
                 let window_radius = 14usize.min(count / 2 + 1);
                 let mut queued_this_frame = 0usize;
                 for step in 0..=window_radius {
@@ -1985,9 +2230,10 @@ fn run_picker_loop(
                         let item_idx = filtered_indices[fi];
                         if all_items[item_idx].thumb_state == ThumbState::Unloaded {
                             all_items[item_idx].thumb_state = ThumbState::Queued;
-                            let _ = thumb_job_tx.send(LocalThumbJob {
+                            thumb_queue.push(LocalThumbJob {
                                 gen_id: active_gen,
                                 item_idx,
+                                filter_pos: fi,
                                 path: all_items[item_idx].full_path.clone(),
                                 max_w: 960,
                             });
@@ -2002,15 +2248,19 @@ fn run_picker_loop(
                     }
                 }
 
-                if count > 120 {
+                // Only run eviction when scroll center shifts >= 4 cards (avoids scanning 4,000+ items 180x/s!).
+                let should_evict = count > 120
+                    && last_evict_center
+                        .map(|prev| circular_dist(prev, center, count) >= 4)
+                        .unwrap_or(true);
+                if should_evict {
+                    last_evict_center = Some(center);
                     for (pos, &item_idx) in filtered_indices.iter().enumerate() {
-                        if all_items[item_idx].srv.is_some() {
-                            let fwd = (pos + count - center) % count;
-                            let dist = fwd.min(count - fwd);
-                            if dist > 48 {
-                                all_items[item_idx].srv = None;
-                                all_items[item_idx].thumb_state = ThumbState::Unloaded;
-                            }
+                        if all_items[item_idx].srv.is_some()
+                            && circular_dist(pos, center, count) > 48
+                        {
+                            all_items[item_idx].srv = None;
+                            all_items[item_idx].thumb_state = ThumbState::Unloaded;
                         }
                     }
                 }
@@ -2044,6 +2294,7 @@ fn run_picker_loop(
                 let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
                 std::mem::take(&mut *q)
             };
+            let had_events = !events.is_empty();
             for ev in events {
                 if closing_since.is_some() {
                     continue;
@@ -2934,7 +3185,11 @@ fn run_picker_loop(
             }
 
             let now = Instant::now();
-            let dt = (now - last_frame).as_secs_f32().clamp(0.00025, 0.05);
+            let dt = if woke_from_idle {
+                0.008
+            } else {
+                (now - last_frame).as_secs_f32().clamp(0.00025, 0.05)
+            };
             last_frame = now;
 
             // Step shared motion springs for Open, Dismiss, Scroll, Style Morph, and Accent Color.
@@ -2974,6 +3229,35 @@ fn run_picker_loop(
             if !drag_active && expand_state.is_none() {
                 scroll_spring.step(dt);
             }
+            // Idle-zero redraw gate: if all motion is settled and nothing changed, skip GPU draw
+            // & sleep cleanly until the next mouse/key event or background arrival (0% GPU idle!).
+            let any_hover_active = drawn_slots
+                .iter()
+                .any(|s| all_items.get(s.item_idx).is_some_and(|it| !it.hover_spring.is_settled()));
+            let scene_active = bg_dirty
+                || had_events
+                || drag_active
+                || surprise_spinning
+                || expand_state.is_some()
+                || throw_anim.is_some()
+                || closing_since.is_some()
+                || download_rx.is_some()
+                || now < toast_until
+                || (cfg.reduce_motion && open_time.elapsed().as_secs_f32() < REDUCE_MOTION_DURATION_SECS + 0.02)
+                || !open_spring.is_settled()
+                || !scroll_spring.is_settled()
+                || !style_morph_spring.is_settled()
+                || !accent_spring.is_settled()
+                || !peek_spring.is_settled()
+                || !hero_tilt_x.is_settled()
+                || !hero_tilt_y.is_settled()
+                || !hero_sheen.is_settled()
+                || any_hover_active;
+            if !scene_active && perf_log_path.is_none() {
+                was_idle_sleeping = true;
+                continue;
+            }
+            frames_rendered = frames_rendered.saturating_add(1);
             if surprise_spinning && (scroll_spring.pos - scroll_spring.target).abs() < 0.02 {
                 surprise_spinning = false;
                 scroll_spring.omega = OMEGA_SCROLL;
@@ -4488,7 +4772,7 @@ fn run_picker_loop(
         source_gen.fetch_add(1, Ordering::AcqRel);
         predecode_gen.fetch_add(1, Ordering::AcqRel);
         drop(predecode_tx);
-        drop(thumb_job_tx);
+        thumb_queue.close();
         drop(cfg_save_tx);
         let _ = cfg_save_handle.join();
         let _ = ShowWindow(hwnd, SW_HIDE);
@@ -6006,4 +6290,75 @@ pub fn verify_arabic_shortcuts_and_filenames() -> Result<String, String> {
     let _ = std::fs::remove_dir_all(&tmp_dir);
     details.push(pipeline_res?);
     Ok(details.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_img(w: u32, h: u32) -> Arc<RgbaImage> {
+        Arc::new(RgbaImage {
+            width: w,
+            height: h,
+            orig_width: w,
+            orig_height: h,
+            pixels: vec![0u8; (w * h * 4) as usize],
+        })
+    }
+
+    #[test]
+    fn thumb_mem_cache_respects_lru_and_capacity_cap() {
+        let mut cache = ThumbMemCache::new(3);
+        cache.insert("a".into(), dummy_img(2, 2), DEFAULT_ACCENT);
+        cache.insert("b".into(), dummy_img(2, 2), DEFAULT_ACCENT);
+        cache.insert("c".into(), dummy_img(2, 2), DEFAULT_ACCENT);
+        // Touch "a" so "b" becomes least-recently-used.
+        assert!(cache.get("a").is_some());
+        cache.insert("d".into(), dummy_img(2, 2), DEFAULT_ACCENT);
+        assert_eq!(cache.entries.len(), 3);
+        assert!(cache.get("b").is_none(), "LRU entry 'b' should be evicted");
+        assert!(cache.get("a").is_some());
+        assert!(cache.get("c").is_some());
+        assert!(cache.get("d").is_some());
+        cache.clear();
+        assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn priority_thumb_queue_pops_nearest_to_center_and_prunes_stale() {
+        let gen_id = AtomicU64::new(1);
+        let q = PriorityThumbQueue::new();
+        q.update_center(50, 200);
+        for &(idx, pos) in &[(1, 10), (2, 48), (3, 50), (4, 53), (5, 190)] {
+            q.push(LocalThumbJob {
+                gen_id: 1,
+                item_idx: idx,
+                filter_pos: pos,
+                path: PathBuf::new(),
+                max_w: 960,
+            });
+        }
+        // Distance from 50 on len=200: pos 50 (d=0), 48 (d=2), 53 (d=3); pos 10 (d=40) & 190 (d=60) pruned (>36)!
+        let first = q.pop_nearest(&gen_id).expect("first");
+        let second = q.pop_nearest(&gen_id).expect("second");
+        let third = q.pop_nearest(&gen_id).expect("third");
+        assert_eq!(first.filter_pos, 50);
+        assert_eq!(second.filter_pos, 48);
+        assert_eq!(third.filter_pos, 53);
+        q.close();
+        assert!(q.pop_nearest(&gen_id).is_none(), "stale far jobs must be pruned");
+    }
+
+    #[test]
+    fn circular_distance_handles_wraparound() {
+        assert_eq!(circular_dist(0, 99, 100), 1);
+        assert_eq!(circular_dist(98, 2, 100), 4);
+        assert_eq!(circular_dist(50, 50, 100), 0);
+    }
+
+    #[test]
+    fn motion_physics_and_accent_math_pass_unit_tests() {
+        crate::motion::self_test_motion().expect("motion self-test");
+        crate::win_util::self_test_accent_color_conversion().expect("accent math self-test");
+    }
 }

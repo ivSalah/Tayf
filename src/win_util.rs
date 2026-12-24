@@ -623,23 +623,47 @@ pub struct RgbaImage {
     pub pixels: Vec<u8>, // 4 bytes per pixel RGBA8
 }
 
+/// Reusable per-thread WIC factory session (must be created and dropped inside a `ComGuard` scope).
+/// Avoids calling `CoCreateInstance(&CLSID_WICImagingFactory)` on every decoded thumbnail.
+pub struct WicDecoderSession {
+    factory: IWICImagingFactory,
+}
+
+impl WicDecoderSession {
+    pub fn new() -> Option<Self> {
+        unsafe {
+            let factory: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+            Some(Self { factory })
+        }
+    }
+
+    pub fn decode_file(&self, path: &Path, max_width: u32) -> Option<RgbaImage> {
+        unsafe {
+            let wide = to_wide_null(&path.to_string_lossy());
+            let decoder = self
+                .factory
+                .CreateDecoderFromFilename(
+                    PCWSTR(wide.as_ptr()),
+                    None,
+                    windows::Win32::Foundation::GENERIC_READ,
+                    WICDecodeMetadataCacheOnLoad,
+                )
+                .ok()?;
+            let frame = decoder.GetFrame(0).ok()?;
+            decode_wic_source(&self.factory, &frame.cast::<IWICBitmapSource>().ok()?, max_width)
+        }
+    }
+
+    pub fn load_or_build_cached_thumb(&self, path: &Path, max_w: u32) -> Option<(RgbaImage, [f32; 4])> {
+        load_or_build_cached_thumb_with_factory(Some(&self.factory), path, max_w)
+    }
+}
+
 pub fn decode_image_file_wic(path: &Path, max_width: u32) -> Option<RgbaImage> {
     let _com = ComGuard::new();
-    unsafe {
-        let factory: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-        let wide = to_wide_null(&path.to_string_lossy());
-        let decoder = factory
-            .CreateDecoderFromFilename(
-                PCWSTR(wide.as_ptr()),
-                None,
-                windows::Win32::Foundation::GENERIC_READ,
-                WICDecodeMetadataCacheOnLoad,
-            )
-            .ok()?;
-        let frame = decoder.GetFrame(0).ok()?;
-        decode_wic_source(&factory, &frame.cast::<IWICBitmapSource>().ok()?, max_width)
-    }
+    let session = WicDecoderSession::new()?;
+    session.decode_file(path, max_width)
 }
 
 pub fn decode_image_bytes_wic(bytes: &[u8], max_width: u32) -> Option<RgbaImage> {
@@ -1027,6 +1051,14 @@ const THUMB_MAGIC_V2: &[u8; 4] = b"WFT2";
 
 /// Binary disk thumbnail cache storing original dimensions, scaled RGBA thumbnail, and accent color.
 pub fn load_or_build_cached_thumb(path: &Path, max_w: u32) -> Option<(RgbaImage, [f32; 4])> {
+    load_or_build_cached_thumb_with_factory(None, path, max_w)
+}
+
+fn load_or_build_cached_thumb_with_factory(
+    factory: Option<&IWICImagingFactory>,
+    path: &Path,
+    max_w: u32,
+) -> Option<(RgbaImage, [f32; 4])> {
     let meta = fs::metadata(path).ok()?;
     let modified = meta
         .modified()
@@ -1077,7 +1109,23 @@ pub fn load_or_build_cached_thumb(path: &Path, max_w: u32) -> Option<(RgbaImage,
         }
     }
 
-    let img = decode_image_file_wic(path, max_w)?;
+    let img = if let Some(f) = factory {
+        unsafe {
+            let wide = to_wide_null(&path.to_string_lossy());
+            let decoder = f
+                .CreateDecoderFromFilename(
+                    PCWSTR(wide.as_ptr()),
+                    None,
+                    windows::Win32::Foundation::GENERIC_READ,
+                    WICDecodeMetadataCacheOnLoad,
+                )
+                .ok()?;
+            let frame = decoder.GetFrame(0).ok()?;
+            decode_wic_source(f, &frame.cast::<IWICBitmapSource>().ok()?, max_w)?
+        }
+    } else {
+        decode_image_file_wic(path, max_w)?
+    };
     let accent = extract_vibrant_accent(&img);
 
     let _ = fs::create_dir_all(&cache_dir);

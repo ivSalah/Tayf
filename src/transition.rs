@@ -316,7 +316,7 @@ pub struct ExpandHandoffRequest {
     pub new_path: PathBuf,
     pub ready_path: PathBuf,
     pub new_img: Arc<RgbaImage>,
-    pub predecoded_old: Option<Vec<(RECT, RgbaImage)>>,
+    pub predecoded_old: Option<Vec<(RECT, Arc<RgbaImage>)>>,
     pub reduce_motion: bool,
     /// Signaled by the Picker once the expanding card reaches full monitor bounds (~490 ms)
     /// so the desktop layer stays 100% OLD in the margins during 0..490 ms (matching storyboard panel 3)
@@ -507,7 +507,7 @@ fn run_expand_desktop_handoff_inner(req: ExpandHandoffRequest, desktop_ready: &A
             let pre_old_ref = req.predecoded_old.as_ref().and_then(|list| {
                 list.iter()
                     .find(|(r, _)| r.left == mon.bounds.left && r.top == mon.bounds.top)
-                    .map(|(_, img)| img)
+                    .map(|(_, img)| img.as_ref())
             });
             let fallback_old = if pre_old_ref.is_none() {
                 get_wallpaper_for_monitor(mon.bounds)
@@ -1036,7 +1036,7 @@ pub fn run_transition_fast(
     new_path: &Path,
     reused_d3d: Option<(ID3D11Device, ID3D11DeviceContext, IDXGIFactory2)>,
     predecoded_new: Option<PredecodedTransition>,
-    predecoded_old: Option<Vec<(RECT, RgbaImage)>>,
+    predecoded_old: Option<Vec<(RECT, Arc<RgbaImage>)>>,
 ) {
     // Only one transition may run at a time across threads and processes; ignore new requests.
     let Some(_transition_guard) = TransitionGuard::try_acquire() else {
@@ -1183,7 +1183,7 @@ pub fn run_transition_fast(
             let pre_old_ref = predecoded_old.as_ref().and_then(|list| {
                 list.iter()
                     .find(|(r, _)| r.left == mon.bounds.left && r.top == mon.bounds.top)
-                    .map(|(_, img)| img)
+                    .map(|(_, img)| img.as_ref())
             });
             let fallback_old = if pre_old_ref.is_none() {
                 get_wallpaper_for_monitor(mon.bounds)
