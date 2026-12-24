@@ -105,6 +105,22 @@ fn queue_windows_wallpaper_commit(
                 };
                 let ready = prepare_wallpaper_for_windows(&job.raw_path);
                 set_windows_wallpaper(&ready, job.single_bounds);
+                // If Wallpaper Engine was running, close & exit it cleanly while the GPU overlay
+                // still covers the desktop so switching back to a static image leaves 0 MB / 0% WE overhead!
+                if crate::wallpaper_engine::is_wallpaper_engine_running() {
+                    let mon_idx = job.single_bounds.and_then(|sb| {
+                        enum_monitors()
+                            .iter()
+                            .position(|m| m.bounds.left == sb.left && m.bounds.top == sb.top)
+                            .map(|i| i as i32)
+                    });
+                    let cfg_snap = AppConfig::load();
+                    crate::wallpaper_engine::stop_or_quit_wallpaper_engine_if_running(
+                        &cfg_snap.we_exe_path,
+                        mon_idx,
+                        cfg_snap.we_quit_on_static,
+                    );
+                }
                 job.done.store(true, Ordering::Release);
             }
         });
@@ -500,6 +516,9 @@ pub struct ExpandHandoffRequest {
     pub started_at: Instant,
     pub card_origin: Option<CardOriginSpec>,
     pub reveal_new: Arc<AtomicBool>,
+    /// When `Some(delay_ms)`, reveals a live Wallpaper Engine wallpaper underneath instead of
+    /// committing a static Windows wallpaper.
+    pub we_live_reveal_ms: Option<u32>,
 }
 
 fn store_active_transition_handle(handle: JoinHandle<()>) {
@@ -607,25 +626,32 @@ fn run_expand_desktop_handoff_inner(
         .unwrap_or(1920)
         .clamp(1280, 3840);
 
+    let is_we_live_reveal = req.we_live_reveal_ms.is_some();
+    let we_live_reveal_ms = req.we_live_reveal_ms;
+
     let new_img = match req.new_img {
         Some(img) => img,
         None => match decode_image_file_wic(&req.new_path, max_w) {
             Some(img) => Arc::new(img),
             None => {
-                let _ = queue_windows_wallpaper_commit(req.new_path, single_bounds);
+                if !is_we_live_reveal {
+                    let _ = queue_windows_wallpaper_commit(req.new_path, single_bounds);
+                }
                 desktop_ready.store(true, Ordering::Release);
                 return;
             }
         },
     };
 
-    let new_path_str = req.new_path.to_string_lossy().into_owned();
-    AppConfig::update_on_disk(|disk| {
-        if !disk.last_wallpaper.is_empty() && !disk.last_wallpaper.eq_ignore_ascii_case(&new_path_str) {
-            disk.previous_wallpaper = disk.last_wallpaper.clone();
-        }
-        disk.last_wallpaper = new_path_str;
-    });
+    if !is_we_live_reveal {
+        let new_path_str = req.new_path.to_string_lossy().into_owned();
+        AppConfig::update_on_disk(|disk| {
+            if !disk.last_wallpaper.is_empty() && !disk.last_wallpaper.eq_ignore_ascii_case(&new_path_str) {
+                disk.previous_wallpaper = disk.last_wallpaper.clone();
+            }
+            disk.last_wallpaper = new_path_str;
+        });
+    }
     // Theme IPC + opt-in Accent sync run when this handoff returns, after the animation finishes.
     let _accent_sync = AccentSyncOnExit(
         crate::win_util::extract_vibrant_accent(&new_img),
@@ -633,12 +659,16 @@ fn run_expand_desktop_handoff_inner(
     );
 
     let Some((dev, ctx, factory)) = create_d3d11_device() else {
-        let _ = queue_windows_wallpaper_commit(req.new_path, single_bounds);
+        if !is_we_live_reveal {
+            let _ = queue_windows_wallpaper_commit(req.new_path, single_bounds);
+        }
         desktop_ready.store(true, Ordering::Release);
         return;
     };
     let Ok(shaders) = get_shader_bytecodes() else {
-        let _ = queue_windows_wallpaper_commit(req.new_path, single_bounds);
+        if !is_we_live_reveal {
+            let _ = queue_windows_wallpaper_commit(req.new_path, single_bounds);
+        }
         desktop_ready.store(true, Ordering::Release);
         return;
     };
@@ -649,7 +679,9 @@ fn run_expand_desktop_handoff_inner(
         if dev.CreateVertexShader(&shaders.trans_vs, None, Some(&mut vs)).is_err()
             || dev.CreatePixelShader(&shaders.trans_ps, None, Some(&mut ps)).is_err()
         {
-            let _ = queue_windows_wallpaper_commit(req.new_path, single_bounds);
+            if !is_we_live_reveal {
+                let _ = queue_windows_wallpaper_commit(req.new_path, single_bounds);
+            }
             desktop_ready.store(true, Ordering::Release);
             return;
         }
@@ -1000,11 +1032,14 @@ fn run_expand_desktop_handoff_inner(
         pin_behind_defview(true);
         let _ = DwmFlush();
 
-        // Commit real Windows wallpaper IN PARALLEL via our coalescing worker behind the overlay!
+        // Commit real Windows wallpaper IN PARALLEL via our coalescing worker behind the overlay
+        // (skipped in Wallpaper Engine live-reveal mode so WE renders uninterrupted underneath).
         let trans_path = transcoded_wallpaper_path();
         let before_mod = fs::metadata(&trans_path).and_then(|m| m.modified()).ok();
         let all_are_desktop_children = overlays.iter().all(|(o, _)| o.is_workerw_child);
-        let set_done = if all_are_desktop_children {
+        let set_done = if is_we_live_reveal {
+            Arc::new(AtomicBool::new(true))
+        } else if all_are_desktop_children {
             queue_windows_wallpaper_commit(new_path_owned.clone(), single_bounds)
         } else {
             Arc::new(AtomicBool::new(false))
@@ -1066,14 +1101,28 @@ fn run_expand_desktop_handoff_inner(
         let _ = reveal_new.load(Ordering::Acquire);
         desktop_ready.store(true, Ordering::Release);
 
-        let set_done = if !all_are_desktop_children {
+        let set_done = if is_we_live_reveal {
+            set_done
+        } else if !all_are_desktop_children {
             queue_windows_wallpaper_commit(new_path_owned, single_bounds)
         } else {
             set_done
         };
 
-        // Event-driven Explorer fade handoff (preemptible within ~5 ms on rapid switching!)
-        if let Some(DesktopHost::ProgmanRaised { progman, .. }) = desktop_host {
+        // Wallpaper Engine live-reveal hold: keep the smoothly morphed preview on the desktop layer
+        // just long enough for Wallpaper Engine to render its live scene behind icons, then drop cleanly.
+        if let Some(delay_ms) = we_live_reveal_ms {
+            let hold = Duration::from_millis(delay_ms.clamp(100, 1500) as u64);
+            let wait_start = Instant::now();
+            while !is_canceled() && wait_start.elapsed() < hold {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                pin_behind_defview(false);
+                let _ = DwmFlush();
+            }
+        } else if let Some(DesktopHost::ProgmanRaised { progman, .. }) = desktop_host {
             let anim_on = client_area_animations_enabled();
             let wait_start = Instant::now();
             let mut set_done_at: Option<Instant> = None;

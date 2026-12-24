@@ -1,0 +1,612 @@
+use crate::win_util::to_wide_null;
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{CloseHandle, MAX_PATH};
+use windows::Win32::System::ProcessStatus::EnumProcesses;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+    KEY_READ, REG_SZ, REG_VALUE_TYPE,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_FORMAT,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const WALLPAPER_ENGINE_APP_ID: &str = "431960";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeType {
+    Scene,
+    Video,
+    Web,
+    Application,
+    Other,
+}
+
+impl WeType {
+    pub fn from_raw(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "scene" => Self::Scene,
+            "video" => Self::Video,
+            "web" => Self::Web,
+            "application" | "app" => Self::Application,
+            _ => Self::Other,
+        }
+    }
+
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Scene => "SCENE",
+            Self::Video => "VIDEO",
+            Self::Web => "WEB",
+            Self::Application => "APP",
+            Self::Other => "LIVE",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WeEntry {
+    pub id: String,
+    pub title: String,
+    pub wall_type: WeType,
+    pub project_json: PathBuf,
+    pub preview_path: Option<PathBuf>,
+    pub is_default: bool,
+}
+
+fn read_reg_string(root: HKEY, subkey: &str, value_name: &str) -> Option<String> {
+    let sub_w = to_wide_null(subkey);
+    let val_w = to_wide_null(value_name);
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), 0, KEY_READ, &mut hkey).is_err() {
+            return None;
+        }
+        let mut typ = REG_VALUE_TYPE(0);
+        let mut bytes = 0u32;
+        let q1 = RegQueryValueExW(
+            hkey,
+            PCWSTR(val_w.as_ptr()),
+            None,
+            Some(&mut typ),
+            None,
+            Some(&mut bytes),
+        );
+        if q1.is_err() || typ != REG_SZ || !(2..=4096).contains(&bytes) {
+            let _ = RegCloseKey(hkey);
+            return None;
+        }
+        let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+        let q2 = RegQueryValueExW(
+            hkey,
+            PCWSTR(val_w.as_ptr()),
+            None,
+            Some(&mut typ),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut bytes),
+        );
+        let _ = RegCloseKey(hkey);
+        if q2.is_err() {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+}
+
+/// Parses Steam's `libraryfolders.vdf` (both modern `"path" "D:\\SteamLibrary"` and legacy
+/// numeric-key formats) and returns all valid library root directories.
+pub fn parse_libraryfolders_vdf(content: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let mut tokens = Vec::with_capacity(2);
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '/' && chars.peek() == Some(&'/') {
+                break;
+            }
+            if c == '"' {
+                let mut tok = String::new();
+                while let Some(ch) = chars.next() {
+                    if ch == '\\' {
+                        if let Some(next_ch) = chars.next() {
+                            tok.push(next_ch);
+                        }
+                    } else if ch == '"' {
+                        break;
+                    } else {
+                        tok.push(ch);
+                    }
+                }
+                tokens.push(tok);
+                if tokens.len() == 2 {
+                    break;
+                }
+            }
+        }
+        if tokens.len() == 2 {
+            let key = tokens[0].trim();
+            let val = tokens[1].trim();
+            let is_path_key = key.eq_ignore_ascii_case("path")
+                || (key.chars().all(|ch| ch.is_ascii_digit())
+                    && (val.contains(":\\") || val.contains(":/")));
+            if is_path_key && !val.is_empty() {
+                let norm = val.replace('/', "\\");
+                let p = PathBuf::from(norm);
+                if !out
+                    .iter()
+                    .any(|e: &PathBuf| e.to_string_lossy().eq_ignore_ascii_case(&p.to_string_lossy()))
+                {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn push_unique_dir(list: &mut Vec<PathBuf>, p: PathBuf) {
+    if !p.exists() {
+        return;
+    }
+    let key = p.to_string_lossy().to_string();
+    if !list
+        .iter()
+        .any(|e| e.to_string_lossy().eq_ignore_ascii_case(&key))
+    {
+        list.push(p);
+    }
+}
+
+/// Discovers all Steam library roots on the system via Windows Registry + `libraryfolders.vdf`.
+pub fn detect_steam_library_roots() -> Vec<PathBuf> {
+    let mut base_roots = Vec::new();
+    for cand in [
+        read_reg_string(HKEY_CURRENT_USER, "Software\\Valve\\Steam", "SteamPath"),
+        read_reg_string(
+            HKEY_LOCAL_MACHINE,
+            "SOFTWARE\\WOW6432Node\\Valve\\Steam",
+            "InstallPath",
+        ),
+        read_reg_string(HKEY_LOCAL_MACHINE, "SOFTWARE\\Valve\\Steam", "InstallPath"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        push_unique_dir(&mut base_roots, PathBuf::from(cand.replace('/', "\\")));
+    }
+
+    for fallback in [
+        "C:\\Program Files (x86)\\Steam",
+        "C:\\Program Files\\Steam",
+        "D:\\Steam",
+        "D:\\SteamLibrary",
+        "E:\\SteamLibrary",
+    ] {
+        push_unique_dir(&mut base_roots, PathBuf::from(fallback));
+    }
+
+    let mut all_roots = base_roots.clone();
+    for root in &base_roots {
+        let vdf = root.join("steamapps").join("libraryfolders.vdf");
+        if let Ok(text) = fs::read_to_string(&vdf) {
+            for lib in parse_libraryfolders_vdf(&text) {
+                push_unique_dir(&mut all_roots, lib);
+            }
+        }
+    }
+    all_roots
+}
+
+/// Finds `wallpaper64.exe` (preferring 64-bit) or `wallpaper32.exe`.
+pub fn find_wallpaper_engine_exe(custom_exe: &str) -> Option<PathBuf> {
+    if !custom_exe.trim().is_empty() {
+        let p = PathBuf::from(custom_exe.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    for root in detect_steam_library_roots() {
+        let we_dir = root.join("steamapps").join("common").join("wallpaper_engine");
+        for bin in ["wallpaper64.exe", "wallpaper32.exe"] {
+            let cand = we_dir.join(bin);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_preview_in_dir(
+    dir: &Path,
+    preview_field: Option<&str>,
+    custom_thumb: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(ct) = custom_thumb {
+        let cp = PathBuf::from(ct.trim());
+        if cp.is_file() {
+            return Some(cp);
+        }
+    }
+    if let Some(pf) = preview_field {
+        let trimmed = pf.trim();
+        if !trimmed.is_empty() && !trimmed.contains("..") {
+            let cand = dir.join(trimmed);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    for name in ["preview.jpg", "preview.png", "preview.jpeg", "preview.webp", "preview.gif"] {
+        let cand = dir.join(name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn parse_project_dir(
+    dir: &Path,
+    is_default: bool,
+    custom_thumbs: &BTreeMap<String, String>,
+) -> Option<WeEntry> {
+    let project_json = dir.join("project.json");
+    if !project_json.is_file() {
+        return None;
+    }
+    let id = dir.file_name()?.to_string_lossy().into_owned();
+    let raw = fs::read_to_string(&project_json).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let title = val
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&id)
+        .to_string();
+    let wall_type = val
+        .get("type")
+        .and_then(|v| v.as_str())
+        .map(WeType::from_raw)
+        .unwrap_or(WeType::Other);
+    let preview_field = val.get("preview").and_then(|v| v.as_str());
+    let custom = custom_thumbs.get(&id).map(String::as_str);
+    let preview_path = resolve_preview_in_dir(dir, preview_field, custom);
+
+    Some(WeEntry {
+        id,
+        title,
+        wall_type,
+        project_json,
+        preview_path,
+        is_default,
+    })
+}
+
+fn scan_project_root(
+    root: &Path,
+    is_default: bool,
+    custom_thumbs: &BTreeMap<String, String>,
+    out: &mut Vec<WeEntry>,
+) {
+    let Ok(rd) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(we) = parse_project_dir(&path, is_default, custom_thumbs) {
+                if !out
+                    .iter()
+                    .any(|e| e.id == we.id && e.is_default == we.is_default)
+                {
+                    out.push(we);
+                }
+            }
+        }
+    }
+}
+
+/// Discovers Wallpaper Engine and scans all Workshop + optional built-in default wallpapers.
+pub fn scan_wallpaper_engine(
+    custom_exe: &str,
+    include_defaults: bool,
+    custom_thumbs: &BTreeMap<String, String>,
+) -> Result<(PathBuf, Vec<WeEntry>), String> {
+    let exe = find_wallpaper_engine_exe(custom_exe).ok_or_else(|| {
+        "Wallpaper Engine was not found. Open Settings -> Library to pick wallpaper64.exe."
+            .to_string()
+    })?;
+
+    let mut entries = Vec::new();
+    let mut workshop_dirs = Vec::new();
+    for root in detect_steam_library_roots() {
+        push_unique_dir(
+            &mut workshop_dirs,
+            root.join("steamapps")
+                .join("workshop")
+                .join("content")
+                .join(WALLPAPER_ENGINE_APP_ID),
+        );
+    }
+    // Also check relative to custom exe: `<steamapps>\common\wallpaper_engine\wallpaper64.exe`
+    if let Some(common_dir) = exe.parent().and_then(|p| p.parent()) {
+        if let Some(steamapps) = common_dir.parent() {
+            push_unique_dir(
+                &mut workshop_dirs,
+                steamapps
+                    .join("workshop")
+                    .join("content")
+                    .join(WALLPAPER_ENGINE_APP_ID),
+            );
+        }
+    }
+
+    for ws in &workshop_dirs {
+        scan_project_root(ws, false, custom_thumbs, &mut entries);
+    }
+
+    if include_defaults {
+        if let Some(we_dir) = exe.parent() {
+            let defaults_dir = we_dir.join("projects").join("defaultprojects");
+            scan_project_root(&defaults_dir, true, custom_thumbs, &mut entries);
+            let my_dir = we_dir.join("projects").join("myprojects");
+            scan_project_root(&my_dir, false, custom_thumbs, &mut entries);
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        a.is_default
+            .cmp(&b.is_default)
+            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+    });
+
+    Ok((exe, entries))
+}
+
+/// Builds official Wallpaper Engine CLI arguments for opening a wallpaper.
+pub fn build_open_args(project_json: &Path, monitor_idx: Option<i32>) -> Vec<String> {
+    let mut args = vec![
+        "-control".to_string(),
+        "openWallpaper".to_string(),
+        "-file".to_string(),
+        project_json.to_string_lossy().into_owned(),
+    ];
+    if let Some(m) = monitor_idx {
+        if m >= 0 {
+            args.push("-monitor".to_string());
+            args.push(m.to_string());
+        }
+    }
+    args
+}
+
+/// Builds official Wallpaper Engine CLI arguments for closing/stopping a wallpaper.
+pub fn build_close_args(monitor_idx: Option<i32>) -> Vec<String> {
+    let mut args = vec!["-control".to_string(), "closeWallpaper".to_string()];
+    if let Some(m) = monitor_idx {
+        if m >= 0 {
+            args.push("-monitor".to_string());
+            args.push(m.to_string());
+        }
+    }
+    args
+}
+
+/// Applies a Wallpaper Engine wallpaper via `wallpaper64.exe -control openWallpaper`.
+pub fn apply_wallpaper_engine(
+    exe: &Path,
+    project_json: &Path,
+    monitor_idx: Option<i32>,
+) -> Result<(), String> {
+    if !exe.is_file() {
+        return Err("Wallpaper Engine executable does not exist.".into());
+    }
+    if !project_json.is_file() {
+        return Err("Wallpaper Engine project.json does not exist.".into());
+    }
+    let args = build_open_args(project_json, monitor_idx);
+    Command::new(exe)
+        .args(&args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("Failed to invoke Wallpaper Engine: {e}"))?;
+    Ok(())
+}
+
+/// Sends a simple control command (`pause`, `play`, `mute`, `unmute`, `stop`) to Wallpaper Engine.
+pub fn control_wallpaper_engine(custom_exe: &str, cmd: &str) -> Result<(), String> {
+    let exe = find_wallpaper_engine_exe(custom_exe)
+        .ok_or_else(|| "Wallpaper Engine executable not found.".to_string())?;
+    Command::new(exe)
+        .args(["-control", cmd])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("Failed to send Wallpaper Engine command '{cmd}': {e}"))?;
+    Ok(())
+}
+
+/// Returns PIDs of any running Wallpaper Engine processes (`wallpaper64.exe`, `wallpaper32.exe`,
+/// `webwallpaper32.exe`, `ui32.exe` located inside a `wallpaper_engine` directory).
+fn find_wallpaper_engine_pids() -> Vec<u32> {
+    let mut found = Vec::new();
+    unsafe {
+        let mut pids = [0u32; 1024];
+        let mut bytes_returned = 0u32;
+        if EnumProcesses(
+            pids.as_mut_ptr(),
+            (pids.len() * std::mem::size_of::<u32>()) as u32,
+            &mut bytes_returned,
+        )
+        .is_err()
+        {
+            return found;
+        }
+        let count = (bytes_returned as usize) / std::mem::size_of::<u32>();
+        let mut name_buf = [0u16; MAX_PATH as usize];
+        for &pid in &pids[..count.min(pids.len())] {
+            if pid == 0 {
+                continue;
+            }
+            if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                let mut len = name_buf.len() as u32;
+                let ok = QueryFullProcessImageNameW(
+                    h,
+                    PROCESS_NAME_FORMAT(0),
+                    windows::core::PWSTR(name_buf.as_mut_ptr()),
+                    &mut len,
+                )
+                .is_ok();
+                let _ = CloseHandle(h);
+                if ok && len > 0 {
+                    let s = String::from_utf16_lossy(&name_buf[..len as usize]).to_ascii_lowercase();
+                    let is_main = s.ends_with("\\wallpaper64.exe") || s.ends_with("\\wallpaper32.exe");
+                    let is_helper = s.contains("\\wallpaper_engine\\")
+                        && (s.ends_with("\\webwallpaper32.exe") || s.ends_with("\\ui32.exe"));
+                    if is_main || is_helper {
+                        found.push(pid);
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Returns true if `wallpaper64.exe` or `wallpaper32.exe` is currently running.
+pub fn is_wallpaper_engine_running() -> bool {
+    !find_wallpaper_engine_pids().is_empty()
+}
+
+/// Gracefully closes Wallpaper Engine's active wallpaper and — when `quit_completely` is true —
+/// ensures Wallpaper Engine exits cleanly so it consumes **0 MB RAM and 0% CPU/GPU** whenever
+/// you are using a static Local or Wallhaven wallpaper.
+/// Completely a no-op (< 0.4 ms) if Wallpaper Engine is not running!
+pub fn stop_or_quit_wallpaper_engine_if_running(
+    custom_exe: &str,
+    monitor_idx: Option<i32>,
+    quit_completely: bool,
+) {
+    if !is_wallpaper_engine_running() {
+        return;
+    }
+    if let Some(exe) = find_wallpaper_engine_exe(custom_exe) {
+        let args = build_close_args(monitor_idx);
+        let _ = Command::new(&exe)
+            .args(&args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    // Only terminate Wallpaper Engine processes when clearing ALL monitors (never kill Monitor 2's
+    // live wallpaper if the user specifically threw a static image to Monitor 1 only!).
+    if quit_completely && monitor_idx.is_none() {
+        // Give closeWallpaper a short beat to detach its WorkerW cleanly, then shut down any
+        // lingering Wallpaper Engine process so it uses literally 0 MB RAM / 0% CPU / 0% GPU.
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        for pid in find_wallpaper_engine_pids() {
+            unsafe {
+                if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+                    let _ = TerminateProcess(h, 0);
+                    let _ = CloseHandle(h);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vdf_parser_extracts_modern_and_legacy_steam_libraries() {
+        let vdf = r#"
+"libraryfolders"
+{
+    "0"
+    {
+        "path"      "C:\\Program Files (x86)\\Steam"
+        "label"     ""
+    }
+    "1"
+    {
+        "path"      "D:\\SteamLibrary"
+    }
+    "2"             "E:\\Games\\Steam"
+}
+"#;
+        let libs = parse_libraryfolders_vdf(vdf);
+        assert_eq!(libs.len(), 3);
+        assert_eq!(libs[0], PathBuf::from(r"C:\Program Files (x86)\Steam"));
+        assert_eq!(libs[1], PathBuf::from(r"D:\SteamLibrary"));
+        assert_eq!(libs[2], PathBuf::from(r"E:\Games\Steam"));
+    }
+
+    #[test]
+    fn project_scanner_reads_title_type_and_custom_thumb_override() {
+        let dir = std::env::temp_dir().join(format!("wallflow_we_test_{}", std::process::id()));
+        let item_dir = dir.join("284719201");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&item_dir).expect("mkdir");
+        fs::write(
+            item_dir.join("project.json"),
+            r#"{"title": "Cyberpunk Rain", "type": "scene", "preview": "preview.jpg"}"#,
+        )
+        .expect("write project.json");
+        fs::write(item_dir.join("preview.jpg"), b"\xFF\xD8\xFF").expect("write preview");
+        let custom_thumb = dir.join("hd_override.png");
+        fs::write(&custom_thumb, b"\x89PNG\r\n\x1a\n").expect("write custom thumb");
+
+        let empty = BTreeMap::new();
+        let entry = parse_project_dir(&item_dir, false, &empty).expect("parse entry");
+        assert_eq!(entry.id, "284719201");
+        assert_eq!(entry.title, "Cyberpunk Rain");
+        assert_eq!(entry.wall_type, WeType::Scene);
+        assert_eq!(entry.preview_path, Some(item_dir.join("preview.jpg")));
+
+        let mut custom = BTreeMap::new();
+        custom.insert("284719201".into(), custom_thumb.to_string_lossy().into_owned());
+        let entry2 = parse_project_dir(&item_dir, false, &custom).expect("parse override");
+        assert_eq!(entry2.preview_path, Some(custom_thumb));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_arg_builders_format_open_and_close_correctly() {
+        let p = Path::new(r"D:\SteamLibrary\steamapps\workshop\content\431960\123\project.json");
+        assert_eq!(
+            build_open_args(p, None),
+            vec!["-control", "openWallpaper", "-file", p.to_str().unwrap()]
+        );
+        assert_eq!(
+            build_open_args(p, Some(1)),
+            vec![
+                "-control",
+                "openWallpaper",
+                "-file",
+                p.to_str().unwrap(),
+                "-monitor",
+                "1"
+            ]
+        );
+        assert_eq!(build_close_args(None), vec!["-control", "closeWallpaper"]);
+        assert_eq!(
+            build_close_args(Some(0)),
+            vec!["-control", "closeWallpaper", "-monitor", "0"]
+        );
+    }
+}

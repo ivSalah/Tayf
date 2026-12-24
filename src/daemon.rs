@@ -57,6 +57,7 @@ const CMD_RANDOM: usize = 1002;
 const CMD_SETTINGS: usize = 1003;
 const CMD_STARTUP: usize = 1004;
 const CMD_EXIT: usize = 1005;
+const CMD_STOP_WE: usize = 1006;
 
 const AUTO_TIMER_ID: usize = 42;
 const SINGLE_MUTEX: &str = "Local\\WallFlow_Rust_Daemon_Mutex_v3";
@@ -512,6 +513,14 @@ unsafe extern "system" fn daemon_wndproc(
                     let cur = is_startup_enabled();
                     set_startup_enabled(!cur);
                 }
+                CMD_STOP_WE => {
+                    let exe = AppConfig::load().we_exe_path;
+                    std::thread::spawn(move || {
+                        crate::wallpaper_engine::stop_or_quit_wallpaper_engine_if_running(
+                            &exe, None, true,
+                        );
+                    });
+                }
                 CMD_EXIT => PostQuitMessage(0),
                 _ => {}
             }
@@ -533,9 +542,14 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, flags, id, PCWSTR(w.as_ptr()));
     };
 
-    add(CMD_OPEN_PICKER, "Open Picker  (Alt+W)", MF_STRING);
-    add(CMD_RANDOM, "Random Wallpaper  (Alt+Shift+W)", MF_STRING);
+    let cfg = AppConfig::load();
+    add(CMD_OPEN_PICKER, &format!("Open Picker  ({})", cfg.hotkey_picker), MF_STRING);
+    add(CMD_RANDOM, &format!("Random Wallpaper  ({})", cfg.hotkey_random), MF_STRING);
     add(CMD_SETTINGS, "Settings...", MF_STRING);
+    if crate::wallpaper_engine::is_wallpaper_engine_running() {
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        add(CMD_STOP_WE, "Stop && Quit Wallpaper Engine", MF_STRING);
+    }
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let startup_flag = if is_startup_enabled() { MF_STRING | MF_CHECKED } else { MF_STRING | MF_UNCHECKED };
     add(CMD_STARTUP, "Start with Windows", startup_flag);

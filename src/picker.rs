@@ -17,6 +17,9 @@ use crate::wallhaven::{
     download_bytes, download_preview_bytes, download_to_folder_with_progress,
     find_existing_download, search_wallhaven, WallhavenEntry,
 };
+use crate::wallpaper_engine::{
+    apply_wallpaper_engine, scan_wallpaper_engine, WeEntry,
+};
 use crate::win_util::{
     blur_wallpaper_for_backdrop, current_memory_mb, decode_image_bytes_wic, decode_image_file_wic,
     enum_monitors, extract_vibrant_accent, get_desktop_wallpaper_position,
@@ -168,6 +171,10 @@ struct PickerItem {
     name_lower: String,
     full_path: PathBuf,
     is_online: bool,
+    is_we: bool,
+    we_id: String,
+    we_project_json: PathBuf,
+    we_badge: &'static str,
     wh_id: String,
     wh_full_url: String,
     resolution_label: String,
@@ -185,8 +192,14 @@ enum SourceMsg {
         gen_id: u64,
         paths: Vec<PathBuf>,
     },
+    WeEntries {
+        gen_id: u64,
+        exe: PathBuf,
+        entries: Vec<WeEntry>,
+    },
     WallhavenEntries {
         gen_id: u64,
+        page: u32,
         entries: Vec<WallhavenEntry>,
     },
     WallhavenThumb {
@@ -659,6 +672,7 @@ struct ExpandState {
     reveal_new: Arc<AtomicBool>,
     desktop_ready: Option<Arc<AtomicBool>>,
     side_snapshots: Vec<(usize, CardPose, f32)>,
+    we_live_reveal_ms: Option<u32>,
 }
 
 struct ThrowAnim {
@@ -1405,9 +1419,36 @@ fn spawn_wallhaven_hd_workers(
     (queue, res_rx)
 }
 
+fn spawn_we_scan(
+    custom_exe: String,
+    include_defaults: bool,
+    custom_thumbs: std::collections::BTreeMap<String, String>,
+    gen_id: u64,
+    tx: Sender<SourceMsg>,
+) {
+    // Pure local disk scan of Steam Workshop project.json files — NEVER spawns wallpaper64.exe!
+    std::thread::spawn(move || match scan_wallpaper_engine(&custom_exe, include_defaults, &custom_thumbs) {
+        Ok((exe, entries)) => {
+            let _ = tx.send(SourceMsg::WeEntries {
+                gen_id,
+                exe,
+                entries,
+            });
+        }
+        Err(message) => {
+            let _ = tx.send(SourceMsg::Error {
+                gen_id,
+                message,
+                missing_folder: true,
+            });
+        }
+    });
+}
+
 fn spawn_wallhaven_loader(
     cfg: &AppConfig,
     query_override: Option<String>,
+    page: u32,
     gen_id: u64,
     active_gen: Arc<AtomicU64>,
     tx: Sender<SourceMsg>,
@@ -1417,16 +1458,18 @@ fn spawn_wallhaven_loader(
     let cats = cfg.wallhaven_categories.clone();
     let pur = cfg.wallhaven_purity.clone();
     let key = cfg.wallhaven_api_key.clone();
+    let page = page.max(1);
 
     std::thread::spawn(move || {
         let _com = ComGuard::new();
-        match search_wallhaven(&q, &sort, &cats, &pur, &key, 1) {
+        match search_wallhaven(&q, &sort, &cats, &pur, &key, page) {
             Ok(entries) => {
                 if active_gen.load(Ordering::Acquire) != gen_id {
                     return;
                 }
                 let _ = tx.send(SourceMsg::WallhavenEntries {
                     gen_id,
+                    page,
                     entries: entries.clone(),
                 });
                 // Bounded 3-worker thumbnail downloader (no global rayon thread-pool bloat!)
@@ -1883,6 +1926,7 @@ fn run_picker_loop(
 
         let start_source_load = |cfg: &AppConfig,
                                  query_override: Option<String>,
+                                 wh_page: u32,
                                  gen_counter: &Arc<AtomicU64>,
                                  tx: &Sender<SourceMsg>|
          -> u64 {
@@ -1890,13 +1934,27 @@ fn run_picker_loop(
             match cfg.source_mode {
                 SourceMode::Local => spawn_local_scan(cfg.wallpaper_folder.clone(), g, tx.clone()),
                 SourceMode::Wallhaven => {
-                    spawn_wallhaven_loader(cfg, query_override, g, gen_counter.clone(), tx.clone())
+                    spawn_wallhaven_loader(cfg, query_override, wh_page, g, gen_counter.clone(), tx.clone())
                 }
+                SourceMode::WallpaperEngine => spawn_we_scan(
+                    cfg.we_exe_path.clone(),
+                    cfg.we_include_defaults,
+                    cfg.we_custom_thumbs.clone(),
+                    g,
+                    tx.clone(),
+                ),
             }
             g
         };
 
-        let mut active_gen = start_source_load(cfg, None, &source_gen, &src_tx);
+        // Ensure current wallpaper folder is tracked in `saved_folders` for Tab quick-switch.
+        cfg.remember_folder(&cfg.wallpaper_folder.clone());
+
+        let mut wh_page: u32 = 1;
+        let mut we_exe_detected: Option<PathBuf> = None;
+        let mut folders_open = false;
+        let mut folder_row_hits: Vec<(D2D_RECT_F, String)> = Vec::new();
+        let mut active_gen = start_source_load(cfg, None, wh_page, &source_gen, &src_tx);
         let mut load_state = LoadState::Loading;
 
         let mut sharp_backdrop: Option<(ID3D11ShaderResourceView, u32, u32, u32, u32)> = None;
@@ -1991,6 +2049,7 @@ fn run_picker_loop(
         let seg_outer = layout.seg_outer;
         let seg_local_rect = layout.seg_local_rect;
         let seg_wh_rect = layout.seg_wh_rect;
+        let seg_we_rect = layout.seg_we_rect;
         let bottom_meta_rect = layout.bottom_meta_rect;
         let bottom_hints_rect = layout.bottom_hints_rect;
         let stage_avail_h = layout.stage_avail_h;
@@ -2005,7 +2064,12 @@ fn run_picker_loop(
             out.clear();
             let q = query.trim().to_lowercase();
             for (i, item) in all.iter().enumerate() {
-                if !item.is_online && fav_only && !cfg.is_favorite(&item.full_path.to_string_lossy()) {
+                let fav_key = if item.is_we {
+                    item.we_project_json.to_string_lossy()
+                } else {
+                    item.full_path.to_string_lossy()
+                };
+                if !item.is_online && fav_only && !cfg.is_favorite(&fav_key) {
                     continue;
                 }
                 if mood != ColorMood::All
@@ -2328,6 +2392,7 @@ fn run_picker_loop(
                                     reveal_new: Arc::new(AtomicBool::new(cfg.reduce_motion)),
                                     desktop_ready: None,
                                     side_snapshots,
+                                    we_live_reveal_ms: None,
                                 });
                             } else {
                                 request_close(
@@ -2371,6 +2436,10 @@ fn run_picker_loop(
                                 name_lower,
                                 full_path: path,
                                 is_online: false,
+                                is_we: false,
+                                we_id: String::new(),
+                                we_project_json: PathBuf::new(),
+                                we_badge: "",
                                 wh_id: String::new(),
                                 wh_full_url: String::new(),
                                 resolution_label: String::new(),
@@ -2418,7 +2487,48 @@ fn run_picker_loop(
                         }
                         bg_dirty = true;
                     }
-                    SourceMsg::WallhavenEntries { gen_id, entries } if gen_id == active_gen => {
+                    SourceMsg::WeEntries { gen_id, exe, entries } if gen_id == active_gen => {
+                        we_exe_detected = Some(exe);
+                        all_items.clear();
+                        all_items.reserve(entries.len());
+                        for e in entries {
+                            let name_lower = e.title.to_lowercase();
+                            let has_preview = e.preview_path.is_some();
+                            all_items.push(PickerItem {
+                                name: e.title,
+                                name_lower,
+                                full_path: e.preview_path.unwrap_or_default(),
+                                is_online: false,
+                                is_we: true,
+                                we_id: e.id,
+                                we_project_json: e.project_json,
+                                we_badge: e.wall_type.badge(),
+                                wh_id: String::new(),
+                                wh_full_url: String::new(),
+                                resolution_label: e.wall_type.badge().to_string(),
+                                img_w: 16,
+                                img_h: 9,
+                                accent: DEFAULT_ACCENT,
+                                srv: None,
+                                thumb_state: if has_preview {
+                                    ThumbState::Unloaded
+                                } else {
+                                    ThumbState::Failed
+                                },
+                                hd_state: HdState::Idle,
+                                hover_spring: Spring1D::new(0.0, OMEGA_HOVER),
+                            });
+                        }
+                        rebuild_filter(&all_items, cfg, favorites_only, active_mood, &search_query, &mut filtered_indices);
+                        load_state = if all_items.is_empty() {
+                            LoadState::Empty
+                        } else {
+                            LoadState::Ready
+                        };
+                        bg_dirty = true;
+                    }
+                    SourceMsg::WallhavenEntries { gen_id, page, entries } if gen_id == active_gen => {
+                        wh_page = page;
                         all_items.clear();
                         all_items.reserve(entries.len());
                         for e in entries {
@@ -2429,6 +2539,10 @@ fn run_picker_loop(
                                 name_lower,
                                 full_path: PathBuf::new(),
                                 is_online: true,
+                                is_we: false,
+                                we_id: String::new(),
+                                we_project_json: PathBuf::new(),
+                                we_badge: "",
                                 wh_id: e.id,
                                 wh_full_url: e.full_url,
                                 resolution_label: e.resolution,
@@ -2493,7 +2607,7 @@ fn run_picker_loop(
                             if let Some(srv) = create_texture_srv(&dev, &img) {
                                 item.img_w = img.width;
                                 item.img_h = img.height;
-                                if img.orig_width > 0 && img.orig_height > 0 {
+                                if img.orig_width > 0 && img.orig_height > 0 && !item.is_we {
                                     item.resolution_label =
                                         format!("{} × {}", img.orig_width, img.orig_height);
                                 }
@@ -2599,7 +2713,9 @@ fn run_picker_loop(
                     }
                 }
             }
-            if cfg.source_mode == SourceMode::Local && !filtered_indices.is_empty() {
+            if matches!(cfg.source_mode, SourceMode::Local | SourceMode::WallpaperEngine)
+                && !filtered_indices.is_empty()
+            {
                 let count = filtered_indices.len();
                 let center = wrap_mod(scroll_spring.target.round() as i32, count);
                 thumb_queue.update_center(center, count);
@@ -2671,7 +2787,7 @@ fn run_picker_loop(
                     focus_changed_at = Instant::now();
                 } else if focus_changed_at.elapsed() >= Duration::from_millis(35) {
                     let item = &all_items[cur_item_idx];
-                    if !item.is_online {
+                    if !item.is_online && !item.full_path.as_os_str().is_empty() {
                         start_predecode(
                             item.full_path.clone(),
                             &mut last_predecoded_path,
@@ -2682,9 +2798,16 @@ fn run_picker_loop(
                 }
             }
 
-            // Helper closure for switching source or triggering local wallpaper apply cleanly.
+            // Helper closure for switching source or triggering local / Wallpaper Engine apply cleanly.
+            struct WeApplyReq {
+                project_json: PathBuf,
+                preview: Option<PathBuf>,
+                item_idx: Option<usize>,
+                mon_override: Option<i32>,
+            }
             let mut switch_source_to: Option<SourceMode> = None;
             let mut trigger_apply_local: Option<(PathBuf, Option<usize>, Option<i32>)> = None;
+            let mut trigger_apply_we: Option<WeApplyReq> = None;
 
             let events: Vec<PickerEvent> = {
                 let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -2890,6 +3013,32 @@ fn run_picker_loop(
                                 toast_text = format!("Mood · {}", active_mood.name());
                                 toast_until = Instant::now() + Duration::from_millis(1100);
                             }
+                        } else if folders_open {
+                            if let Some((_, folder_path)) = folder_row_hits
+                                .iter()
+                                .find(|(r, _)| rect_contains(*r, mx, my))
+                                .cloned()
+                            {
+                                folders_open = false;
+                                if !cfg.wallpaper_folder.eq_ignore_ascii_case(&folder_path) {
+                                    cfg.wallpaper_folder = folder_path.clone();
+                                    cfg.remember_folder(&folder_path);
+                                    queue_cfg_save(cfg, baseline_cfg);
+                                    all_items.clear();
+                                    filtered_indices.clear();
+                                    scroll_spring.snap(0.0);
+                                    load_state = LoadState::Loading;
+                                    active_gen = start_source_load(cfg, None, wh_page, &source_gen, &src_tx);
+                                    let short = std::path::Path::new(&folder_path)
+                                        .file_name()
+                                        .map(|s| s.to_string_lossy().into_owned())
+                                        .unwrap_or(folder_path);
+                                    toast_text = format!("Folder · {short}");
+                                    toast_until = Instant::now() + Duration::from_millis(1200);
+                                }
+                            } else {
+                                folders_open = false;
+                            }
                         } else if rect_contains(seg_local_rect, mx, my) {
                             is_searching = false;
                             if cfg.source_mode != SourceMode::Local {
@@ -2899,6 +3048,11 @@ fn run_picker_loop(
                             is_searching = false;
                             if cfg.source_mode != SourceMode::Wallhaven {
                                 switch_source_to = Some(SourceMode::Wallhaven);
+                            }
+                        } else if rect_contains(seg_we_rect, mx, my) {
+                            is_searching = false;
+                            if cfg.source_mode != SourceMode::WallpaperEngine {
+                                switch_source_to = Some(SourceMode::WallpaperEngine);
                             }
                         } else if let Some((btn_r, act)) = state_btn_hit {
                             if rect_contains(btn_r, mx, my) {
@@ -2918,7 +3072,7 @@ fn run_picker_loop(
                                     }
                                     StateAction::Retry => {
                                         load_state = LoadState::Loading;
-                                        active_gen = start_source_load(cfg, None, &source_gen, &src_tx);
+                                        active_gen = start_source_load(cfg, None, wh_page, &source_gen, &src_tx);
                                     }
                                     StateAction::ClearSearch => {
                                         is_searching = false;
@@ -2934,11 +3088,7 @@ fn run_picker_loop(
                                         rebuild_filter(&all_items, cfg, favorites_only, ColorMood::All, &search_query, &mut filtered_indices);
                                     }
                                     StateAction::SwitchSource => {
-                                        let next = match cfg.source_mode {
-                                            SourceMode::Local => SourceMode::Wallhaven,
-                                            SourceMode::Wallhaven => SourceMode::Local,
-                                        };
-                                        switch_source_to = Some(next);
+                                        switch_source_to = Some(cfg.source_mode.next());
                                     }
                                 }
                             } else if download_rx.is_none() {
@@ -2974,6 +3124,18 @@ fn run_picker_loop(
                                             &mut download_rx,
                                             &mut download_status,
                                         );
+                                    } else if it.is_we {
+                                        let prev = if it.full_path.is_file() {
+                                            Some(it.full_path.clone())
+                                        } else {
+                                            None
+                                        };
+                                        trigger_apply_we = Some(WeApplyReq {
+                                        project_json: it.we_project_json.clone(),
+                                        preview: prev,
+                                        item_idx: Some(ds.item_idx),
+                                        mon_override: None,
+                                    });
                                     } else {
                                         trigger_apply_local = Some((it.full_path.clone(), Some(ds.item_idx), None));
                                     }
@@ -3018,6 +3180,18 @@ fn run_picker_loop(
                                         &mut download_rx,
                                         &mut download_status,
                                     );
+                                } else if it.is_we {
+                                    let prev = if it.full_path.is_file() {
+                                        Some(it.full_path.clone())
+                                    } else {
+                                        None
+                                    };
+                                    trigger_apply_we = Some(WeApplyReq {
+                                        project_json: it.we_project_json.clone(),
+                                        preview: prev,
+                                        item_idx: Some(ds.item_idx),
+                                        mon_override: None,
+                                    });
                                 } else {
                                     trigger_apply_local = Some((it.full_path.clone(), Some(ds.item_idx), None));
                                 }
@@ -3044,8 +3218,37 @@ fn run_picker_loop(
                         }
                     }
                     PickerEvent::KeyDown(vk, shift, is_repeat) => match vk {
+                        0x09 if !is_searching && cfg.source_mode == SourceMode::Local => {
+                            if !is_repeat {
+                                folders_open = !folders_open;
+                                bg_dirty = true;
+                            }
+                        }
+                        0x31..=0x39 if folders_open => {
+                            let idx = (vk - 0x31) as usize;
+                            if let Some(folder_path) = cfg.saved_folders.get(idx).cloned() {
+                                folders_open = false;
+                                if !cfg.wallpaper_folder.eq_ignore_ascii_case(&folder_path) {
+                                    cfg.wallpaper_folder = folder_path.clone();
+                                    queue_cfg_save(cfg, baseline_cfg);
+                                    all_items.clear();
+                                    filtered_indices.clear();
+                                    scroll_spring.snap(0.0);
+                                    load_state = LoadState::Loading;
+                                    active_gen = start_source_load(cfg, None, wh_page, &source_gen, &src_tx);
+                                    let short = std::path::Path::new(&folder_path)
+                                        .file_name()
+                                        .map(|s| s.to_string_lossy().into_owned())
+                                        .unwrap_or(folder_path);
+                                    toast_text = format!("Folder · {short}");
+                                    toast_until = Instant::now() + Duration::from_millis(1200);
+                                }
+                            }
+                        }
                         0x1B => {
-                            if peek_active || peek_spring.pos > 0.05 {
+                            if folders_open {
+                                folders_open = false;
+                            } else if peek_active || peek_spring.pos > 0.05 {
                                 peek_active = false;
                                 peek_spring.set_target(0.0);
                             } else if is_searching || !search_query.is_empty() || active_mood != ColorMood::All {
@@ -3106,11 +3309,12 @@ fn run_picker_loop(
                                 cfg.wallhaven_query = q.clone();
                                 queue_cfg_save(cfg, baseline_cfg);
                                 is_searching = false;
+                                wh_page = 1;
                                 all_items.clear();
                                 filtered_indices.clear();
                                 scroll_spring.snap(0.0);
                                 load_state = LoadState::Loading;
-                                active_gen = start_source_load(cfg, Some(q.clone()), &source_gen, &src_tx);
+                                active_gen = start_source_load(cfg, Some(q.clone()), wh_page, &source_gen, &src_tx);
                                 toast_text = format!("Wallhaven · \"{q}\"");
                                 toast_until = Instant::now() + Duration::from_millis(1400);
                             } else if !filtered_indices.is_empty() && download_rx.is_none() {
@@ -3125,6 +3329,18 @@ fn run_picker_loop(
                                         &mut download_rx,
                                         &mut download_status,
                                     );
+                                } else if it.is_we {
+                                    let prev = if it.full_path.is_file() {
+                                        Some(it.full_path.clone())
+                                    } else {
+                                        None
+                                    };
+                                    trigger_apply_we = Some(WeApplyReq {
+                                        project_json: it.we_project_json.clone(),
+                                        preview: prev,
+                                        item_idx: Some(item_idx),
+                                        mon_override: None,
+                                    });
                                 } else {
                                     trigger_apply_local = Some((it.full_path.clone(), Some(item_idx), None));
                                 }
@@ -3208,11 +3424,69 @@ fn run_picker_loop(
                                 toast_until = Instant::now() + Duration::from_millis(1200);
                             }
                             0x57 => {
-                                let next = match cfg.source_mode {
-                                    SourceMode::Local => SourceMode::Wallhaven,
-                                    SourceMode::Wallhaven => SourceMode::Local,
+                                let next = if shift {
+                                    cfg.source_mode.prev()
+                                } else {
+                                    cfg.source_mode.next()
                                 };
                                 switch_source_to = Some(next);
+                            }
+                            // Wallhaven multi-page navigation: `]` / `N` = next batch, `[` / `P` = prev batch
+                            0xDD | 0x4E if cfg.source_mode == SourceMode::Wallhaven => {
+                                wh_page = wh_page.saturating_add(1);
+                                all_items.clear();
+                                filtered_indices.clear();
+                                scroll_spring.snap(0.0);
+                                load_state = LoadState::Loading;
+                                active_gen = start_source_load(cfg, None, wh_page, &source_gen, &src_tx);
+                                toast_text = format!("Wallhaven · Page {wh_page}");
+                                toast_until = Instant::now() + Duration::from_millis(1200);
+                            }
+                            0xDB | 0x50 if cfg.source_mode == SourceMode::Wallhaven && wh_page > 1 => {
+                                wh_page -= 1;
+                                all_items.clear();
+                                filtered_indices.clear();
+                                scroll_spring.snap(0.0);
+                                load_state = LoadState::Loading;
+                                active_gen = start_source_load(cfg, None, wh_page, &source_gen, &src_tx);
+                                toast_text = format!("Wallhaven · Page {wh_page}");
+                                toast_until = Instant::now() + Duration::from_millis(1200);
+                            }
+                            // Wallpaper Engine custom HD thumbnail (`U` pick, `Shift+U` reset)
+                            0x55 if cfg.source_mode == SourceMode::WallpaperEngine
+                                && !filtered_indices.is_empty() =>
+                            {
+                                let ci = wrap_mod(scroll_spring.target.round() as i32, filtered_indices.len());
+                                let item_idx = filtered_indices[ci];
+                                let we_id = all_items[item_idx].we_id.clone();
+                                if shift {
+                                    if cfg.we_custom_thumbs.remove(&we_id).is_some() {
+                                        queue_cfg_save(cfg, baseline_cfg);
+                                        load_state = LoadState::Loading;
+                                        active_gen = start_source_load(cfg, None, wh_page, &source_gen, &src_tx);
+                                        toast_text = "Restored Steam preview".into();
+                                        toast_until = Instant::now() + Duration::from_millis(1200);
+                                    }
+                                } else {
+                                    let _ = ShowWindow(hwnd, SW_HIDE);
+                                    let picked = rfd::FileDialog::new()
+                                        .set_title("Choose custom HD preview image")
+                                        .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"])
+                                        .pick_file();
+                                    let _ = ShowWindow(hwnd, SW_SHOW);
+                                    let _ = SetForegroundWindow(hwnd);
+                                    if let Some(p) = picked {
+                                        let p_str = p.to_string_lossy().into_owned();
+                                        cfg.we_custom_thumbs.insert(we_id, p_str);
+                                        queue_cfg_save(cfg, baseline_cfg);
+                                        all_items[item_idx].full_path = p;
+                                        all_items[item_idx].srv = None;
+                                        all_items[item_idx].thumb_state = ThumbState::Unloaded;
+                                        toast_text = "Custom HD preview saved".into();
+                                        toast_until = Instant::now() + Duration::from_millis(1200);
+                                        bg_dirty = true;
+                                    }
+                                }
                             }
                             0x4F if cfg.source_mode == SourceMode::Wallhaven => {
                                 let idx = WH_SORTS
@@ -3221,11 +3495,12 @@ fn run_picker_loop(
                                     .unwrap_or(0);
                                 cfg.wallhaven_sorting = WH_SORTS[(idx + 1) % WH_SORTS.len()].into();
                                 queue_cfg_save(cfg, baseline_cfg);
+                                wh_page = 1;
                                 all_items.clear();
                                 filtered_indices.clear();
                                 scroll_spring.snap(0.0);
                                 load_state = LoadState::Loading;
-                                active_gen = start_source_load(cfg, None, &source_gen, &src_tx);
+                                active_gen = start_source_load(cfg, None, wh_page, &source_gen, &src_tx);
                                 toast_text = format!("Wallhaven · {}", cfg.wallhaven_sorting);
                                 toast_until = Instant::now() + Duration::from_millis(1200);
                             }
@@ -3243,14 +3518,16 @@ fn run_picker_loop(
                                 };
                                 toast_until = Instant::now() + Duration::from_millis(1200);
                             }
-                            0x56 if cfg.source_mode == SourceMode::Local
+                            0x56 if matches!(cfg.source_mode, SourceMode::Local | SourceMode::WallpaperEngine)
                                 && !filtered_indices.is_empty() =>
                             {
                                 let ci = wrap_mod(scroll_spring.target.round() as i32, filtered_indices.len());
-                                let p = all_items[filtered_indices[ci]]
-                                    .full_path
-                                    .to_string_lossy()
-                                    .into_owned();
+                                let it = &all_items[filtered_indices[ci]];
+                                let p = if it.is_we {
+                                    it.we_project_json.to_string_lossy().into_owned()
+                                } else {
+                                    it.full_path.to_string_lossy().into_owned()
+                                };
                                 let now_fav = cfg.toggle_favorite_in_memory(&p);
                                 queue_cfg_save(cfg, baseline_cfg);
                                 toast_text = if now_fav {
@@ -3270,7 +3547,7 @@ fn run_picker_loop(
                                     );
                                 }
                             }
-                            0x51 if cfg.source_mode == SourceMode::Local => {
+                            0x51 if matches!(cfg.source_mode, SourceMode::Local | SourceMode::WallpaperEngine) => {
                                 favorites_only = !favorites_only;
                                 rebuild_filter(
                                     &all_items,
@@ -3303,7 +3580,7 @@ fn run_picker_loop(
                             0x52 => {
                                 if matches!(load_state, LoadState::Error { .. }) {
                                     load_state = LoadState::Loading;
-                                    active_gen = start_source_load(cfg, None, &source_gen, &src_tx);
+                                    active_gen = start_source_load(cfg, None, wh_page, &source_gen, &src_tx);
                                 } else if cfg.feature_surprise_me && filtered_indices.len() > 1 {
                                     use rand::Rng;
                                     let n = filtered_indices.len();
@@ -3396,6 +3673,20 @@ fn run_picker_loop(
                                     if it.is_online {
                                         toast_text = "Download first with Enter, or throw local wallpapers".into();
                                         toast_until = Instant::now() + Duration::from_millis(1400);
+                                    } else if it.is_we {
+                                        let prev = if it.full_path.is_file() {
+                                            Some(it.full_path.clone())
+                                        } else {
+                                            None
+                                        };
+                                        trigger_apply_we = Some(WeApplyReq {
+                                            project_json: it.we_project_json.clone(),
+                                            preview: prev,
+                                            item_idx: Some(item_idx),
+                                            mon_override: Some(target_idx as i32),
+                                        });
+                                        toast_text = format!("Wallpaper Engine -> Monitor {}", target_idx + 1);
+                                        toast_until = Instant::now() + Duration::from_millis(1100);
                                     } else if Some(target_idx) == active_mon_idx {
                                         // Target is the active monitor: Expand ONLY onto this monitor!
                                         trigger_apply_local = Some((it.full_path.clone(), Some(item_idx), Some(target_idx as i32)));
@@ -3454,6 +3745,7 @@ fn run_picker_loop(
                                             started_at: Instant::now(),
                                             card_origin: None,
                                             reveal_new: Arc::new(AtomicBool::new(true)),
+                                            we_live_reveal_ms: None,
                                         });
                                         toast_text = format!("Sent to Monitor {}", target_idx + 1);
                                         toast_until = Instant::now() + Duration::from_millis(1200);
@@ -3517,16 +3809,16 @@ fn run_picker_loop(
                         //   immediately enters search mode and filters live without requiring a click or '/'.
                         let reserved_single = matches!(
                             ch.to_ascii_lowercase(),
-                            ' ' | 'a' | 'd' | 's' | 't' | 'w' | 'o' | 'm' | 'v' | 'q' | 'r' | 'b' | 'c' | 'z' | '1' | '2' | '/'
+                            ' ' | 'a' | 'd' | 's' | 't' | 'w' | 'o' | 'm' | 'v' | 'q' | 'r' | 'b' | 'c' | 'z' | '1' | '2' | '/' | 'u' | 'n' | 'p' | '[' | ']'
                         );
                         if !is_searching {
-                            if reserved_single {
+                            if reserved_single || folders_open {
                                 continue;
                             }
                             is_searching = true;
                         }
                         search_query.push(ch);
-                        if cfg.source_mode == SourceMode::Local {
+                        if matches!(cfg.source_mode, SourceMode::Local | SourceMode::WallpaperEngine) {
                             rebuild_filter(
                                 &all_items,
                                 cfg,
@@ -3628,6 +3920,7 @@ fn run_picker_loop(
                         reveal_new: Arc::new(AtomicBool::new(cfg.reduce_motion)),
                         desktop_ready: None,
                         side_snapshots,
+                        we_live_reveal_ms: None,
                     });
                 } else {
                     dismiss_spring.pos = cur_vis_alpha.clamp(0.05, 1.0);
@@ -3644,21 +3937,130 @@ fn run_picker_loop(
                 }
             }
 
+            if let Some(WeApplyReq {
+                project_json: proj_json,
+                preview: preview_opt,
+                item_idx: clicked_item_idx,
+                mon_override,
+            }) = trigger_apply_we {
+                let exe_opt = we_exe_detected
+                    .clone()
+                    .or_else(|| crate::wallpaper_engine::find_wallpaper_engine_exe(&cfg.we_exe_path));
+                if let Some(exe) = exe_opt {
+                    play_ui_sound(cfg.ui_sounds, UiSound::Apply);
+                    let effective_target = mon_override.unwrap_or(cfg.target_monitor);
+                    let we_mon = if effective_target >= 0 {
+                        Some(effective_target)
+                    } else {
+                        None
+                    };
+                    let proj_bg = proj_json.clone();
+                    std::thread::spawn(move || {
+                        let _ = apply_wallpaper_engine(&exe, &proj_bg, we_mon);
+                    });
+
+                    let unified_here = preview_opt.is_some()
+                        && (effective_target < 0 || Some(effective_target as usize) == active_mon_idx);
+                    if let (true, Some(prev_path)) = (unified_here, preview_opt) {
+                        let chosen_slot = clicked_item_idx
+                            .and_then(|idx| drawn_slots.iter().find(|s| s.item_idx == idx))
+                            .or_else(|| drawn_slots.iter().find(|s| s.rel_step == 0));
+                        let start_pose = chosen_slot.map(|s| s.pose).unwrap_or_else(|| {
+                            compute_style_pose(cfg.picker_style, cfg.card_edges, 0.0, cx, cy, wf, stage_avail_h, dpi, radius_card)
+                        });
+                        let chosen_idx = chosen_slot.map(|s| s.item_idx).or(clicked_item_idx);
+                        let side_snapshots: Vec<(usize, CardPose, f32)> = drawn_slots
+                            .iter()
+                            .filter(|s| Some(s.item_idx) != chosen_idx)
+                            .map(|s| (s.item_idx, s.pose, s.offset))
+                            .collect();
+                        let resolved_tr = if cfg.transition == TransitionKind::Random {
+                            use rand::Rng;
+                            let mut rng = rand::thread_rng();
+                            TransitionKind::CONCRETE[rng.gen_range(0..TransitionKind::CONCRETE.len())]
+                        } else {
+                            cfg.transition
+                        };
+                        let tr_dur = if cfg.reduce_motion {
+                            REDUCE_MOTION_DURATION_SECS
+                        } else if resolved_tr == TransitionKind::Expand {
+                            EXPAND_DURATION_SECS
+                        } else {
+                            cfg.duration_secs.clamp(0.25, 2.0)
+                        };
+                        let card_origin = CardOriginSpec {
+                            center_uv: [
+                                sub_origin_uv[0] + (start_pose.x / wf) * sub_size_uv[0],
+                                sub_origin_uv[1] + (start_pose.y / hf) * sub_size_uv[1],
+                            ],
+                            half_uv: [
+                                (start_pose.w * start_pose.scale * 0.5) / mon_w_f,
+                                (start_pose.h * start_pose.scale * 0.5) / mon_h_f,
+                            ],
+                            skew_x: start_pose.skew_x,
+                            rot_rad: start_pose.rot.to_radians(),
+                            rad_uv: start_pose.corner_rad / mon_h_f,
+                        };
+                        expand_state = Some(ExpandState {
+                            phase: if cfg.reduce_motion { ExpandPhase::WaitDesktop } else { ExpandPhase::Growing },
+                            item_idx: chosen_idx,
+                            path: prev_path,
+                            target_monitor_override: mon_override,
+                            transition: resolved_tr,
+                            duration_secs: tr_dur,
+                            card_origin,
+                            start_pose,
+                            started_at: Instant::now(),
+                            progress_t: if cfg.reduce_motion { 1.0 } else { 0.0 },
+                            reverse_spring: Spring1D::new(0.0, OMEGA_OPEN),
+                            wait_started: if cfg.reduce_motion { Some(Instant::now()) } else { None },
+                            soft_return_start: None,
+                            full_srv: None,
+                            full_img_arc: None,
+                            handoff_spawned: false,
+                            reveal_new: Arc::new(AtomicBool::new(cfg.reduce_motion)),
+                            desktop_ready: None,
+                            side_snapshots,
+                            we_live_reveal_ms: Some(cfg.we_reveal_delay_ms),
+                        });
+                    } else {
+                        dismiss_spring.pos = cur_vis_alpha.clamp(0.05, 1.0);
+                        dismiss_spring.vel = 0.0;
+                        dismiss_spring.set_target(0.0);
+                        request_close(
+                            PendingClose::Dismiss,
+                            &mut closing_since,
+                            &mut close_start_alpha,
+                            cur_vis_alpha,
+                            &mut pending_close,
+                            &mut last_predecoded_path,
+                        );
+                    }
+                } else {
+                    toast_text = "Wallpaper Engine not found (check Settings)".into();
+                    toast_until = Instant::now() + Duration::from_millis(1600);
+                }
+            }
+
             if let Some(new_source) = switch_source_to {
                 cfg.source_mode = new_source;
                 queue_cfg_save(cfg, baseline_cfg);
+                folders_open = false;
+                wh_page = 1;
                 all_items.clear();
                 filtered_indices.clear();
                 search_query.clear();
                 active_mood = ColorMood::All;
+                favorites_only = false;
                 scroll_spring.snap(0.0);
                 download_rx = None;
                 download_status = None;
                 load_state = LoadState::Loading;
-                active_gen = start_source_load(cfg, None, &source_gen, &src_tx);
+                active_gen = start_source_load(cfg, None, wh_page, &source_gen, &src_tx);
                 toast_text = match new_source {
                     SourceMode::Local => "Source · Local".into(),
                     SourceMode::Wallhaven => format!("Source · Wallhaven ({})", cfg.wallhaven_sorting),
+                    SourceMode::WallpaperEngine => "Source · Wallpaper Engine".into(),
                 };
                 toast_until = Instant::now() + Duration::from_millis(1200);
             }
@@ -3844,6 +4246,7 @@ fn run_picker_loop(
                                 started_at: exp.started_at,
                                 card_origin: Some(exp.card_origin),
                                 reveal_new: exp.reveal_new.clone(),
+                                we_live_reveal_ms: exp.we_live_reveal_ms,
                             });
                             exp.handoff_spawned = true;
                         }
@@ -3879,6 +4282,7 @@ fn run_picker_loop(
                                 started_at: exp.started_at,
                                 card_origin: Some(exp.card_origin),
                                 reveal_new: exp.reveal_new.clone(),
+                                we_live_reveal_ms: exp.we_live_reveal_ms,
                             });
                             exp.handoff_spawned = true;
                         }
@@ -4712,7 +5116,12 @@ fn run_picker_loop(
                 if it.is_online || ds.pose.opacity < 0.22 {
                     continue;
                 }
-                if !cfg.is_favorite(&it.full_path.to_string_lossy()) {
+                let fav_key = if it.is_we {
+                    it.we_project_json.to_string_lossy()
+                } else {
+                    it.full_path.to_string_lossy()
+                };
+                if !cfg.is_favorite(&fav_key) {
                     continue;
                 }
                 let p = ds.pose;
@@ -4909,10 +5318,14 @@ fn run_picker_loop(
             } else if cfg.source_mode != SourceMode::Wallhaven && rect_contains(seg_wh_rect, mouse_x, mouse_y) {
                 let hover_rr = D2D1_ROUNDED_RECT { rect: seg_wh_rect, radiusX: inner_rad, radiusY: inner_rad };
                 d2d_rt.FillRoundedRectangle(&hover_rr, &brush_hover_fill);
+            } else if cfg.source_mode != SourceMode::WallpaperEngine && rect_contains(seg_we_rect, mouse_x, mouse_y) {
+                let hover_rr = D2D1_ROUNDED_RECT { rect: seg_we_rect, radiusX: inner_rad, radiusY: inner_rad };
+                d2d_rt.FillRoundedRectangle(&hover_rr, &brush_hover_fill);
             }
             let active_seg_rect = match cfg.source_mode {
                 SourceMode::Local => seg_local_rect,
                 SourceMode::Wallhaven => seg_wh_rect,
+                SourceMode::WallpaperEngine => seg_we_rect,
             };
             let active_seg_rr = D2D1_ROUNDED_RECT {
                 rect: active_seg_rect,
@@ -4924,6 +5337,7 @@ fn run_picker_loop(
 
             let local_u16: Vec<u16> = "Local".encode_utf16().collect();
             let wh_u16: Vec<u16> = "Wallhaven".encode_utf16().collect();
+            let we_u16: Vec<u16> = "WE".encode_utf16().collect();
             d2d_rt.DrawText(
                 &local_u16,
                 &fmt_seg,
@@ -4940,6 +5354,14 @@ fn run_picker_loop(
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
+            d2d_rt.DrawText(
+                &we_u16,
+                &fmt_seg,
+                &seg_we_rect,
+                if cfg.source_mode == SourceMode::WallpaperEngine { &brush_text } else { &brush_muted },
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
 
             // 4. Unified friendly Loading / Empty / Error state card when count == 0.
             state_btn_hit = None;
@@ -4949,11 +5371,13 @@ fn run_picker_loop(
                         "Loading your wallpapers",
                         match cfg.source_mode {
                             SourceMode::Local => "Scanning your local wallpaper folder...".into(),
-                            SourceMode::Wallhaven => format!("Connecting to Wallhaven ({})...", cfg.wallhaven_sorting),
+                            SourceMode::Wallhaven => format!("Connecting to Wallhaven ({} · Page {wh_page})...", cfg.wallhaven_sorting),
+                            SourceMode::WallpaperEngine => "Scanning Steam Workshop Wallpaper Engine library...".into(),
                         },
                         match cfg.source_mode {
                             SourceMode::Local => "Browse Wallhaven",
-                            SourceMode::Wallhaven => "Back to Local",
+                            SourceMode::Wallhaven => "Wallpaper Engine",
+                            SourceMode::WallpaperEngine => "Back to Local",
                         },
                         StateAction::SwitchSource,
                     ),
@@ -4989,6 +5413,13 @@ fn run_picker_loop(
                             (
                                 "This folder has no images yet",
                                 "Pick a folder with JPG, PNG, or WebP images in Settings.".into(),
+                                "Open Settings",
+                                StateAction::OpenSettings,
+                            )
+                        } else if cfg.source_mode == SourceMode::WallpaperEngine {
+                            (
+                                "No Wallpaper Engine items found",
+                                "Subscribe to Steam Workshop wallpapers or enable built-in defaults in Settings.".into(),
                                 "Open Settings",
                                 StateAction::OpenSettings,
                             )
@@ -5093,12 +5524,21 @@ fn run_picker_loop(
             } else if count > 0 {
                 let ci = wrap_mod(scroll_spring.target.round() as i32, count);
                 let it = &all_items[filtered_indices[ci]];
-                let star = if !it.is_online && cfg.is_favorite(&it.full_path.to_string_lossy()) {
+                let fav_key = if it.is_we {
+                    it.we_project_json.to_string_lossy()
+                } else {
+                    it.full_path.to_string_lossy()
+                };
+                let star = if !it.is_online && cfg.is_favorite(&fav_key) {
                     "★ "
                 } else {
                     ""
                 };
-                let meta_line = if it.resolution_label.is_empty() {
+                let meta_line = if it.is_online {
+                    format!("{}{}   ·   {} / {}   ·   {}   ·   Page {}  ([ / ])", star, it.name, ci + 1, count, it.resolution_label, wh_page)
+                } else if it.is_we {
+                    format!("{}{}   ·   {}   ·   {} / {}   ·   U: Custom Preview", star, it.name, it.we_badge, ci + 1, count)
+                } else if it.resolution_label.is_empty() {
                     format!("{}{}   ·   {} / {}", star, it.name, ci + 1, count)
                 } else {
                     format!("{}{}   ·   {} / {}   ·   {}", star, it.name, ci + 1, count, it.resolution_label)
@@ -5253,6 +5693,90 @@ fn run_picker_loop(
                 }
                 let su: Vec<u16> = "Skip".encode_utf16().collect();
                 d2d_rt.DrawText(&su, &fmt_seg, &intro_skip_rect, &brush_muted, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            }
+
+            // 7b. Saved Folders Quick Switcher overlay (Tab in Local mode, keys 1-9 or click).
+            folder_row_hits.clear();
+            if folders_open && cfg.source_mode == SourceMode::Local {
+                let row_h = 34.0 * ui_s;
+                let n_rows = cfg.saved_folders.len().min(9);
+                let panel_w = (360.0 * ui_s).min(wf - 48.0 * ui_s);
+                let header_h = 36.0 * ui_s;
+                let pad_y = 10.0 * ui_s;
+                let panel_h = header_h + (n_rows.max(1) as f32) * row_h + pad_y * 2.0;
+                let panel_r = D2D_RECT_F {
+                    left: cx - panel_w * 0.5,
+                    top: (search_rect.bottom + 14.0 * ui_s).min(hf - panel_h - 24.0 * ui_s),
+                    right: cx + panel_w * 0.5,
+                    bottom: (search_rect.bottom + 14.0 * ui_s).min(hf - panel_h - 24.0 * ui_s) + panel_h,
+                };
+                draw_rounded_soft_shadow(&d2d_rt, panel_r, ctrl_rad, &brush_shadow, ui_s, shadow_strength * 0.85 * open_ease);
+                let prr = D2D1_ROUNDED_RECT { rect: panel_r, radiusX: ctrl_rad, radiusY: ctrl_rad };
+                d2d_rt.FillRoundedRectangle(&prr, &brush_surface);
+                d2d_rt.DrawRoundedRectangle(&prr, &brush_border, 1.0 * ui_s, None);
+                draw_top_specular_line(&d2d_rt, panel_r, ctrl_rad, &brush_hover_fill, ui_s);
+
+                let hdr_r = D2D_RECT_F {
+                    left: panel_r.left + 14.0 * ui_s,
+                    top: panel_r.top + 8.0 * ui_s,
+                    right: panel_r.right - 14.0 * ui_s,
+                    bottom: panel_r.top + header_h,
+                };
+                let hdr_u16: Vec<u16> = "Saved folders  (1-9 or click · Tab to close)".encode_utf16().collect();
+                d2d_rt.DrawText(
+                    &hdr_u16,
+                    &fmt_search,
+                    &hdr_r,
+                    &brush_muted,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+                for (idx, folder) in cfg.saved_folders.iter().take(9).enumerate() {
+                    let top = panel_r.top + header_h + pad_y * 0.5 + (idx as f32) * row_h;
+                    let rr_rect = D2D_RECT_F {
+                        left: panel_r.left + 8.0 * ui_s,
+                        top,
+                        right: panel_r.right - 8.0 * ui_s,
+                        bottom: top + row_h - 3.0 * ui_s,
+                    };
+                    let is_cur = folder.eq_ignore_ascii_case(&cfg.wallpaper_folder);
+                    let row_rr = D2D1_ROUNDED_RECT {
+                        rect: rr_rect,
+                        radiusX: 7.0 * ui_s,
+                        radiusY: 7.0 * ui_s,
+                    };
+                    if is_cur {
+                        d2d_rt.FillRoundedRectangle(&row_rr, &brush_accent_fill);
+                        d2d_rt.DrawRoundedRectangle(&row_rr, &brush_accent, 0.9 * ui_s, None);
+                    } else if rect_contains(rr_rect, mouse_x, mouse_y) {
+                        d2d_rt.FillRoundedRectangle(&row_rr, &brush_hover_fill);
+                    }
+                    let short = std::path::Path::new(folder)
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| folder.clone());
+                    let lbl = if is_cur {
+                        format!("{} · {}  (active)", idx + 1, short)
+                    } else {
+                        format!("{} · {}", idx + 1, short)
+                    };
+                    let tr = D2D_RECT_F {
+                        left: rr_rect.left + 10.0 * ui_s,
+                        top: rr_rect.top,
+                        right: rr_rect.right - 10.0 * ui_s,
+                        bottom: rr_rect.bottom,
+                    };
+                    let u16s: Vec<u16> = lbl.encode_utf16().collect();
+                    d2d_rt.DrawText(
+                        &u16s,
+                        &fmt_search,
+                        &tr,
+                        if is_cur { &brush_text } else { &brush_muted },
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                    folder_row_hits.push((rr_rect, folder.clone()));
+                }
             }
 
             // 7. Quiet transient toast (top-left, never covers clock or search box).
@@ -5848,6 +6372,7 @@ struct PickerLayout {
     seg_outer: D2D_RECT_F,
     seg_local_rect: D2D_RECT_F,
     seg_wh_rect: D2D_RECT_F,
+    seg_we_rect: D2D_RECT_F,
     bottom_meta_rect: D2D_RECT_F,
     bottom_hints_rect: D2D_RECT_F,
     stage_top: f32,
@@ -5941,12 +6466,13 @@ fn compute_picker_layout_in_work(
     let cx = ox + wf * 0.5;
     let header_top = oy + (hf * 0.042).clamp(12.0 * s, 60.0 * dpi);
 
-    // Top-right clickable Local / Wallhaven segmented toggle
+    // Top-right clickable Local / Wallhaven / WE segmented toggle
     let seg_h = (36.0 * hs).clamp(26.0, 44.0 * dpi);
-    let seg_local_w = (76.0 * hs).clamp(54.0, 110.0 * dpi);
-    let seg_wh_w = (104.0 * hs).clamp(74.0, 146.0 * dpi);
+    let seg_local_w = (68.0 * hs).clamp(48.0, 96.0 * dpi);
+    let seg_wh_w = (96.0 * hs).clamp(68.0, 134.0 * dpi);
+    let seg_we_w = (50.0 * hs).clamp(38.0, 74.0 * dpi);
     let seg_pad = (3.0 * hs).max(2.0);
-    let seg_total_w = seg_local_w + seg_wh_w + seg_pad * 2.0;
+    let seg_total_w = seg_local_w + seg_wh_w + seg_we_w + seg_pad * 2.0;
     let seg_right = ox + wf - (24.0 * hs).max(12.0);
     let seg_top = oy + ((header_top - oy) * 0.72).clamp(12.0 * hs, 28.0 * dpi);
     let seg_outer = D2D_RECT_F {
@@ -5963,6 +6489,12 @@ fn compute_picker_layout_in_work(
     };
     let seg_wh_rect = D2D_RECT_F {
         left: seg_local_rect.right,
+        top: seg_outer.top + seg_pad,
+        right: seg_local_rect.right + seg_wh_w,
+        bottom: seg_outer.bottom - seg_pad,
+    };
+    let seg_we_rect = D2D_RECT_F {
+        left: seg_wh_rect.right,
         top: seg_outer.top + seg_pad,
         right: seg_outer.right - seg_pad,
         bottom: seg_outer.bottom - seg_pad,
@@ -6059,6 +6591,7 @@ fn compute_picker_layout_in_work(
         seg_outer,
         seg_local_rect,
         seg_wh_rect,
+        seg_we_rect,
         bottom_meta_rect,
         bottom_hints_rect,
         stage_top,

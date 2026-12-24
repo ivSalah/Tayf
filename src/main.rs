@@ -9,6 +9,7 @@ mod settings_ui;
 mod shaders;
 mod transition;
 mod wallhaven;
+mod wallpaper_engine;
 mod win_util;
 
 use std::path::PathBuf;
@@ -37,6 +38,71 @@ fn main() {
                     let mut cfg = config::AppConfig::load();
                     transition::run_transition_for_path(&mut cfg, &PathBuf::from(p));
                 }
+                return;
+            }
+            "--next" | "--prev" => {
+                let mut cfg = config::AppConfig::load();
+                let list = win_util::list_local_wallpapers(&cfg.wallpaper_folder);
+                if !list.is_empty() {
+                    let cur_idx = list
+                        .iter()
+                        .position(|p| p.to_string_lossy().eq_ignore_ascii_case(&cfg.last_wallpaper))
+                        .unwrap_or(0);
+                    let target_idx = if args[1] == "--next" {
+                        (cur_idx + 1) % list.len()
+                    } else {
+                        (cur_idx + list.len() - 1) % list.len()
+                    };
+                    transition::run_transition_for_path(&mut cfg, &list[target_idx]);
+                }
+                return;
+            }
+            "--we-apply" => {
+                if let Some(arg) = args.get(2) {
+                    let cfg = config::AppConfig::load();
+                    let p = PathBuf::from(arg);
+                    if p.is_file() {
+                        if let Some(exe) = wallpaper_engine::find_wallpaper_engine_exe(&cfg.we_exe_path) {
+                            let mon = if cfg.target_monitor >= 0 {
+                                Some(cfg.target_monitor)
+                            } else {
+                                None
+                            };
+                            let _ = wallpaper_engine::apply_wallpaper_engine(&exe, &p, mon);
+                        }
+                    } else if let Ok((exe, entries)) = wallpaper_engine::scan_wallpaper_engine(
+                        &cfg.we_exe_path,
+                        true,
+                        &cfg.we_custom_thumbs,
+                    ) {
+                        if let Some(found) = entries
+                            .iter()
+                            .find(|e| e.id.eq_ignore_ascii_case(arg) || e.title.eq_ignore_ascii_case(arg))
+                        {
+                            let mon = if cfg.target_monitor >= 0 {
+                                Some(cfg.target_monitor)
+                            } else {
+                                None
+                            };
+                            let _ = wallpaper_engine::apply_wallpaper_engine(&exe, &found.project_json, mon);
+                        }
+                    }
+                }
+                return;
+            }
+            "--we-pause" => {
+                let cfg = config::AppConfig::load();
+                let _ = wallpaper_engine::control_wallpaper_engine(&cfg.we_exe_path, "pause");
+                return;
+            }
+            "--we-play" => {
+                let cfg = config::AppConfig::load();
+                let _ = wallpaper_engine::control_wallpaper_engine(&cfg.we_exe_path, "play");
+                return;
+            }
+            "--we-stop" => {
+                let cfg = config::AppConfig::load();
+                wallpaper_engine::stop_or_quit_wallpaper_engine_if_running(&cfg.we_exe_path, None, true);
                 return;
             }
             "--silent" => {

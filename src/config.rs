@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -265,6 +266,25 @@ impl BackdropMode {
 pub enum SourceMode {
     Local,
     Wallhaven,
+    WallpaperEngine,
+}
+
+impl SourceMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Local => Self::Wallhaven,
+            Self::Wallhaven => Self::WallpaperEngine,
+            Self::WallpaperEngine => Self::Local,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Local => Self::WallpaperEngine,
+            Self::Wallhaven => Self::Local,
+            Self::WallpaperEngine => Self::Wallhaven,
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for SourceMode {
@@ -276,6 +296,7 @@ impl<'de> Deserialize<'de> for SourceMode {
         Ok(match val.as_str() {
             Some("Local") => Self::Local,
             Some("Wallhaven") => Self::Wallhaven,
+            Some("WallpaperEngine") => Self::WallpaperEngine,
             _ => Self::Local,
         })
     }
@@ -352,7 +373,17 @@ pub struct SavedWindowsAccent {
 #[serde(default)]
 pub struct AppConfig {
     pub wallpaper_folder: String,
+    pub saved_folders: Vec<String>,
     pub source_mode: SourceMode,
+
+    // Wallpaper Engine integration (0 RAM / 0 CPU when unused!)
+    pub we_exe_path: String,
+    pub we_include_defaults: bool,
+    /// When switching back to a static Local/Wallhaven wallpaper across all monitors,
+    /// completely exit Wallpaper Engine so it uses 0 MB RAM and 0% CPU/GPU.
+    pub we_quit_on_static: bool,
+    pub we_reveal_delay_ms: u32,
+    pub we_custom_thumbs: BTreeMap<String, String>,
 
     // Wallhaven API (encrypted at rest via Windows DPAPI in `wallhaven_api_key_enc`)
     pub wallhaven_api_key: String,
@@ -434,7 +465,13 @@ impl Default for AppConfig {
 
         Self {
             wallpaper_folder: default_local.to_string_lossy().into_owned(),
+            saved_folders: vec![default_local.to_string_lossy().into_owned()],
             source_mode: SourceMode::Local,
+            we_exe_path: String::new(),
+            we_include_defaults: false,
+            we_quit_on_static: true,
+            we_reveal_delay_ms: 350,
+            we_custom_thumbs: BTreeMap::new(),
             wallhaven_api_key: String::new(),
             wallhaven_api_key_enc: String::new(),
             wallhaven_download_folder: default_dl.to_string_lossy().into_owned(),
@@ -622,6 +659,29 @@ impl AppConfig {
             self.favorites.push(path.to_string());
             true
         }
+    }
+
+    /// Remembers a wallpaper folder in `saved_folders` (capped at 9, case-insensitive deduplicated).
+    pub fn remember_folder(&mut self, folder: &str) {
+        let trimmed = folder.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !self
+            .saved_folders
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(trimmed))
+        {
+            self.saved_folders.push(trimmed.to_string());
+            if self.saved_folders.len() > 9 {
+                self.saved_folders.remove(0);
+            }
+        }
+    }
+
+    pub fn remove_saved_folder(&mut self, folder: &str) {
+        self.saved_folders
+            .retain(|f| !f.eq_ignore_ascii_case(folder));
     }
 }
 

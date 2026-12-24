@@ -495,7 +495,7 @@ impl eframe::App for SettingsApp {
                             dirty |= self.ui_search_results(ui, &query, dt, &mut needs_repaint);
                         } else {
                             match self.tab {
-                                Tab::Library => dirty |= self.ui_library(ui, ""),
+                                Tab::Library => dirty |= self.ui_library(ui, "", dt, &mut needs_repaint),
                                 Tab::Transitions => {
                                     dirty |= self.ui_transitions(ui, "", &mut needs_repaint)
                                 }
@@ -1010,7 +1010,7 @@ impl SettingsApp {
         let mut any = false;
 
         let before = ui.cursor().top();
-        dirty |= self.ui_library(ui, query);
+        dirty |= self.ui_library(ui, query, dt, needs_repaint);
         if ui.cursor().top() > before + 2.0 {
             any = true;
         }
@@ -1051,7 +1051,13 @@ impl SettingsApp {
         dirty
     }
 
-    fn ui_library(&mut self, ui: &mut egui::Ui, query: &str) -> bool {
+    fn ui_library(
+        &mut self,
+        ui: &mut egui::Ui,
+        query: &str,
+        dt: f32,
+        needs_repaint: &mut bool,
+    ) -> bool {
         let mut dirty = false;
         if query.is_empty() {
             Self::section_heading(
@@ -1082,7 +1088,9 @@ impl SettingsApp {
                     }
                     if Self::action_button(ui, "Browse", 90.0).clicked() {
                         if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                            self.cfg.wallpaper_folder = p.to_string_lossy().into_owned();
+                            let s = p.to_string_lossy().into_owned();
+                            self.cfg.wallpaper_folder = s.clone();
+                            self.cfg.remember_folder(&s);
                             dirty = true;
                         }
                     }
@@ -1090,6 +1098,59 @@ impl SettingsApp {
                         open_in_explorer(&self.cfg.wallpaper_folder);
                     }
                 });
+            });
+        }
+
+        if settings_card_matches(query, "saved folders quick switch tab collections directories") {
+            Self::show_card(ui, |ui| {
+                Self::card_header(
+                    ui,
+                    "Saved folders (Tab)",
+                    "Switch between up to 9 wallpaper folders instantly inside the picker with Tab.",
+                );
+                let mut switch_to: Option<String> = None;
+                let mut remove_path: Option<String> = None;
+                for (idx, folder) in self.cfg.saved_folders.iter().take(9).enumerate() {
+                    let is_active = folder.eq_ignore_ascii_case(&self.cfg.wallpaper_folder);
+                    ui.horizontal(|ui| {
+                        let badge = format!("{}", idx + 1);
+                        let short = std::path::Path::new(folder)
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| folder.clone());
+                        if Self::choice_chip(ui, is_active, &format!("{badge} · {short}")).clicked()
+                            && !is_active
+                        {
+                            switch_to = Some(folder.clone());
+                        }
+                        ui.label(egui::RichText::new(folder).size(11.5).color(COL_MUTED));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if self.cfg.saved_folders.len() > 1
+                                && !is_active
+                                && Self::action_button(ui, "Remove", 74.0).clicked()
+                            {
+                                remove_path = Some(folder.clone());
+                            }
+                        });
+                    });
+                }
+                if let Some(p) = switch_to {
+                    self.cfg.wallpaper_folder = p;
+                    dirty = true;
+                }
+                if let Some(p) = remove_path {
+                    self.cfg.remove_saved_folder(&p);
+                    dirty = true;
+                }
+                if self.cfg.saved_folders.len() < 9
+                    && Self::action_button(ui, "Add folder...", 116.0).clicked()
+                {
+                    if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                        let s = p.to_string_lossy().into_owned();
+                        self.cfg.remember_folder(&s);
+                        dirty = true;
+                    }
+                }
             });
         }
 
@@ -1244,6 +1305,113 @@ impl SettingsApp {
                     );
                     dirty = true;
                 }
+            });
+        }
+
+        if settings_card_matches(query, "wallpaper engine steam workshop live animated quit stop pause play") {
+            Self::show_card(ui, |ui| {
+                Self::card_header(
+                    ui,
+                    "Wallpaper Engine",
+                    "Browse Steam Workshop wallpapers in the WE tab. Wallpaper Engine is never launched while browsing and exits to 0 MB when you return to a static image.",
+                );
+                let detected_exe =
+                    crate::wallpaper_engine::find_wallpaper_engine_exe(&self.cfg.we_exe_path);
+                let (status_txt, status_col) = match &detected_exe {
+                    Some(p) => (format!("Detected · {}", p.to_string_lossy()), COL_OK),
+                    None => (
+                        "Not auto-detected — browse for wallpaper64.exe below if installed elsewhere."
+                            .into(),
+                        COL_MUTED,
+                    ),
+                };
+                ui.label(egui::RichText::new(status_txt).size(12.0).color(status_col));
+
+                let field_w = (ui.available_width() - 122.0).max(220.0);
+                ui.horizontal(|ui| {
+                    if Self::text_field(
+                        ui,
+                        &mut self.cfg.we_exe_path,
+                        "Auto-detect wallpaper64.exe (leave empty)",
+                        field_w,
+                    )
+                    .changed()
+                    {
+                        dirty = true;
+                    }
+                    if Self::action_button(ui, "Browse", 100.0).clicked() {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .set_title("Locate wallpaper64.exe")
+                            .add_filter("Executable", &["exe"])
+                            .pick_file()
+                        {
+                            self.cfg.we_exe_path = p.to_string_lossy().into_owned();
+                            dirty = true;
+                        }
+                    }
+                });
+
+                let mut quit_we = self.cfg.we_quit_on_static;
+                if self.toggle_row(
+                    ui,
+                    "Quit Wallpaper Engine on static wallpaper",
+                    "Completely exits Wallpaper Engine when you apply a Local or Wallhaven image across all monitors (0 MB RAM, 0% CPU/GPU).",
+                    &mut quit_we,
+                    dt,
+                    needs_repaint,
+                ) {
+                    self.cfg.we_quit_on_static = quit_we;
+                    dirty = true;
+                }
+
+                let mut inc_def = self.cfg.we_include_defaults;
+                if self.toggle_row(
+                    ui,
+                    "Include built-in default wallpapers",
+                    "Show Wallpaper Engine's bundled default projects alongside your Workshop subscriptions.",
+                    &mut inc_def,
+                    dt,
+                    needs_repaint,
+                ) {
+                    self.cfg.we_include_defaults = inc_def;
+                    dirty = true;
+                }
+
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("Live reveal handoff").size(12.0).color(COL_MUTED));
+                ui.horizontal(|ui| {
+                    for (ms, label) in [(220u32, "Fast"), (350, "Balanced"), (550, "Smooth")] {
+                        if Self::choice_chip(ui, self.cfg.we_reveal_delay_ms == ms, label).clicked()
+                        {
+                            self.cfg.we_reveal_delay_ms = ms;
+                            dirty = true;
+                        }
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if Self::action_button(ui, "Pause", 84.0).clicked() {
+                        let exe = self.cfg.we_exe_path.clone();
+                        std::thread::spawn(move || {
+                            let _ = crate::wallpaper_engine::control_wallpaper_engine(&exe, "pause");
+                        });
+                    }
+                    if Self::action_button(ui, "Resume", 88.0).clicked() {
+                        let exe = self.cfg.we_exe_path.clone();
+                        std::thread::spawn(move || {
+                            let _ = crate::wallpaper_engine::control_wallpaper_engine(&exe, "play");
+                        });
+                    }
+                    if Self::action_button(ui, "Stop & Quit WE", 132.0).clicked() {
+                        let exe = self.cfg.we_exe_path.clone();
+                        std::thread::spawn(move || {
+                            crate::wallpaper_engine::stop_or_quit_wallpaper_engine_if_running(
+                                &exe, None, true,
+                            );
+                        });
+                    }
+                });
             });
         }
 
