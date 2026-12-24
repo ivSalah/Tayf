@@ -61,11 +61,6 @@ Output binary: `target\release\wallflow.exe`
 
 ---
 
-## Credits & Inspiration
-
-- Picker layout concepts (such as Coverflow, Orbit, and Radial Fan) and several transition ideas were inspired by [Fast Wallpaper Switcher](https://github.com/sarthakaksh/windhawk-wallpaper-adaptive-widgets) by **sarthakaksh** (GPL-3.0). WallFlow is an independent, clean-room Rust + Direct3D 11 + DirectComposition implementation written from scratch with no copied code or artwork.
-- Motion and UI craft inspired by critically damped spring principles and modern desktop utility interfaces (Raycast, Linear, Windows 11 Fluent Design).
-
 ## License
 
 MIT License — see [LICENSE](LICENSE).
