@@ -58,6 +58,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
@@ -288,6 +289,7 @@ struct ExpandState {
     full_img_arc: Option<Arc<RgbaImage>>,
     ready_path: Option<PathBuf>,
     handoff_spawned: bool,
+    reveal_new: Arc<AtomicBool>,
     desktop_ready: Option<Arc<AtomicBool>>,
     side_snapshots: Vec<(usize, CardPose, f32)>,
 }
@@ -329,6 +331,7 @@ enum PickerEvent {
 struct SharedEvents {
     queue: Mutex<Vec<PickerEvent>>,
     opened_at: Instant,
+    last_input_at: Mutex<Option<Instant>>,
 }
 
 type PredecodedOldMonitors = Vec<(RECT, RgbaImage)>;
@@ -347,10 +350,49 @@ enum PickerExitAction {
 
 static PICKER_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+#[derive(Clone)]
+struct WarmPickerPipeline {
+    dev_ptr: usize,
+    dcomp: IDCompositionDevice,
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    sampler: ID3D11SamplerState,
+    blend: ID3D11BlendState,
+    cb: ID3D11Buffer,
+    dummy_srv: ID3D11ShaderResourceView,
+    placeholder_srv: ID3D11ShaderResourceView,
+}
+
+#[derive(Clone)]
+struct CachedKeycapLayout {
+    kl: IDWriteTextLayout,
+    kw: f32,
+    ll: IDWriteTextLayout,
+    lw: f32,
+}
+
+#[derive(Clone)]
+struct WarmPickerTextFormats {
+    key: (u32, u32, u32),
+    fmt_day: IDWriteTextFormat,
+    fmt_date: IDWriteTextFormat,
+    fmt_time: IDWriteTextFormat,
+    fmt_title: IDWriteTextFormat,
+    fmt_body: IDWriteTextFormat,
+    fmt_search: IDWriteTextFormat,
+    fmt_seg: IDWriteTextFormat,
+    fmt_hint_key: IDWriteTextFormat,
+    fmt_hint_lbl: IDWriteTextFormat,
+    keycap_layouts: Vec<CachedKeycapLayout>,
+    total_hints_w: f32,
+}
+
 thread_local! {
-    /// Cached per-helper-thread D2D & DirectWrite factories so repeated Picker opens never churn
-    /// COM/driver factory pools across 50+ warm cycles.
+    /// Cached per-helper-thread D2D, DirectWrite, pipeline state, and text formats so warm Picker
+    /// opens hit <10 ms with zero factory churn across 50+ cycles (dropped cleanly on helper exit).
     static CACHED_D2D_DWRITE: RefCell<Option<(ID2D1Factory, IDWriteFactory)>> = const { RefCell::new(None) };
+    static CACHED_PIPELINE: RefCell<Option<WarmPickerPipeline>> = const { RefCell::new(None) };
+    static CACHED_TEXT_FORMATS: RefCell<Option<WarmPickerTextFormats>> = const { RefCell::new(None) };
 }
 
 fn get_or_create_d2d_dwrite() -> Option<(ID2D1Factory, IDWriteFactory)> {
@@ -369,7 +411,207 @@ fn get_or_create_d2d_dwrite() -> Option<(ID2D1Factory, IDWriteFactory)> {
     })
 }
 
+fn get_or_create_picker_pipeline(
+    dev: &ID3D11Device,
+    shaders: &crate::shaders::ShaderBytecodes,
+) -> Option<WarmPickerPipeline> {
+    let dev_ptr = dev.as_raw() as usize;
+    CACHED_PIPELINE.with(|cell| {
+        let mut opt = cell.borrow_mut();
+        if let Some(p) = opt.as_ref() {
+            if p.dev_ptr == dev_ptr {
+                return Some(p.clone());
+            }
+        }
+        unsafe {
+            let dxgi_dev: IDXGIDevice = dev.cast().ok()?;
+            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi_dev).ok()?;
+            let mut vs: Option<ID3D11VertexShader> = None;
+            let mut ps: Option<ID3D11PixelShader> = None;
+            dev.CreateVertexShader(&shaders.picker_vs, None, Some(&mut vs)).ok()?;
+            dev.CreatePixelShader(&shaders.picker_ps, None, Some(&mut ps)).ok()?;
+            let (vs, ps) = (vs?, ps?);
+
+            let samp_desc = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                ..Default::default()
+            };
+            let mut sampler: Option<ID3D11SamplerState> = None;
+            dev.CreateSamplerState(&samp_desc, Some(&mut sampler)).ok()?;
+            let sampler = sampler?;
+
+            let blend_desc = D3D11_BLEND_DESC {
+                RenderTarget: [D3D11_RENDER_TARGET_BLEND_DESC {
+                    BlendEnable: true.into(),
+                    SrcBlend: D3D11_BLEND_ONE,
+                    DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+                    BlendOp: D3D11_BLEND_OP_ADD,
+                    SrcBlendAlpha: D3D11_BLEND_ONE,
+                    DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+                    BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                    RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+                }; 8],
+                ..Default::default()
+            };
+            let mut blend: Option<ID3D11BlendState> = None;
+            dev.CreateBlendState(&blend_desc, Some(&mut blend)).ok()?;
+            let blend = blend?;
+
+            let cb_desc = D3D11_BUFFER_DESC {
+                ByteWidth: std::mem::size_of::<CardCB>() as u32,
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                ..Default::default()
+            };
+            let mut cb: Option<ID3D11Buffer> = None;
+            dev.CreateBuffer(&cb_desc, None, Some(&mut cb)).ok()?;
+            let cb = cb?;
+
+            let dummy_img = RgbaImage {
+                width: 1,
+                height: 1,
+                orig_width: 1,
+                orig_height: 1,
+                pixels: vec![255, 255, 255, 255],
+            };
+            let dummy_srv = create_texture_srv(dev, &dummy_img)?;
+            let placeholder_img = RgbaImage {
+                width: 1,
+                height: 1,
+                orig_width: 1,
+                orig_height: 1,
+                pixels: vec![23, 25, 30, 255],
+            };
+            let placeholder_srv = create_texture_srv(dev, &placeholder_img)?;
+
+            let pipe = WarmPickerPipeline {
+                dev_ptr,
+                dcomp,
+                vs,
+                ps,
+                sampler,
+                blend,
+                cb,
+                dummy_srv,
+                placeholder_srv,
+            };
+            *opt = Some(pipe.clone());
+            Some(pipe)
+        }
+    })
+}
+
+fn get_or_create_text_formats(
+    dwrite: &IDWriteFactory,
+    w: u32,
+    h: u32,
+    dpi: f32,
+    layout: &PickerLayout,
+) -> Option<WarmPickerTextFormats> {
+    let key = (w, h, dpi.to_bits());
+    CACHED_TEXT_FORMATS.with(|cell| {
+        let mut opt = cell.borrow_mut();
+        if let Some(f) = opt.as_ref() {
+            if f.key == key {
+                return Some(f.clone());
+            }
+        }
+        unsafe {
+            let font_segoe = to_wide_null("Segoe UI");
+            let font_light = to_wide_null("Segoe UI Light");
+            let locale = to_wide_null("");
+            let ui_s = layout.scale;
+
+            let mk = |font: &[u16], weight, size, align| -> Option<IDWriteTextFormat> {
+                let fmt = dwrite
+                    .CreateTextFormat(
+                        PCWSTR(font.as_ptr()),
+                        None,
+                        weight,
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        size,
+                        PCWSTR(locale.as_ptr()),
+                    )
+                    .ok()?;
+                let _ = fmt.SetTextAlignment(align);
+                let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                Some(fmt)
+            };
+
+            let fmt_day = mk(&font_light, DWRITE_FONT_WEIGHT_LIGHT, layout.day_px, DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            let fmt_date = mk(&font_segoe, DWRITE_FONT_WEIGHT_SEMI_BOLD, layout.date_px, DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            let fmt_time = mk(&font_segoe, DWRITE_FONT_WEIGHT_MEDIUM, layout.time_px, DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            let fmt_title = mk(&font_segoe, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.5 * ui_s, DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            let fmt_body = mk(&font_segoe, DWRITE_FONT_WEIGHT_NORMAL, layout.meta_px, DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            let fmt_search = mk(&font_segoe, DWRITE_FONT_WEIGHT_NORMAL, layout.search_px, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            let fmt_seg = mk(&font_segoe, DWRITE_FONT_WEIGHT_SEMI_BOLD, layout.seg_px, DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            let fmt_hint_key = mk(&font_segoe, DWRITE_FONT_WEIGHT_SEMI_BOLD, layout.hint_key_px, DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            let fmt_hint_lbl = mk(&font_segoe, DWRITE_FONT_WEIGHT_MEDIUM, layout.hint_lbl_px, DWRITE_TEXT_ALIGNMENT_CENTER)?;
+
+            // Pre-build static bottom keycap layouts ONCE (zero per-frame DirectWrite allocation at 180 Hz!)
+            let keycaps: [(&str, &str); 5] = [
+                ("← →", "Browse"),
+                ("Enter", "Apply"),
+                ("V", "Favorite"),
+                ("C", "Settings"),
+                ("Esc", "Close"),
+            ];
+            let cap_h = layout.bottom_hints_rect.bottom - layout.bottom_hints_rect.top;
+            let cap_pad_x = 9.0 * ui_s;
+            let key_label_gap = 7.0 * ui_s;
+            let item_gap = 20.0 * ui_s;
+            let mut keycap_layouts = Vec::with_capacity(keycaps.len());
+            let mut total_hints_w = 0.0f32;
+            for (k, lbl) in &keycaps {
+                if let (Some((kl, km)), Some((ll, lm))) = (
+                    create_text_layout(dwrite, &fmt_hint_key, k, 120.0 * ui_s, cap_h, false),
+                    create_text_layout(dwrite, &fmt_hint_lbl, lbl, 140.0 * ui_s, cap_h, false),
+                ) {
+                    let kw = km.width + cap_pad_x * 2.0;
+                    let lw = lm.width;
+                    let _ = kl.SetMaxWidth(kw);
+                    let _ = kl.SetMaxHeight(cap_h);
+                    let _ = ll.SetMaxWidth(lw + 2.0);
+                    let _ = ll.SetMaxHeight(cap_h);
+                    total_hints_w += kw + key_label_gap + lw;
+                    keycap_layouts.push(CachedKeycapLayout { kl, kw, ll, lw });
+                }
+            }
+            if keycap_layouts.len() > 1 {
+                total_hints_w += item_gap * (keycap_layouts.len() - 1) as f32;
+            }
+
+            let out = WarmPickerTextFormats {
+                key,
+                fmt_day,
+                fmt_date,
+                fmt_time,
+                fmt_title,
+                fmt_body,
+                fmt_search,
+                fmt_seg,
+                fmt_hint_key,
+                fmt_hint_lbl,
+                keycap_layouts,
+                total_hints_w,
+            };
+            *opt = Some(out.clone());
+            Some(out)
+        }
+    })
+}
+
 pub fn release_cached_picker_factories() {
+    CACHED_TEXT_FORMATS.with(|cell| {
+        cell.borrow_mut().take();
+    });
+    CACHED_PIPELINE.with(|cell| {
+        cell.borrow_mut().take();
+    });
     CACHED_D2D_DWRITE.with(|cell| {
         cell.borrow_mut().take();
     });
@@ -466,6 +708,9 @@ unsafe extern "system" fn picker_wndproc(
             }
             WM_MOUSEWHEEL => {
                 let delta = ((wparam.0 >> 16) as i16) as i32;
+                if let Ok(mut li) = evs.last_input_at.lock() {
+                    *li = Some(Instant::now());
+                }
                 if let Ok(mut q) = evs.queue.lock() {
                     q.push(PickerEvent::Wheel(delta));
                 }
@@ -473,6 +718,9 @@ unsafe extern "system" fn picker_wndproc(
             }
             WM_KEYDOWN => {
                 let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                if let Ok(mut li) = evs.last_input_at.lock() {
+                    *li = Some(Instant::now());
+                }
                 if let Ok(mut q) = evs.queue.lock() {
                     q.push(PickerEvent::KeyDown(wparam.0 as u32, shift));
                 }
@@ -533,6 +781,7 @@ unsafe extern "system" fn picker_wndproc(
 }
 
 pub fn run_picker() {
+    let entry_time = Instant::now();
     if PICKER_ACTIVE.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -546,7 +795,7 @@ pub fn run_picker() {
         return;
     }
     let mon = monitor_at_cursor(&monitors);
-    let action = run_picker_loop(&mut cfg, &mut baseline_cfg, mon, &monitors);
+    let action = run_picker_loop(&mut cfg, &mut baseline_cfg, mon, &monitors, entry_time);
     PICKER_ACTIVE.store(false, Ordering::Release);
 
     match action {
@@ -711,7 +960,9 @@ fn run_picker_loop(
     baseline_cfg: &mut AppConfig,
     mon: MonitorRect,
     all_monitors: &[MonitorRect],
+    entry_time: Instant,
 ) -> PickerExitAction {
+    let perf_log_path = std::env::var("WALLFLOW_PERF_LOG").ok().filter(|s| !s.is_empty());
     let mon_count = all_monitors.len();
     // Cover the FULL monitor bounds so Blurred/Wallpaper backdrops match Windows' wallpaper
     // positioning pixel-for-pixel (and Expand morphs seamlessly to 100% monitor bounds).
@@ -723,70 +974,13 @@ fn run_picker_loop(
     let work_top = (mon.work.top - mon.bounds.top) as f32;
     let work_w = (mon.work.right - mon.work.left).max(320) as f32;
     let work_h = (mon.work.bottom - mon.work.top).max(240) as f32;
-    let wp_position = get_desktop_wallpaper_position();
+    let mut wp_position = DesktopWallpaperPosition::Fill;
     let max_mon_w = all_monitors
         .iter()
         .map(|m| m.width() as u32)
         .max()
         .unwrap_or(1920)
         .clamp(1280, 3840);
-
-    // Pre-decode current monitor wallpaper(s) in background AND prepare both sharp and cached
-    // blurred backdrop images ONCE from the active monitor's wallpaper so pressing B toggles
-    // instantaneously with zero per-frame blur cost.
-    let predecoded_old_slot: Arc<Mutex<Option<PredecodedOldMonitors>>> = Arc::new(Mutex::new(None));
-    let (backdrop_tx, backdrop_rx) = mpsc::channel::<(RgbaImage, RgbaImage)>();
-    {
-        let slot = predecoded_old_slot.clone();
-        let mon_rects: Vec<RECT> = all_monitors.iter().map(|m| m.bounds).collect();
-        let active_bounds = mon.bounds;
-        std::thread::spawn(move || {
-            let _com = ComGuard::new();
-            let mut decoded = Vec::with_capacity(mon_rects.len());
-            let mut sent_backdrop = false;
-            for r in mon_rects {
-                if let Some(p) = get_wallpaper_for_monitor(r) {
-                    if let Some(img) = decode_image_file_wic(&p, max_mon_w) {
-                        if !sent_backdrop
-                            && r.left == active_bounds.left
-                            && r.top == active_bounds.top
-                        {
-                            let blurred = blur_wallpaper_for_backdrop(&img);
-                            let sharp = RgbaImage {
-                                width: img.width,
-                                height: img.height,
-                                orig_width: img.orig_width,
-                                orig_height: img.orig_height,
-                                pixels: img.pixels.clone(),
-                            };
-                            let _ = backdrop_tx.send((sharp, blurred));
-                            sent_backdrop = true;
-                        }
-                        decoded.push((r, img));
-                    }
-                }
-            }
-            if !sent_backdrop {
-                if let Some((_, first_img)) = decoded.first() {
-                    let blurred = blur_wallpaper_for_backdrop(first_img);
-                    let sharp = RgbaImage {
-                        width: first_img.width,
-                        height: first_img.height,
-                        orig_width: first_img.orig_width,
-                        orig_height: first_img.orig_height,
-                        pixels: first_img.pixels.clone(),
-                    };
-                    let _ = backdrop_tx.send((sharp, blurred));
-                }
-            }
-            if let Ok(mut guard) = slot.lock() {
-                *guard = Some(decoded);
-            }
-        });
-    }
-
-    let predecoded_new_slot: Arc<Mutex<Option<PredecodedTransition>>> = Arc::new(Mutex::new(None));
-    let predecode_gen = Arc::new(AtomicU64::new(0));
 
     let Ok(shaders) = get_shader_bytecodes() else {
         return PickerExitAction::None;
@@ -797,101 +991,31 @@ fn run_picker_loop(
     };
 
     unsafe {
-        let mut vs: Option<ID3D11VertexShader> = None;
-        let mut ps: Option<ID3D11PixelShader> = None;
-        let mut shader_ok = dev.CreateVertexShader(&shaders.picker_vs, None, Some(&mut vs)).is_ok()
-            && dev.CreatePixelShader(&shaders.picker_ps, None, Some(&mut ps)).is_ok();
-        if !shader_ok && was_warm {
+        let mut pipe_opt = get_or_create_picker_pipeline(&dev, shaders);
+        if pipe_opt.is_none() && was_warm {
             // Warm device was invalidated (e.g. GPU driver reset/sleep): retry once fresh.
+            release_cached_picker_factories();
             if let Some((d, c, f)) = create_d3d11_device() {
                 dev = d;
                 ctx = c;
                 factory = f;
-                vs = None;
-                ps = None;
-                shader_ok = dev.CreateVertexShader(&shaders.picker_vs, None, Some(&mut vs)).is_ok()
-                    && dev.CreatePixelShader(&shaders.picker_ps, None, Some(&mut ps)).is_ok();
+                pipe_opt = get_or_create_picker_pipeline(&dev, shaders);
             }
         }
-        if !shader_ok {
-            return PickerExitAction::None;
-        }
-        let (Some(vs), Some(ps)) = (vs, ps) else {
+        let Some(pipe) = pipe_opt else {
             return PickerExitAction::None;
         };
-
-        let samp_desc = D3D11_SAMPLER_DESC {
-            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
-            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
-            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
-            ..Default::default()
-        };
-        let mut sampler: Option<ID3D11SamplerState> = None;
-        if dev.CreateSamplerState(&samp_desc, Some(&mut sampler)).is_err() {
-            return PickerExitAction::None;
-        }
-        let Some(sampler) = sampler else {
-            return PickerExitAction::None;
-        };
-
-        let blend_desc = D3D11_BLEND_DESC {
-            RenderTarget: [D3D11_RENDER_TARGET_BLEND_DESC {
-                BlendEnable: true.into(),
-                SrcBlend: D3D11_BLEND_ONE,
-                DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
-                BlendOp: D3D11_BLEND_OP_ADD,
-                SrcBlendAlpha: D3D11_BLEND_ONE,
-                DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
-                BlendOpAlpha: D3D11_BLEND_OP_ADD,
-                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
-            }; 8],
-            ..Default::default()
-        };
-        let mut blend: Option<ID3D11BlendState> = None;
-        if dev.CreateBlendState(&blend_desc, Some(&mut blend)).is_err() {
-            return PickerExitAction::None;
-        }
-        let Some(blend) = blend else {
-            return PickerExitAction::None;
-        };
-
-        let cb_desc = D3D11_BUFFER_DESC {
-            ByteWidth: std::mem::size_of::<CardCB>() as u32,
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-            ..Default::default()
-        };
-        let mut cb: Option<ID3D11Buffer> = None;
-        if dev.CreateBuffer(&cb_desc, None, Some(&mut cb)).is_err() {
-            return PickerExitAction::None;
-        }
-        let Some(cb) = cb else {
-            return PickerExitAction::None;
-        };
-
-        let dummy_img = RgbaImage {
-            width: 1,
-            height: 1,
-            orig_width: 1,
-            orig_height: 1,
-            pixels: vec![255, 255, 255, 255],
-        };
-        let Some(dummy_srv) = create_texture_srv(&dev, &dummy_img) else {
-            return PickerExitAction::None;
-        };
-
-        // Calm #17191E placeholder surface while individual thumbnails stream in.
-        let placeholder_img = RgbaImage {
-            width: 1,
-            height: 1,
-            orig_width: 1,
-            orig_height: 1,
-            pixels: vec![23, 25, 30, 255],
-        };
-        let Some(placeholder_srv) = create_texture_srv(&dev, &placeholder_img) else {
-            return PickerExitAction::None;
-        };
+        let WarmPickerPipeline {
+            dcomp,
+            vs,
+            ps,
+            sampler,
+            blend,
+            cb,
+            dummy_srv,
+            placeholder_srv,
+            ..
+        } = pipe;
 
         let cls = to_wide_null("WallFlowRustPickerStage");
         let hinst = GetModuleHandleW(None).unwrap_or_default();
@@ -931,6 +1055,7 @@ fn run_picker_loop(
         let shared = Arc::new(SharedEvents {
             queue: Mutex::new(Vec::new()),
             opened_at: Instant::now(),
+            last_input_at: Mutex::new(None),
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Arc::as_ptr(&shared) as isize);
 
@@ -948,6 +1073,7 @@ fn run_picker_loop(
             ..Default::default()
         };
         let Ok(swap) = factory.CreateSwapChainForComposition(&dev, &sc_desc, None) else {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(hwnd);
             return PickerExitAction::None;
         };
@@ -958,19 +1084,13 @@ fn run_picker_loop(
             if h.is_invalid() { None } else { Some(h) }
         }));
 
-        let Ok(dxgi_dev): Result<IDXGIDevice, _> = dev.cast() else {
-            let _ = DestroyWindow(hwnd);
-            return PickerExitAction::None;
-        };
-        let Ok(dcomp): Result<IDCompositionDevice, _> = DCompositionCreateDevice(&dxgi_dev) else {
-            let _ = DestroyWindow(hwnd);
-            return PickerExitAction::None;
-        };
         let Ok(dcomp_target) = dcomp.CreateTargetForHwnd(hwnd, true) else {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(hwnd);
             return PickerExitAction::None;
         };
         let Ok(dcomp_visual) = dcomp.CreateVisual() else {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(hwnd);
             return PickerExitAction::None;
         };
@@ -979,15 +1099,18 @@ fn run_picker_loop(
         let _ = dcomp.Commit();
 
         let Ok(back): Result<ID3D11Texture2D, _> = swap.GetBuffer(0) else {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(hwnd);
             return PickerExitAction::None;
         };
         let mut rtv: Option<ID3D11RenderTargetView> = None;
         if dev.CreateRenderTargetView(&back, None, Some(&mut rtv)).is_err() {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(hwnd);
             return PickerExitAction::None;
         }
         let Some(rtv) = rtv else {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(hwnd);
             return PickerExitAction::None;
         };
@@ -1012,7 +1135,7 @@ fn run_picker_loop(
             dpiY: 96.0,
             ..Default::default()
         };
-        let Ok(d2d_rt): Result<ID2D1RenderTarget, _> =
+        let Ok(mut d2d_rt): Result<ID2D1RenderTarget, _> =
             d2d_factory.CreateDxgiSurfaceRenderTarget(&dxgi_surface, &rt_props)
         else {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -1020,180 +1143,185 @@ fn run_picker_loop(
             return PickerExitAction::None;
         };
 
-        let (
-            Ok(brush_surface),
-            Ok(brush_border),
-            Ok(brush_text),
-            Ok(brush_muted),
-            Ok(brush_accent),
-            Ok(brush_accent_fill),
-            Ok(brush_shadow),
-            Ok(brush_hover_fill),
-            Ok(brush_star),
-        ) = (
-            d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: RGB_SURFACE.0, g: RGB_SURFACE.1, b: RGB_SURFACE.2, a: 0.88 }, None),
-            d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: RGB_BORDER.0, g: RGB_BORDER.1, b: RGB_BORDER.2, a: 0.95 }, None),
-            d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: RGB_TEXT.0, g: RGB_TEXT.1, b: RGB_TEXT.2, a: 0.98 }, None),
-            d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: RGB_MUTED.0, g: RGB_MUTED.1, b: RGB_MUTED.2, a: 0.90 }, None),
-            d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: DEFAULT_ACCENT[0], g: DEFAULT_ACCENT[1], b: DEFAULT_ACCENT[2], a: 0.90 }, None),
-            d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: DEFAULT_ACCENT[0], g: DEFAULT_ACCENT[1], b: DEFAULT_ACCENT[2], a: 0.20 }, None),
-            d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.45 }, None),
-            d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.08 }, None),
-            d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.96, g: 0.79, b: 0.42, a: 0.98 }, None),
-        ) else {
+        let make_brushes = |rt: &ID2D1RenderTarget| {
+            let s = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: RGB_SURFACE.0, g: RGB_SURFACE.1, b: RGB_SURFACE.2, a: 0.88 }, None).ok()?;
+            let b = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: RGB_BORDER.0, g: RGB_BORDER.1, b: RGB_BORDER.2, a: 0.95 }, None).ok()?;
+            let t = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: RGB_TEXT.0, g: RGB_TEXT.1, b: RGB_TEXT.2, a: 0.98 }, None).ok()?;
+            let m = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: RGB_MUTED.0, g: RGB_MUTED.1, b: RGB_MUTED.2, a: 0.90 }, None).ok()?;
+            let a = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: DEFAULT_ACCENT[0], g: DEFAULT_ACCENT[1], b: DEFAULT_ACCENT[2], a: 0.90 }, None).ok()?;
+            let af = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: DEFAULT_ACCENT[0], g: DEFAULT_ACCENT[1], b: DEFAULT_ACCENT[2], a: 0.20 }, None).ok()?;
+            let sh = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.45 }, None).ok()?;
+            let hf = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.08 }, None).ok()?;
+            let st = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.96, g: 0.79, b: 0.42, a: 0.98 }, None).ok()?;
+            Some((s, b, t, m, a, af, sh, hf, st))
+        };
+
+        let Some((
+            mut brush_surface,
+            mut brush_border,
+            mut brush_text,
+            mut brush_muted,
+            mut brush_accent,
+            mut brush_accent_fill,
+            mut brush_shadow,
+            mut brush_hover_fill,
+            mut brush_star,
+        )) = make_brushes(&d2d_rt) else {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(hwnd);
             return PickerExitAction::None;
         };
 
-        let font_segoe = to_wide_null("Segoe UI");
-        let font_light = to_wide_null("Segoe UI Light");
-        let locale = to_wide_null("");
-
         let wf = w as f32;
         let hf = h as f32;
         let layout = compute_picker_layout_in_work(work_left, work_top, work_w, work_h, dpi);
 
-        let Ok(fmt_day): Result<IDWriteTextFormat, _> = dwrite.CreateTextFormat(
-            PCWSTR(font_light.as_ptr()),
-            None,
-            DWRITE_FONT_WEIGHT_LIGHT,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            layout.day_px,
-            PCWSTR(locale.as_ptr()),
-        ) else {
+        let Some(text_fmts) = get_or_create_text_formats(&dwrite, w, h, dpi, &layout) else {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(hwnd);
             return PickerExitAction::None;
         };
-        let _ = fmt_day.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        let _ = fmt_day.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let WarmPickerTextFormats {
+            fmt_day,
+            fmt_date,
+            fmt_time,
+            fmt_title,
+            fmt_body,
+            fmt_search,
+            fmt_seg,
+            fmt_hint_key,
+            fmt_hint_lbl,
+            keycap_layouts,
+            total_hints_w,
+            ..
+        } = text_fmts;
 
-        let Ok(fmt_date): Result<IDWriteTextFormat, _> = dwrite.CreateTextFormat(
-            PCWSTR(font_segoe.as_ptr()),
-            None,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            layout.date_px,
-            PCWSTR(locale.as_ptr()),
-        ) else {
-            let _ = DestroyWindow(hwnd);
-            return PickerExitAction::None;
-        };
-        let _ = fmt_date.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        let _ = fmt_date.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
-        let Ok(fmt_time): Result<IDWriteTextFormat, _> = dwrite.CreateTextFormat(
-            PCWSTR(font_segoe.as_ptr()),
-            None,
-            DWRITE_FONT_WEIGHT_MEDIUM,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            layout.time_px,
-            PCWSTR(locale.as_ptr()),
-        ) else {
-            let _ = DestroyWindow(hwnd);
-            return PickerExitAction::None;
-        };
-        let _ = fmt_time.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        let _ = fmt_time.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
-        let Ok(fmt_title): Result<IDWriteTextFormat, _> = dwrite.CreateTextFormat(
-            PCWSTR(font_segoe.as_ptr()),
-            None,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            14.5 * layout.scale,
-            PCWSTR(locale.as_ptr()),
-        ) else {
-            let _ = DestroyWindow(hwnd);
-            return PickerExitAction::None;
-        };
-        let _ = fmt_title.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        let _ = fmt_title.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
-        let Ok(fmt_body): Result<IDWriteTextFormat, _> = dwrite.CreateTextFormat(
-            PCWSTR(font_segoe.as_ptr()),
-            None,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            layout.meta_px,
-            PCWSTR(locale.as_ptr()),
-        ) else {
-            let _ = DestroyWindow(hwnd);
-            return PickerExitAction::None;
-        };
-        let _ = fmt_body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        let _ = fmt_body.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
-        let Ok(fmt_search): Result<IDWriteTextFormat, _> = dwrite.CreateTextFormat(
-            PCWSTR(font_segoe.as_ptr()),
-            None,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            layout.search_px,
-            PCWSTR(locale.as_ptr()),
-        ) else {
-            let _ = DestroyWindow(hwnd);
-            return PickerExitAction::None;
-        };
-        let _ = fmt_search.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        let _ = fmt_search.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
-        let Ok(fmt_seg): Result<IDWriteTextFormat, _> = dwrite.CreateTextFormat(
-            PCWSTR(font_segoe.as_ptr()),
-            None,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            layout.seg_px,
-            PCWSTR(locale.as_ptr()),
-        ) else {
-            let _ = DestroyWindow(hwnd);
-            return PickerExitAction::None;
-        };
-        let _ = fmt_seg.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        let _ = fmt_seg.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
-        let Ok(fmt_hint_key): Result<IDWriteTextFormat, _> = dwrite.CreateTextFormat(
-            PCWSTR(font_segoe.as_ptr()),
-            None,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            layout.hint_key_px,
-            PCWSTR(locale.as_ptr()),
-        ) else {
-            let _ = DestroyWindow(hwnd);
-            return PickerExitAction::None;
-        };
-        let _ = fmt_hint_key.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        let _ = fmt_hint_key.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
-        let Ok(fmt_hint_lbl): Result<IDWriteTextFormat, _> = dwrite.CreateTextFormat(
-            PCWSTR(font_segoe.as_ptr()),
-            None,
-            DWRITE_FONT_WEIGHT_MEDIUM,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            layout.hint_lbl_px,
-            PCWSTR(locale.as_ptr()),
-        ) else {
-            let _ = DestroyWindow(hwnd);
-            return PickerExitAction::None;
-        };
-        let _ = fmt_hint_lbl.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        let _ = fmt_hint_lbl.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
+        // Present Frame 0 IMMEDIATELY (warm hotkey-to-first-frame < 10 ms!) BEFORE SetForegroundWindow
+        // and background worker thread spawns so the user sees instant visual response on frame 0!
         let _ = ShowWindow(hwnd, SW_SHOW);
+        {
+            let clear0 = [0.0f32, 0.0, 0.0, 0.0];
+            ctx.ClearRenderTargetView(&rtv, &clear0);
+            let vp0 = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: wf,
+                Height: hf,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            ctx.RSSetViewports(Some(&[vp0]));
+            ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            ctx.OMSetBlendState(&blend, None, 0xFFFFFFFF);
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            ctx.VSSetShader(&vs, None);
+            ctx.PSSetShader(&ps, None);
+            ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
+            ctx.VSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
+            ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
+            let bg0 = CardCB {
+                viewport_size: [wf, hf],
+                center_px: [wf * 0.5, hf * 0.5],
+                half_size_px: [wf * 0.5, hf * 0.5],
+                uv_scale: [1.0, 1.0],
+                rotation_rad: 0.0,
+                skew_x: 0.0,
+                tilt_y: 0.0,
+                corner_rad_px: 0.0,
+                opacity: 0.04,
+                border_px: 0.0,
+                depth_dim: 1.0,
+                shadow_strength: 0.0,
+                border_color: [0.0; 4],
+                pass_mode: 1.0,
+                backdrop_dim: 0.0,
+                uv_offset: [0.0, 0.0],
+                wp_pos_mode: 0.0,
+                pad_extra: [0.0; 3],
+            };
+            ctx.UpdateSubresource(&cb, 0, None, &bg0 as *const _ as *const _, 0, 0);
+            ctx.PSSetShaderResources(0, Some(&[Some(dummy_srv.clone())]));
+            ctx.Draw(4, 0);
+            ctx.OMSetRenderTargets(None, None);
+            let _ = swap.Present(0, DXGI_PRESENT(0));
+        }
+        let perf_first_present_ms_val = entry_time.elapsed().as_secs_f64() * 1000.0;
         let _ = SetForegroundWindow(hwnd);
         SetCursor(arrow);
 
-        // Source channel + windowed streaming thumbnail workers
+        // Spawn background workers AFTER Frame 0 is already presented on screen (0ms UI delay!).
+        // 1. Sequential background config saver (guarantees ZERO disk I/O on the 180 Hz UI thread!).
+        let (cfg_save_tx, cfg_save_rx) = mpsc::channel::<(AppConfig, AppConfig)>();
+        let cfg_save_handle = std::thread::spawn(move || {
+            while let Ok((mut snapshot, mut base)) = cfg_save_rx.recv() {
+                snapshot.save_diff(&mut base);
+            }
+        });
+        let queue_cfg_save = |cur: &AppConfig, base: &mut AppConfig| {
+            let _ = cfg_save_tx.send((cur.clone(), base.clone()));
+            *base = cur.clone();
+        };
+
+        // 2. Background current-monitor wallpaper & cached blurred backdrop loader.
+        // Sends `sharp` IMMEDIATELY after WIC decode (~12 ms) so Open starts shrinking the real
+        // desktop wallpaper right away, then computes and sends `blurred` separately (~25 ms later).
+        let predecoded_old_slot: Arc<Mutex<Option<PredecodedOldMonitors>>> = Arc::new(Mutex::new(None));
+        let (sharp_tx, sharp_rx) = mpsc::channel::<(RgbaImage, Option<PathBuf>, DesktopWallpaperPosition)>();
+        let (blur_tx, blur_rx) = mpsc::channel::<RgbaImage>();
+        {
+            let slot = predecoded_old_slot.clone();
+            let mon_rects: Vec<RECT> = all_monitors.iter().map(|m| m.bounds).collect();
+            let active_bounds = mon.bounds;
+            let sharp_max_w = if cfg.backdrop_mode == BackdropMode::Wallpaper {
+                max_mon_w
+            } else {
+                max_mon_w.min(1600)
+            };
+            std::thread::spawn(move || {
+                let _com = ComGuard::new();
+                let pos_mode = get_desktop_wallpaper_position();
+                let mut decoded = Vec::with_capacity(mon_rects.len());
+                let mut active_idx_for_blur: Option<usize> = None;
+                let mut ordered_rects = Vec::with_capacity(mon_rects.len());
+                for &r in &mon_rects {
+                    if r.left == active_bounds.left && r.top == active_bounds.top {
+                        ordered_rects.push(r);
+                    }
+                }
+                for &r in &mon_rects {
+                    if !(r.left == active_bounds.left && r.top == active_bounds.top) {
+                        ordered_rects.push(r);
+                    }
+                }
+                for r in ordered_rects {
+                    if let Some(p) = get_wallpaper_for_monitor(r) {
+                        if active_idx_for_blur.is_none() {
+                            if let Some(sharp) = decode_image_file_wic(&p, sharp_max_w) {
+                                let _ = sharp_tx.send((sharp, Some(p.clone()), pos_mode));
+                            }
+                        }
+                        if let Some(img) = decode_image_file_wic(&p, max_mon_w) {
+                            if active_idx_for_blur.is_none() {
+                                active_idx_for_blur = Some(decoded.len());
+                            }
+                            decoded.push((r, img));
+                        }
+                    }
+                }
+                if let Some(idx) = active_idx_for_blur {
+                    let blurred = blur_wallpaper_for_backdrop(&decoded[idx].1);
+                    let _ = blur_tx.send(blurred);
+                }
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(decoded);
+                }
+            });
+        }
+
+        let predecoded_new_slot: Arc<Mutex<Option<PredecodedTransition>>> = Arc::new(Mutex::new(None));
+        let predecode_gen = Arc::new(AtomicU64::new(0));
+
+        // 3. Source channel + windowed streaming thumbnail workers.
         let source_gen = Arc::new(AtomicU64::new(1));
         let (src_tx, src_rx) = mpsc::channel::<SourceMsg>();
         let (thumb_job_tx, thumb_res_rx) = spawn_local_thumb_workers(source_gen.clone());
@@ -1218,6 +1346,8 @@ fn run_picker_loop(
 
         let mut sharp_backdrop: Option<(ID3D11ShaderResourceView, u32, u32, u32, u32)> = None;
         let mut blurred_backdrop: Option<(ID3D11ShaderResourceView, u32, u32, u32, u32)> = None;
+        let mut active_desktop_wp_path: Option<PathBuf> = None;
+        let mut open_focused_current_wp = false;
 
         let mut all_items: Vec<PickerItem> = Vec::new();
         let mut filtered_indices: Vec<usize> = Vec::new();
@@ -1401,6 +1531,12 @@ fn run_picker_loop(
         };
 
         let mut device_lost = false;
+        let mut perf_frame_deltas: Vec<f64> = Vec::new();
+        let mut perf_render_ms: Vec<f64> = Vec::new();
+        let mut perf_input_to_present_ms: Vec<f64> = Vec::new();
+        let mut perf_last_present: Option<Instant> = None;
+        let mut perf_d2d_err_count: u32 = 0;
+        let mut cached_meta: Option<(String, IDWriteTextLayout)> = None;
 
         let request_close = |action: PendingClose,
                                  closing_since: &mut Option<Instant>,
@@ -1420,9 +1556,13 @@ fn run_picker_loop(
         };
 
         while running {
+            // Lock DirectComposition frame pacing 1:1 to native desktop refresh rate (e.g., 180 Hz = 5.56 ms)
+            // + waitable latency=1 so input-to-screen is strictly <= 1 frame with zero 1,700 FPS spin!
+            let _ = DwmFlush();
             if let Some(fw) = frame_waitable.0 {
-                let _ = WaitForSingleObject(fw, 100);
+                let _ = WaitForSingleObject(fw, 20);
             }
+            let frame_work_start = if perf_log_path.is_some() { Some(Instant::now()) } else { None };
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -1434,9 +1574,11 @@ fn run_picker_loop(
                 last_clock_poll = Instant::now();
             }
 
-            // Upload sharp + cached blurred wallpaper backdrops once when ready (zero per-frame blur cost).
-            if blurred_backdrop.is_none() {
-                if let Ok((sharp_img, blurred_img)) = backdrop_rx.try_recv() {
+            // Upload sharp desktop wallpaper IMMEDIATELY when decoded (~12 ms -> smooth Open shrink!)
+            // and blurred backdrop on a subsequent frame (~25 ms later -> zero per-frame spike!).
+            if sharp_backdrop.is_none() {
+                if let Ok((sharp_img, wp_path, pos_mode)) = sharp_rx.try_recv() {
+                    wp_position = pos_mode;
                     if let Some(srv) = create_texture_srv(&dev, &sharp_img) {
                         sharp_backdrop = Some((
                             srv,
@@ -1446,6 +1588,10 @@ fn run_picker_loop(
                             sharp_img.orig_height,
                         ));
                     }
+                    active_desktop_wp_path = wp_path;
+                }
+            } else if blurred_backdrop.is_none() {
+                if let Ok(blurred_img) = blur_rx.try_recv() {
                     if let Some(srv) = create_texture_srv(&dev, &blurred_img) {
                         blurred_backdrop = Some((
                             srv,
@@ -1506,6 +1652,7 @@ fn run_picker_loop(
                                     full_img_arc: None,
                                     ready_path: None,
                                     handoff_spawned: false,
+                                    reveal_new: Arc::new(AtomicBool::new(cfg.reduce_motion)),
                                     desktop_ready: None,
                                     side_snapshots,
                                 });
@@ -1566,15 +1713,27 @@ fn run_picker_loop(
                         } else {
                             LoadState::Ready
                         };
-                        if !cfg.last_wallpaper.is_empty() {
-                            if let Some(pos) = filtered_indices.iter().position(|&idx| {
+                        let mut matched_pos = None;
+                        if let Some(ref live_wp) = active_desktop_wp_path {
+                            let live_str = live_wp.to_string_lossy();
+                            matched_pos = filtered_indices.iter().position(|&idx| {
+                                all_items[idx]
+                                    .full_path
+                                    .to_string_lossy()
+                                    .eq_ignore_ascii_case(&live_str)
+                            });
+                        }
+                        if matched_pos.is_none() && !cfg.last_wallpaper.is_empty() {
+                            matched_pos = filtered_indices.iter().position(|&idx| {
                                 all_items[idx]
                                     .full_path
                                     .to_string_lossy()
                                     .eq_ignore_ascii_case(&cfg.last_wallpaper)
-                            }) {
-                                scroll_spring.snap(pos as f32);
-                            }
+                            });
+                        }
+                        if let Some(pos) = matched_pos {
+                            scroll_spring.snap(pos as f32);
+                            open_focused_current_wp = true;
                         }
                         if !filtered_indices.is_empty() {
                             let ci = wrap_mod(scroll_spring.target.round() as i32, filtered_indices.len());
@@ -1630,32 +1789,28 @@ fn run_picker_loop(
                 }
             }
 
-            // 3. Stream decoded local thumbnails as they finish (up to 6 GPU uploads per frame).
-            for _ in 0..6 {
-                match thumb_res_rx.try_recv() {
-                    Ok(res) if res.gen_id == active_gen => {
-                        if let Some(item) = all_items.get_mut(res.item_idx) {
-                            if let Some((img, accent)) = res.decoded {
-                                if let Some(srv) = create_texture_srv(&dev, &img) {
-                                    item.img_w = img.width;
-                                    item.img_h = img.height;
-                                    if img.orig_width > 0 && img.orig_height > 0 {
-                                        item.resolution_label =
-                                            format!("{} × {}", img.orig_width, img.orig_height);
-                                    }
-                                    item.accent = accent;
-                                    item.srv = Some(srv);
-                                    item.thumb_state = ThumbState::Loaded;
-                                } else {
-                                    item.thumb_state = ThumbState::Failed;
+            // 3. Stream decoded local thumbnails smoothly (1 GPU upload per frame = 180/sec at 180 Hz -> 0 dropped frames!).
+            if let Ok(res) = thumb_res_rx.try_recv() {
+                if res.gen_id == active_gen {
+                    if let Some(item) = all_items.get_mut(res.item_idx) {
+                        if let Some((img, accent)) = res.decoded {
+                            if let Some(srv) = create_texture_srv(&dev, &img) {
+                                item.img_w = img.width;
+                                item.img_h = img.height;
+                                if img.orig_width > 0 && img.orig_height > 0 {
+                                    item.resolution_label =
+                                        format!("{} × {}", img.orig_width, img.orig_height);
                                 }
+                                item.accent = accent;
+                                item.srv = Some(srv);
+                                item.thumb_state = ThumbState::Loaded;
                             } else {
                                 item.thumb_state = ThumbState::Failed;
                             }
+                        } else {
+                            item.thumb_state = ThumbState::Failed;
                         }
                     }
-                    Ok(_) => {}
-                    Err(_) => break,
                 }
             }
 
@@ -2035,7 +2190,7 @@ fn run_picker_loop(
                             {
                                 let q = search_query.trim().to_string();
                                 cfg.wallhaven_query = q.clone();
-                                cfg.save_diff(baseline_cfg);
+                                queue_cfg_save(cfg, baseline_cfg);
                                 is_searching = false;
                                 all_items.clear();
                                 filtered_indices.clear();
@@ -2105,7 +2260,7 @@ fn run_picker_loop(
                                     style_morph_spring.vel = 0.0;
                                     style_morph_spring.set_target(1.0);
                                 }
-                                cfg.save_diff(baseline_cfg);
+                                queue_cfg_save(cfg, baseline_cfg);
                                 toast_text = format!("Style · {}", cfg.picker_style.name());
                                 toast_until = Instant::now() + Duration::from_millis(1200);
                             }
@@ -2115,7 +2270,7 @@ fn run_picker_loop(
                                 } else {
                                     cfg.transition.next()
                                 };
-                                cfg.save_diff(baseline_cfg);
+                                queue_cfg_save(cfg, baseline_cfg);
                                 toast_text = format!("Transition · {}", cfg.transition.name());
                                 toast_until = Instant::now() + Duration::from_millis(1200);
                             }
@@ -2132,7 +2287,7 @@ fn run_picker_loop(
                                     .position(|&s| s == cfg.wallhaven_sorting)
                                     .unwrap_or(0);
                                 cfg.wallhaven_sorting = WH_SORTS[(idx + 1) % WH_SORTS.len()].into();
-                                cfg.save_diff(baseline_cfg);
+                                queue_cfg_save(cfg, baseline_cfg);
                                 all_items.clear();
                                 filtered_indices.clear();
                                 scroll_spring.snap(0.0);
@@ -2147,7 +2302,7 @@ fn run_picker_loop(
                                     next = -1;
                                 }
                                 cfg.target_monitor = next;
-                                cfg.save_diff(baseline_cfg);
+                                queue_cfg_save(cfg, baseline_cfg);
                                 toast_text = if next < 0 {
                                     "Monitor · All".into()
                                 } else {
@@ -2163,7 +2318,8 @@ fn run_picker_loop(
                                     .full_path
                                     .to_string_lossy()
                                     .into_owned();
-                                let now_fav = cfg.toggle_favorite(&p, baseline_cfg);
+                                let now_fav = cfg.toggle_favorite_in_memory(&p);
+                                queue_cfg_save(cfg, baseline_cfg);
                                 toast_text = if now_fav {
                                     "Added to favorites".into()
                                 } else {
@@ -2229,7 +2385,7 @@ fn run_picker_loop(
                             0x42 => {
                                 cfg.backdrop_mode = cfg.backdrop_mode.next();
                                 cfg.background_blur = cfg.backdrop_mode == BackdropMode::Blurred;
-                                cfg.save_diff(baseline_cfg);
+                                queue_cfg_save(cfg, baseline_cfg);
                                 toast_text = format!("Backdrop · {}", cfg.backdrop_mode.name());
                                 toast_until = Instant::now() + Duration::from_millis(1200);
                             }
@@ -2344,6 +2500,7 @@ fn run_picker_loop(
                         full_img_arc,
                         ready_path,
                         handoff_spawned: false,
+                        reveal_new: Arc::new(AtomicBool::new(cfg.reduce_motion)),
                         desktop_ready: None,
                         side_snapshots,
                     });
@@ -2364,7 +2521,7 @@ fn run_picker_loop(
 
             if let Some(new_source) = switch_source_to {
                 cfg.source_mode = new_source;
-                cfg.save_diff(baseline_cfg);
+                queue_cfg_save(cfg, baseline_cfg);
                 all_items.clear();
                 filtered_indices.clear();
                 search_query.clear();
@@ -2483,11 +2640,18 @@ fn run_picker_loop(
                                     new_img: img_arc,
                                     predecoded_old: pre_old,
                                     reduce_motion: cfg.reduce_motion,
+                                    reveal_new: exp.reveal_new.clone(),
                                 });
                                 exp.handoff_spawned = true;
                             }
                         }
+                        // Signal the desktop-layer handoff to flip 0 -> 1 right as the growing card
+                        // reaches full monitor bounds (~490 ms) so 350 ms margins stay 100% OLD!
+                        if exp.progress_t >= 0.98 {
+                            exp.reveal_new.store(true, Ordering::Release);
+                        }
                         if exp.progress_t >= 1.0 {
+                            exp.reveal_new.store(true, Ordering::Release);
                             exp.phase = ExpandPhase::WaitDesktop;
                             exp.wait_started = Some(Instant::now());
                         }
@@ -2499,6 +2663,7 @@ fn run_picker_loop(
                         }
                     }
                     ExpandPhase::WaitDesktop => {
+                        exp.reveal_new.store(true, Ordering::Release);
                         if !exp.handoff_spawned {
                             if let (Some(img_arc), Some(rpath)) = (exp.full_img_arc.clone(), exp.ready_path.clone()) {
                                 let pre_old = predecoded_old_slot.lock().ok().and_then(|mut g| g.take());
@@ -2511,6 +2676,7 @@ fn run_picker_loop(
                                     new_img: img_arc,
                                     predecoded_old: pre_old,
                                     reduce_motion: cfg.reduce_motion,
+                                    reveal_new: exp.reveal_new.clone(),
                                 });
                                 exp.handoff_spawned = true;
                             }
@@ -2727,7 +2893,8 @@ fn run_picker_loop(
                 let ch_open = if cfg.reduce_motion {
                     1.0
                 } else {
-                    ease_out_cubic(((p_open - 0.14) / 0.86).clamp(0.0, 1.0))
+                    // Delay chrome entry slightly until the shrinking current wallpaper clears header/footer
+                    ease_out_cubic(((p_open - 0.36) / 0.64).clamp(0.0, 1.0))
                 };
                 (open_ease, ch_open * dismiss_alpha)
             };
@@ -2943,7 +3110,10 @@ fn run_picker_loop(
                         .soft_return_start
                         .map(|s| (s.elapsed().as_secs_f32() / sr_dur).clamp(0.0, 1.0))
                         .unwrap_or(1.0);
-                    1.0 - ease_out_cubic(st)
+                    // Smooth S-curve so at 500 ms the card holds full screen cleanly, then
+                    // open apps, icons, and taskbar glide back softly over 500..660 ms.
+                    let smooth_st = st * st * (3.0 - 2.0 * st);
+                    1.0 - smooth_st
                 } else {
                     1.0
                 };
@@ -3054,7 +3224,23 @@ fn run_picker_loop(
                     let half_w = (p.w * final_scale * 0.5).max(8.0);
                     let half_h = (p.h * final_scale * 0.5).max(8.0);
 
-                    let (tex_srv, uv_sc) = if let Some(ref srv) = it.srv {
+                    let (tex_srv, uv_sc) = if ds.rel_step == 0
+                        && !cfg.reduce_motion
+                        && p_open < 0.72
+                        && (!open_focused_current_wp || it.srv.is_none())
+                    {
+                        // During OPEN shrink, show the live current desktop wallpaper detaching
+                        // and shrinking smoothly into the center card!
+                        if let Some((ref sharp_srv, sw, sh, _, _)) = sharp_backdrop {
+                            let uv = uv_scale_uniform_to_fill((half_w * 2.0) as u32, (half_h * 2.0) as u32, sw, sh);
+                            (sharp_srv.clone(), uv)
+                        } else if let Some(ref srv) = it.srv {
+                            let uv = uv_scale_uniform_to_fill((half_w * 2.0) as u32, (half_h * 2.0) as u32, it.img_w, it.img_h);
+                            (srv.clone(), uv)
+                        } else {
+                            (placeholder_srv.clone(), [1.0, 1.0])
+                        }
+                    } else if let Some(ref srv) = it.srv {
                         let uv = uv_scale_uniform_to_fill(
                             (half_w * 2.0) as u32,
                             (half_h * 2.0) as u32,
@@ -3062,13 +3248,6 @@ fn run_picker_loop(
                             it.img_h,
                         );
                         (srv.clone(), uv)
-                    } else if ds.rel_step == 0 && p_open < 0.99 {
-                        if let Some((ref sharp_srv, sw, sh, _, _)) = sharp_backdrop {
-                            let uv = uv_scale_uniform_to_fill((half_w * 2.0) as u32, (half_h * 2.0) as u32, sw, sh);
-                            (sharp_srv.clone(), uv)
-                        } else {
-                            (placeholder_srv.clone(), [1.0, 1.0])
-                        }
                     } else {
                         (placeholder_srv.clone(), [1.0, 1.0])
                     };
@@ -3471,14 +3650,23 @@ fn run_picker_loop(
                 } else {
                     format!("{}{}   ·   {} / {}   ·   {}", star, it.name, ci + 1, count, it.resolution_label)
                 };
-                if let Some((meta_layout, _)) = create_text_layout(
-                    &dwrite,
-                    &fmt_body,
-                    &meta_line,
-                    bottom_meta_rect.right - bottom_meta_rect.left,
-                    meta_h,
-                    false,
-                ) {
+                let meta_layout_opt = if cached_meta.as_ref().is_some_and(|(s, _)| s == &meta_line) {
+                    cached_meta.as_ref().map(|(_, l)| l.clone())
+                } else {
+                    create_text_layout(
+                        &dwrite,
+                        &fmt_body,
+                        &meta_line,
+                        bottom_meta_rect.right - bottom_meta_rect.left,
+                        meta_h,
+                        false,
+                    )
+                    .map(|(l, _)| {
+                        cached_meta = Some((meta_line.clone(), l.clone()));
+                        l
+                    })
+                };
+                if let Some(meta_layout) = meta_layout_opt {
                     draw_layout_soft_shadow(
                         &d2d_rt,
                         &meta_layout,
@@ -3492,66 +3680,35 @@ fn run_picker_loop(
                 }
             }
 
-            // 6. Short, larger bottom keycap hint bar (5 calm actions, soft shadow on labels & pills).
-            let keycaps: [(&str, &str); 5] = [
-                ("← →", "Browse"),
-                ("Enter", "Apply"),
-                ("V", "Favorite"),
-                ("C", "Settings"),
-                ("Esc", "Close"),
-            ];
-
-            let cap_h = bottom_hints_rect.bottom - bottom_hints_rect.top;
-            let cap_pad_x = 9.0 * ui_s;
+            // 6. Short, larger bottom keycap hint bar (pre-cached DirectWrite layouts — 0 allocations/frame!).
             let key_label_gap = 7.0 * ui_s;
             let item_gap = 20.0 * ui_s;
-            let mut measured_caps = Vec::with_capacity(keycaps.len());
-            let mut total_hints_w = 0.0f32;
-            for (k, lbl) in &keycaps {
-                if let (Some((kl, km)), Some((ll, lm))) = (
-                    create_text_layout(&dwrite, &fmt_hint_key, k, 120.0 * ui_s, cap_h, false),
-                    create_text_layout(&dwrite, &fmt_hint_lbl, lbl, 140.0 * ui_s, cap_h, false),
-                ) {
-                    let kw = km.width + cap_pad_x * 2.0;
-                    let lw = lm.width;
-                    let item_w = kw + key_label_gap + lw;
-                    total_hints_w += item_w;
-                    measured_caps.push((kl, kw, ll, lw));
-                }
-            }
-            if measured_caps.len() > 1 {
-                total_hints_w += item_gap * (measured_caps.len() - 1) as f32;
-            }
             let mut x_cur = (cx - total_hints_w * 0.5).max(16.0 * ui_s);
             let cap_r_px = 7.0 * ui_s;
-            for (kl, kw, ll, lw) in measured_caps {
-                if x_cur + kw + key_label_gap + lw > wf - 16.0 * ui_s {
+            for kc in &keycap_layouts {
+                if x_cur + kc.kw + key_label_gap + kc.lw > wf - 16.0 * ui_s {
                     break;
                 }
                 let kr = D2D_RECT_F {
                     left: x_cur,
                     top: bottom_hints_rect.top,
-                    right: x_cur + kw,
+                    right: x_cur + kc.kw,
                     bottom: bottom_hints_rect.bottom,
                 };
                 draw_rounded_soft_shadow(&d2d_rt, kr, cap_r_px, &brush_shadow, ui_s * 0.85, shadow_strength * 0.55 * open_ease);
                 let krr = D2D1_ROUNDED_RECT { rect: kr, radiusX: cap_r_px, radiusY: cap_r_px };
                 d2d_rt.FillRoundedRectangle(&krr, &brush_surface);
                 d2d_rt.DrawRoundedRectangle(&krr, &brush_border, 1.0 * ui_s, None);
-                let _ = kl.SetMaxWidth(kw);
-                let _ = kl.SetMaxHeight(cap_h);
                 d2d_rt.DrawTextLayout(
                     D2D_POINT_2F { x: kr.left, y: kr.top },
-                    &kl,
+                    &kc.kl,
                     &brush_text,
                     D2D1_DRAW_TEXT_OPTIONS_NONE,
                 );
 
-                let _ = ll.SetMaxWidth(lw + 2.0);
-                let _ = ll.SetMaxHeight(cap_h);
                 draw_layout_soft_shadow(
                     &d2d_rt,
-                    &ll,
+                    &kc.ll,
                     D2D_POINT_2F { x: kr.right + key_label_gap, y: kr.top },
                     &brush_text,
                     &brush_shadow,
@@ -3559,7 +3716,7 @@ fn run_picker_loop(
                     shadow_strength * open_ease,
                     D2D1_DRAW_TEXT_OPTIONS_NONE,
                 );
-                x_cur += kw + key_label_gap + lw + item_gap;
+                x_cur += kc.kw + key_label_gap + kc.lw + item_gap;
             }
 
             // 7. Quiet transient toast (top-left, never covers clock or search box).
@@ -3595,12 +3752,78 @@ fn run_picker_loop(
                 }
             }
 
-            let _ = d2d_rt.EndDraw(None, None);
+            if d2d_rt.EndDraw(None, None).is_err() {
+                perf_d2d_err_count += 1;
+                if let Ok(new_rt) = d2d_factory.CreateDxgiSurfaceRenderTarget(&dxgi_surface, &rt_props) {
+                    if let Some((s, b, t, m, a, af, sh, hf_b, st)) = make_brushes(&new_rt) {
+                        d2d_rt = new_rt;
+                        brush_surface = s;
+                        brush_border = b;
+                        brush_text = t;
+                        brush_muted = m;
+                        brush_accent = a;
+                        brush_accent_fill = af;
+                        brush_shadow = sh;
+                        brush_hover_fill = hf_b;
+                        brush_star = st;
+                    }
+                }
+            }
             } // end if chrome_alpha > 0.01
-            let hr = swap.Present(1, DXGI_PRESENT(0));
+            let hr = swap.Present(0, DXGI_PRESENT(0));
+            if perf_log_path.is_some() {
+                let t_now = Instant::now();
+                if let Some(prev) = perf_last_present {
+                    perf_frame_deltas.push((t_now - prev).as_secs_f64() * 1000.0);
+                }
+                perf_last_present = Some(t_now);
+                if let Some(fs) = frame_work_start {
+                    perf_render_ms.push((t_now - fs).as_secs_f64() * 1000.0);
+                }
+                if let Ok(mut li) = shared.last_input_at.lock() {
+                    if let Some(inp_t) = li.take() {
+                        perf_input_to_present_ms.push((t_now - inp_t).as_secs_f64() * 1000.0);
+                    }
+                }
+            }
             if hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET {
                 device_lost = true;
                 running = false;
+            }
+        }
+
+        if let Some(ref ppath) = perf_log_path {
+            let pct = |vals: &[f64], p: f64| -> f64 {
+                if vals.is_empty() { return 0.0; }
+                let mut s = vals.to_vec();
+                s.sort_by(|a, b| a.total_cmp(b));
+                let idx = (((s.len() - 1) as f64) * p).round() as usize;
+                s[idx.min(s.len() - 1)]
+            };
+            // Drop threshold at 180 Hz (5.56 ms) = 1.65x frame period (~9.2 ms)
+            let p50 = pct(&perf_frame_deltas, 0.50);
+            let drop_thresh = (p50 * 1.65).max(8.5);
+            let dropped = perf_frame_deltas.iter().filter(|&&d| d > drop_thresh).count();
+            let line = format!(
+                "was_warm={} first_present_ms={:.2} frames={} dt_p50={:.2} dt_p95={:.2} dt_p99={:.2} dt_max={:.2} dropped={} cpu_p95={:.2} cpu_max={:.2} inp_n={} inp_p50={:.2} inp_max={:.2} d2d_err={}\n",
+                was_warm,
+                perf_first_present_ms_val,
+                perf_frame_deltas.len(),
+                p50,
+                pct(&perf_frame_deltas, 0.95),
+                pct(&perf_frame_deltas, 0.99),
+                pct(&perf_frame_deltas, 1.00),
+                dropped,
+                pct(&perf_render_ms, 0.95),
+                pct(&perf_render_ms, 1.00),
+                perf_input_to_present_ms.len(),
+                pct(&perf_input_to_present_ms, 0.50),
+                pct(&perf_input_to_present_ms, 1.00),
+                perf_d2d_err_count,
+            );
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(ppath) {
+                use std::io::Write as _;
+                let _ = f.write_all(line.as_bytes());
             }
         }
 
@@ -3609,12 +3832,16 @@ fn run_picker_loop(
         predecode_gen.fetch_add(1, Ordering::AcqRel);
         drop(predecode_tx);
         drop(thumb_job_tx);
+        drop(cfg_save_tx);
+        let _ = cfg_save_handle.join();
         let _ = ShowWindow(hwnd, SW_HIDE);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = DestroyWindow(hwnd);
 
         // Drop every texture, brush, format, swapchain, D2D RT, DComp, and shader resource BEFORE
         // parking the clean D3D11 device warm for 5 minutes (ensures zero leaked swapchain VRAM).
+        drop(cached_meta);
+        drop(keycap_layouts);
         drop(expand_state);
         drop(sharp_backdrop);
         drop(blurred_backdrop);

@@ -309,6 +309,10 @@ pub struct ExpandHandoffRequest {
     pub new_img: Arc<RgbaImage>,
     pub predecoded_old: Option<Vec<(RECT, RgbaImage)>>,
     pub reduce_motion: bool,
+    /// Signaled by the Picker once the expanding card reaches full monitor bounds (~490 ms)
+    /// so the desktop layer stays 100% OLD in the margins during 0..490 ms (matching storyboard panel 3)
+    /// and flips to 100% NEW in 1 frame right before the 500 ms soft return!
+    pub reveal_new: Arc<AtomicBool>,
 }
 
 /// Joins any active background Expand desktop handoff (called before helper process exit
@@ -491,7 +495,7 @@ fn run_expand_desktop_handoff_inner(req: ExpandHandoffRequest, desktop_ready: &A
                     .find(|(r, _)| r.left == mon.bounds.left && r.top == mon.bounds.top)
                     .map(|(_, img)| img)
             });
-            let fallback_old = if !is_active && pre_old_ref.is_none() {
+            let fallback_old = if pre_old_ref.is_none() {
                 get_wallpaper_for_monitor(mon.bounds)
                     .and_then(|p| decode_image_file_wic(&p, max_w))
             } else {
@@ -575,9 +579,7 @@ fn run_expand_desktop_handoff_inner(req: ExpandHandoffRequest, desktop_ready: &A
             };
 
             let new_uv = uv_scale_uniform_to_fill(ow, oh, req.new_img.width, req.new_img.height);
-            let (old_srv, old_uv) = if is_active {
-                (new_srv.clone(), new_uv)
-            } else if let Some(oi) = old_img_ref {
+            let (old_srv, old_uv) = if let Some(oi) = old_img_ref {
                 if let Some(srv) = create_texture_srv(&dev, oi) {
                     (srv, uv_scale_uniform_to_fill(ow, oh, oi.width, oi.height))
                 } else {
@@ -696,11 +698,21 @@ fn run_expand_desktop_handoff_inner(req: ExpandHandoffRequest, desktop_ready: &A
             }
         };
 
+        // Free CPU pixel buffers immediately now that all textures are uploaded to VRAM.
+        let reduce_motion = req.reduce_motion;
+        let ready_path_owned = req.ready_path;
+        let reveal_new = req.reveal_new;
+        drop(req.new_img);
+        drop(req.predecoded_old);
+
         // Present initial desktop-layer frames BEFORE showing:
-        // Active monitor -> 100% NEW (ready underneath the expanding topmost card!)
-        // Other monitors -> 100% OLD (ready to crossfade smoothly!)
+        // Hold ALL monitors at 100% OLD (0.0) while the topmost Expand card is still growing
+        // (0..490 ms) so the margins outside the expanding card at 350 ms stay 100% pure OLD
+        // wallpaper + open apps + taskbar, matching storyboard panel 3 pixel-for-pixel!
+        let reveal_already = reveal_new.load(Ordering::Acquire) || reduce_motion;
         for (ov, is_active) in &overlays {
-            let _ = draw_overlay(ov, if *is_active { 1.0 } else { 0.0 }, false);
+            let p0 = if *is_active && reveal_already { 1.0 } else { 0.0 };
+            let _ = draw_overlay(ov, p0, false);
         }
         for (ov, _) in &overlays {
             let _ = ShowWindow(ov.hwnd, SW_SHOWNOACTIVATE);
@@ -718,15 +730,15 @@ fn run_expand_desktop_handoff_inner(req: ExpandHandoffRequest, desktop_ready: &A
         }
         pin_behind_defview(true);
         let _ = DwmFlush();
-        // Desktop layer on active monitor is now 100% new behind SHELLDLL_DefView -> signal Picker!
-        desktop_ready.store(true, Ordering::Release);
 
-        // Commit real Windows wallpaper IN PARALLEL while secondary monitors crossfade.
+        // Commit real Windows wallpaper IN PARALLEL behind our pinned desktop overlays!
+        // Because our Progman overlay holds 100% OLD until reveal_new, Explorer's crossfade
+        // happens completely invisibly behind us with ZERO premature bleed in the 350 ms margins!
         let trans_path = transcoded_wallpaper_path();
         let before_mod = fs::metadata(&trans_path).and_then(|m| m.modified()).ok();
         let set_done = Arc::new(AtomicBool::new(false));
         let set_done_bg = set_done.clone();
-        let ready_bg = req.ready_path.clone();
+        let ready_bg = ready_path_owned.clone();
         let all_are_desktop_children = overlays.iter().all(|(o, _)| o.is_workerw_child);
 
         if all_are_desktop_children {
@@ -747,11 +759,36 @@ fn run_expand_desktop_handoff_inner(req: ExpandHandoffRequest, desktop_ready: &A
             }
         };
 
+        let mut msg = MSG::default();
+        // Wait cleanly for Picker's `reveal_new` signal (~490 ms, when expanding card covers 100%
+        // of the monitor) while keeping our desktop overlays pinned behind SHELLDLL_DefView.
+        if !reveal_already {
+            let wait_reveal = Instant::now();
+            while !reveal_new.load(Ordering::Acquire) && wait_reveal.elapsed() < Duration::from_millis(800) {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                pin_behind_defview(false);
+                check_fade_activity(&mut saw_explorer_fade);
+                let _ = DwmFlush();
+            }
+            // Flip active monitor's desktop-layer swapchain from 0.0 -> 1.0 in 1 single frame!
+            for (ov, is_active) in &overlays {
+                if *is_active {
+                    let _ = draw_overlay(ov, 1.0, false);
+                }
+            }
+            pin_behind_defview(false);
+            let _ = DwmFlush();
+        }
+        // Desktop layer on active monitor is now 100% NEW behind SHELLDLL_DefView -> signal Picker!
+        desktop_ready.store(true, Ordering::Release);
+
         // Smooth crossfade on any secondary monitors while active monitor holds steady at 100% new.
         let has_secondary = overlays.iter().any(|(_, is_active)| !*is_active);
-        let mut msg = MSG::default();
         if has_secondary {
-            let dur = if req.reduce_motion {
+            let dur = if reduce_motion {
                 REDUCE_MOTION_DURATION_SECS
             } else {
                 0.320
@@ -789,7 +826,7 @@ fn run_expand_desktop_handoff_inner(req: ExpandHandoffRequest, desktop_ready: &A
         }
 
         if !all_are_desktop_children {
-            set_windows_wallpaper(&req.ready_path, single_bounds);
+            set_windows_wallpaper(&ready_path_owned, single_bounds);
             set_done.store(true, Ordering::Release);
         }
 

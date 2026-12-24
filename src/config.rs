@@ -411,7 +411,7 @@ impl AppConfig {
             return Self::default();
         }
         match fs::read_to_string(path) {
-            Ok(text) => match serde_json::from_str::<Self>(&text) {
+            Ok(text) => match serde_json::from_str::<Self>(text.trim_start_matches('\u{FEFF}')) {
                 Ok(mut cfg) => {
                     if cfg.wallhaven_api_key.is_empty() && !cfg.wallhaven_api_key_enc.is_empty() {
                         if let Some(plain) =
@@ -493,16 +493,14 @@ impl AppConfig {
         self.favorites.iter().any(|f| f.eq_ignore_ascii_case(path))
     }
 
-    pub fn toggle_favorite(&mut self, path: &str, baseline: &mut AppConfig) -> bool {
-        let added = if let Some(idx) = self.favorites.iter().position(|f| f.eq_ignore_ascii_case(path)) {
+    pub fn toggle_favorite_in_memory(&mut self, path: &str) -> bool {
+        if let Some(idx) = self.favorites.iter().position(|f| f.eq_ignore_ascii_case(path)) {
             self.favorites.remove(idx);
             false
         } else {
             self.favorites.push(path.to_string());
             true
-        };
-        self.save_diff(baseline);
-        added
+        }
     }
 }
 
