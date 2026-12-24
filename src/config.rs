@@ -281,6 +281,62 @@ impl<'de> Deserialize<'de> for SourceMode {
     }
 }
 
+/// Shareable look & motion preset (never contains API keys or personal folder paths).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WallFlowPreset {
+    pub picker_style: PickerStyle,
+    pub card_edges: CardEdges,
+    pub backdrop_mode: BackdropMode,
+    pub dynamic_accent: bool,
+    pub subtle_card_polish: bool,
+    pub show_picker_hints: bool,
+    pub transition: TransitionKind,
+    pub duration_secs: f32,
+    pub origin: OriginKind,
+    pub reduce_motion: bool,
+    pub ui_sounds: bool,
+}
+
+impl Default for WallFlowPreset {
+    fn default() -> Self {
+        Self::from_config(&AppConfig::default())
+    }
+}
+
+impl WallFlowPreset {
+    pub fn from_config(cfg: &AppConfig) -> Self {
+        Self {
+            picker_style: cfg.picker_style,
+            card_edges: cfg.card_edges,
+            backdrop_mode: cfg.backdrop_mode,
+            dynamic_accent: cfg.dynamic_accent,
+            subtle_card_polish: cfg.subtle_card_polish,
+            show_picker_hints: cfg.show_picker_hints,
+            transition: cfg.transition,
+            duration_secs: cfg.duration_secs,
+            origin: cfg.origin,
+            reduce_motion: cfg.reduce_motion,
+            ui_sounds: cfg.ui_sounds,
+        }
+    }
+
+    pub fn apply_to(&self, cfg: &mut AppConfig) {
+        cfg.picker_style = self.picker_style;
+        cfg.card_edges = self.card_edges;
+        cfg.backdrop_mode = self.backdrop_mode;
+        cfg.background_blur = self.backdrop_mode == BackdropMode::Blurred;
+        cfg.dynamic_accent = self.dynamic_accent;
+        cfg.subtle_card_polish = self.subtle_card_polish;
+        cfg.show_picker_hints = self.show_picker_hints;
+        cfg.transition = self.transition;
+        cfg.duration_secs = self.duration_secs.clamp(0.25, 2.0);
+        cfg.origin = self.origin;
+        cfg.reduce_motion = self.reduce_motion;
+        cfg.ui_sounds = self.ui_sounds;
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SavedWindowsAccent {
@@ -324,8 +380,13 @@ pub struct AppConfig {
     pub subtle_card_polish: bool,
     /// Show bottom keyboard hint keycaps inside the picker (toggleable with `?`).
     pub show_picker_hints: bool,
+    /// Optional whisper-quiet procedural UI sounds (off by default, 0 cost when off).
+    pub ui_sounds: bool,
     /// Marks whether the 2-step first-run intro has been dismissed.
     pub intro_seen: bool,
+    /// Custom global hotkeys (e.g. "Alt+W", "Alt+Shift+W").
+    pub hotkey_picker: String,
+    pub hotkey_random: String,
     pub dim_opacity: f32,
 
     // Smart Automation
@@ -392,7 +453,10 @@ impl Default for AppConfig {
             dynamic_accent: true,
             subtle_card_polish: true,
             show_picker_hints: true,
+            ui_sounds: false,
             intro_seen: false,
+            hotkey_picker: "Alt+W".into(),
+            hotkey_random: "Alt+Shift+W".into(),
             dim_opacity: 0.28,
             auto_switch_minutes: 0,
             pause_when_fullscreen: true,
@@ -682,4 +746,50 @@ pub fn self_test_config_persistence() -> Result<(), String> {
         return Err("Legacy config lost preserved user fields".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preset_roundtrip_strips_secrets_and_paths() {
+        let src = AppConfig {
+            wallpaper_folder: "D:\\Private\\SecretWallpapers".into(),
+            wallhaven_api_key: "SUPER_SECRET_KEY_12345".into(),
+            wallhaven_api_key_enc: "dpapi:AAAA".into(),
+            picker_style: PickerStyle::Accordion,
+            transition: TransitionKind::Ripple,
+            card_edges: CardEdges::Framed,
+            backdrop_mode: BackdropMode::Blurred,
+            ui_sounds: true,
+            duration_secs: 0.4,
+            ..AppConfig::default()
+        };
+
+        let preset = WallFlowPreset::from_config(&src);
+        let json = serde_json::to_string_pretty(&preset).expect("serialize preset");
+        assert!(!json.contains("SUPER_SECRET_KEY_12345"), "preset leaked API key");
+        assert!(!json.contains("dpapi:"), "preset leaked encrypted API key");
+        assert!(!json.contains("SecretWallpapers"), "preset leaked local folder");
+
+        let parsed: WallFlowPreset = serde_json::from_str(&json).expect("deserialize preset");
+        assert_eq!(parsed, preset);
+
+        let mut dst = AppConfig {
+            wallpaper_folder: "C:\\User\\KeepThis".into(),
+            wallhaven_api_key: "KEEP_USER_KEY".into(),
+            ..AppConfig::default()
+        };
+        parsed.apply_to(&mut dst);
+
+        assert_eq!(dst.picker_style, PickerStyle::Accordion);
+        assert_eq!(dst.transition, TransitionKind::Ripple);
+        assert_eq!(dst.card_edges, CardEdges::Framed);
+        assert_eq!(dst.backdrop_mode, BackdropMode::Blurred);
+        assert!(dst.background_blur);
+        assert!(dst.ui_sounds);
+        assert_eq!(dst.wallpaper_folder, "C:\\User\\KeepThis");
+        assert_eq!(dst.wallhaven_api_key, "KEEP_USER_KEY");
+    }
 }

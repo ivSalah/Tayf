@@ -458,11 +458,13 @@ const _: () = {
     assert!(std::mem::offset_of!(TransitionCB, sub_rect_size_uv) == 88);
 };
 
-/// Drop guard: syncs the Windows accent (only if the user opted in) when a transition exits.
-struct AccentSyncOnExit([f32; 4]);
+/// Drop guard: publishes live Theme IPC (`theme_state.json` + `Local\WallFlow.WallpaperChanged`)
+/// and syncs Windows accent (only if opted in) when a transition exits.
+struct AccentSyncOnExit([f32; 4], PathBuf);
 
 impl Drop for AccentSyncOnExit {
     fn drop(&mut self) {
+        crate::win_util::emit_live_theme_ipc(&self.1, self.0);
         crate::win_util::sync_windows_accent_if_enabled(self.0);
     }
 }
@@ -624,8 +626,11 @@ fn run_expand_desktop_handoff_inner(
         }
         disk.last_wallpaper = new_path_str;
     });
-    // Accent sync (opt-in) runs when this handoff returns, after the animation has finished.
-    let _accent_sync = AccentSyncOnExit(crate::win_util::extract_vibrant_accent(&new_img));
+    // Theme IPC + opt-in Accent sync run when this handoff returns, after the animation finishes.
+    let _accent_sync = AccentSyncOnExit(
+        crate::win_util::extract_vibrant_accent(&new_img),
+        req.new_path.clone(),
+    );
 
     let Some((dev, ctx, factory)) = create_d3d11_device() else {
         let _ = queue_windows_wallpaper_commit(req.new_path, single_bounds);
@@ -1313,8 +1318,11 @@ pub fn run_transition_fast(
         }
         disk.last_wallpaper = new_path_str;
     });
-    // Accent sync (opt-in) runs when this transition returns, after the animation has finished.
-    let _accent_sync = AccentSyncOnExit(crate::win_util::extract_vibrant_accent(&new_img));
+    // Theme IPC + opt-in Accent sync run when this transition returns, after the animation finishes.
+    let _accent_sync = AccentSyncOnExit(
+        crate::win_util::extract_vibrant_accent(&new_img),
+        new_path.to_path_buf(),
+    );
 
     let mut rng = rand::thread_rng();
     let resolved = if cfg.transition == TransitionKind::Random {

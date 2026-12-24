@@ -1,6 +1,8 @@
 use crate::brand_icon::generate_brand_icon_rgba;
-use crate::config::{AppConfig, BackdropMode, CardEdges, OriginKind, PickerStyle, TransitionKind};
-use crate::daemon::spawn_self;
+use crate::config::{
+    AppConfig, BackdropMode, CardEdges, OriginKind, PickerStyle, TransitionKind, WallFlowPreset,
+};
+use crate::daemon::{notify_daemon_reload_hotkeys, spawn_self};
 use crate::motion::ease_out_cubic;
 use crate::wallhaven::search_wallhaven;
 use crate::win_util::{enum_monitors, is_startup_enabled, set_startup_enabled};
@@ -1553,6 +1555,21 @@ impl SettingsApp {
                     self.cfg.reduce_motion = red_m;
                     dirty = true;
                 }
+                let mut sounds = self.cfg.ui_sounds;
+                if self.toggle_row(
+                    ui,
+                    "Quiet interface sounds",
+                    "Subtle tactile tick on scroll and soft chime on apply (off by default, 0 idle cost).",
+                    &mut sounds,
+                    dt,
+                    needs_repaint,
+                ) {
+                    self.cfg.ui_sounds = sounds;
+                    dirty = true;
+                    if sounds {
+                        crate::win_util::play_ui_sound(true, crate::win_util::UiSound::Tick);
+                    }
+                }
                 let mut st_on = self.startup;
                 if self.toggle_row(
                     ui,
@@ -1772,24 +1789,100 @@ impl SettingsApp {
             });
         }
 
-        if settings_card_matches(query, "cache thumbnail clear config json files") {
+        if settings_card_matches(query, "hotkeys shortcuts global keybind alt w random picker") {
             Self::show_card(ui, |ui| {
                 Self::card_header(
                     ui,
-                    "Cache and files",
-                    "Reset cached thumbnails or inspect your JSON configuration.",
+                    "Global hotkeys",
+                    "Format examples: Alt+W, Ctrl+Alt+W, Alt+Shift+Space, Ctrl+F9.",
                 );
+                let picker_valid = crate::win_util::parse_hotkey_spec(&self.cfg.hotkey_picker).is_some();
+                let random_valid = crate::win_util::parse_hotkey_spec(&self.cfg.hotkey_random).is_some();
+                let mut hk_changed = false;
                 ui.horizontal(|ui| {
-                    if Self::action_button(ui, "Clear thumbnail cache", 184.0).clicked() {
+                    ui.add_sized([124.0, BTN_MIN_H], egui::Label::new("Open picker"));
+                    if Self::text_field(ui, &mut self.cfg.hotkey_picker, "Alt+W", 200.0).changed() {
+                        dirty = true;
+                        hk_changed = true;
+                    }
+                    ui.label(
+                        egui::RichText::new(if picker_valid { "Valid" } else { "Invalid" })
+                            .size(12.0)
+                            .color(if picker_valid { COL_OK } else { COL_ERR }),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.add_sized([124.0, BTN_MIN_H], egui::Label::new("Random wallpaper"));
+                    if Self::text_field(ui, &mut self.cfg.hotkey_random, "Alt+Shift+W", 200.0).changed() {
+                        dirty = true;
+                        hk_changed = true;
+                    }
+                    ui.label(
+                        egui::RichText::new(if random_valid { "Valid" } else { "Invalid" })
+                            .size(12.0)
+                            .color(if random_valid { COL_OK } else { COL_ERR }),
+                    );
+                });
+                if hk_changed && picker_valid && random_valid {
+                    self.cfg.save_diff(&mut self.baseline_cfg);
+                    notify_daemon_reload_hotkeys();
+                }
+            });
+        }
+
+        if settings_card_matches(query, "cache thumbnail clear config json files preset export import intro") {
+            Self::show_card(ui, |ui| {
+                Self::card_header(
+                    ui,
+                    "Presets, cache & files",
+                    "Share your visual setup safely (API keys and folder paths are never exported).",
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if Self::action_button(ui, "Export preset", 136.0).clicked() {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .set_file_name("wallflow-preset.json")
+                            .add_filter("JSON Preset", &["json"])
+                            .save_file()
+                        {
+                            let preset = WallFlowPreset::from_config(&self.cfg);
+                            if let Ok(text) = serde_json::to_string_pretty(&preset) {
+                                if fs::write(&p, text).is_ok() {
+                                    self.cache_status = "Preset exported cleanly (no secrets included).".into();
+                                }
+                            }
+                        }
+                    }
+                    if Self::action_button(ui, "Import preset", 136.0).clicked() {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter("JSON Preset", &["json"])
+                            .pick_file()
+                        {
+                            if let Ok(text) = fs::read_to_string(&p) {
+                                if let Ok(preset) = serde_json::from_str::<WallFlowPreset>(&text) {
+                                    preset.apply_to(&mut self.cfg);
+                                    dirty = true;
+                                    self.cache_status = "Preset imported and applied.".into();
+                                } else {
+                                    self.cache_status = "Could not parse preset file.".into();
+                                }
+                            }
+                        }
+                    }
+                    if Self::action_button(ui, "Clear thumbnail cache", 174.0).clicked() {
                         let dir = AppConfig::cache_dir().join("ThumbCache");
                         let _ = fs::remove_dir_all(&dir);
                         self.cache_status = "Thumbnail cache cleared.".into();
                     }
-                    if Self::action_button(ui, "Open config.json", 154.0).clicked() {
+                    if Self::action_button(ui, "Open config.json", 146.0).clicked() {
                         self.cfg.save_diff(&mut self.baseline_cfg);
                         let _ = Command::new("cmd")
                             .args(["/C", "start", "", &AppConfig::config_path().to_string_lossy()])
                             .spawn();
+                    }
+                    if Self::action_button(ui, "Replay intro", 124.0).clicked() {
+                        self.cfg.intro_seen = false;
+                        dirty = true;
+                        self.cache_status = "Welcome intro will appear next time you open the picker.".into();
                     }
                 });
                 if !self.cache_status.is_empty() {

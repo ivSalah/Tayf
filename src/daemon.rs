@@ -44,6 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_IPC_OPEN: u32 = WM_APP + 2;
+const WM_RELOAD_HOTKEYS: u32 = WM_APP + 3;
 
 const PBT_APMSUSPEND: usize = 0x0004;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
@@ -140,6 +141,18 @@ pub fn open_or_focus_settings() {
         }
     }
     spawn_self("--settings");
+}
+
+/// Tells the running tray daemon to immediately re-register custom global hotkeys from config.json.
+pub fn notify_daemon_reload_hotkeys() {
+    unsafe {
+        let cls = to_wide_null("WallFlowRustDaemonHost");
+        if let Ok(hwnd) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) {
+            if !hwnd.0.is_null() {
+                let _ = PostMessageW(hwnd, WM_RELOAD_HOTKEYS, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
 }
 
 /// Isolated GPU Helper Process (`--gpu-helper`):
@@ -257,14 +270,11 @@ unsafe fn add_tray_icon(hwnd: HWND, hicon: HICON) {
 unsafe fn register_global_hotkeys(hwnd: HWND) {
     let _ = UnregisterHotKey(hwnd, HK_PICKER);
     let _ = UnregisterHotKey(hwnd, HK_RANDOM);
-    if RegisterHotKey(
-        hwnd,
-        HK_PICKER,
-        HOT_KEY_MODIFIERS(MOD_ALT.0 | MOD_NOREPEAT.0),
-        b'W' as u32,
-    )
-    .is_err()
-    {
+    let cfg = AppConfig::load();
+
+    let (p_mods, p_vk) = crate::win_util::parse_hotkey_spec(&cfg.hotkey_picker)
+        .unwrap_or((MOD_ALT.0, b'W' as u32));
+    if RegisterHotKey(hwnd, HK_PICKER, HOT_KEY_MODIFIERS(p_mods | MOD_NOREPEAT.0), p_vk).is_err() {
         let _ = RegisterHotKey(
             hwnd,
             HK_PICKER,
@@ -272,14 +282,10 @@ unsafe fn register_global_hotkeys(hwnd: HWND) {
             b'W' as u32,
         );
     }
-    if RegisterHotKey(
-        hwnd,
-        HK_RANDOM,
-        HOT_KEY_MODIFIERS(MOD_ALT.0 | MOD_SHIFT.0 | MOD_NOREPEAT.0),
-        b'W' as u32,
-    )
-    .is_err()
-    {
+
+    let (r_mods, r_vk) = crate::win_util::parse_hotkey_spec(&cfg.hotkey_random)
+        .unwrap_or((MOD_ALT.0 | MOD_SHIFT.0, b'W' as u32));
+    if RegisterHotKey(hwnd, HK_RANDOM, HOT_KEY_MODIFIERS(r_mods | MOD_NOREPEAT.0), r_vk).is_err() {
         let _ = RegisterHotKey(
             hwnd,
             HK_RANDOM,
@@ -491,6 +497,10 @@ unsafe extern "system" fn daemon_wndproc(
             } else if ev == WM_RBUTTONUP {
                 show_tray_menu(hwnd);
             }
+            return LRESULT(0);
+        }
+        WM_RELOAD_HOTKEYS => {
+            register_global_hotkeys(hwnd);
             return LRESULT(0);
         }
         WM_COMMAND => {

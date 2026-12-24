@@ -1635,3 +1635,230 @@ pub fn verify_accent_roundtrip_live() -> Result<String, String> {
         argb & 0x00FF_FFFF
     ))
 }
+
+// ---- Procedural Whisper-Quiet UI Micro-Sounds (OFF by default, zero crates, 0 cost when off) ----
+
+#[derive(Clone, Copy)]
+pub enum UiSound {
+    Tick,
+    Apply,
+}
+
+pub fn build_wav_pcm16(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
+    let data_bytes = (samples.len() * 2) as u32;
+    let riff_size = 36 + data_bytes;
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // Mono
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for &s in samples {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
+fn synth_ui_sound(kind: UiSound) -> Vec<u8> {
+    let sr = 22_050u32;
+    let samples: Vec<i16> = match kind {
+        UiSound::Tick => {
+            // 14 ms soft damped tactile glass tick
+            let n = (sr as f32 * 0.014) as usize;
+            (0..n)
+                .map(|i| {
+                    let t = i as f32 / sr as f32;
+                    let env = (-t * 280.0).exp() * (t / 0.0012).min(1.0);
+                    let sig = (t * std::f32::consts::TAU * 1160.0).sin() * 0.72
+                        + (t * std::f32::consts::TAU * 2320.0).sin() * 0.28;
+                    (sig * env * 3600.0).clamp(-32767.0, 32767.0) as i16
+                })
+                .collect()
+        }
+        UiSound::Apply => {
+            // 58 ms gentle harmonic air chime
+            let n = (sr as f32 * 0.058) as usize;
+            (0..n)
+                .map(|i| {
+                    let t = i as f32 / sr as f32;
+                    let env = (-t * 68.0).exp() * (t / 0.004).min(1.0);
+                    let sig = (t * std::f32::consts::TAU * 523.25).sin() * 0.62
+                        + (t * std::f32::consts::TAU * 783.99).sin() * 0.38;
+                    (sig * env * 4200.0).clamp(-32767.0, 32767.0) as i16
+                })
+                .collect()
+        }
+    };
+    build_wav_pcm16(sr, &samples)
+}
+
+/// Plays a whisper-quiet procedural sound asynchronously via `winmm.dll` (no-op when disabled).
+pub fn play_ui_sound(enabled: bool, kind: UiSound) {
+    if !enabled {
+        return;
+    }
+    use std::sync::OnceLock;
+    type PlaySoundWFn = unsafe extern "system" fn(*const u8, isize, u32) -> i32;
+    static PLAY_FN: OnceLock<Option<PlaySoundWFn>> = OnceLock::new();
+    static WAV_TICK: OnceLock<Vec<u8>> = OnceLock::new();
+    static WAV_APPLY: OnceLock<Vec<u8>> = OnceLock::new();
+
+    let Some(play_fn) = *PLAY_FN.get_or_init(|| unsafe {
+        let dll = to_wide_null("winmm.dll");
+        let hmod = LoadLibraryW(PCWSTR(dll.as_ptr())).ok()?;
+        let p = GetProcAddress(hmod, PCSTR(c"PlaySoundW".as_ptr() as *const u8))?;
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, PlaySoundWFn>(p))
+    }) else {
+        return;
+    };
+
+    let buf = match kind {
+        UiSound::Tick => WAV_TICK.get_or_init(|| synth_ui_sound(UiSound::Tick)),
+        UiSound::Apply => WAV_APPLY.get_or_init(|| synth_ui_sound(UiSound::Apply)),
+    };
+    // SND_ASYNC (0x1) | SND_NODEFAULT (0x2) | SND_MEMORY (0x4)
+    unsafe {
+        let _ = play_fn(buf.as_ptr(), 0, 0x0001 | 0x0002 | 0x0004);
+    }
+}
+
+// ---- Live Desktop Theme IPC (`theme_state.json` + `Local\WallFlow.WallpaperChanged`) ----
+
+pub fn format_theme_palette_hex(accent: [f32; 4]) -> (String, [String; 5]) {
+    let (_, _, _, pal) = accent_registry_values(accent);
+    let hex_at = |i: usize| format!("#{:02X}{:02X}{:02X}", pal[i * 4], pal[i * 4 + 1], pal[i * 4 + 2]);
+    let main_hex = hex_at(3);
+    let palette = [hex_at(1), hex_at(3), hex_at(4), hex_at(6), hex_at(7)];
+    (main_hex, palette)
+}
+
+/// Atomically publishes the latest applied wallpaper + 5-color palette to `%LOCALAPPDATA%\WallFlow\theme_state.json`
+/// and signals `Local\WallFlow.WallpaperChanged` so external widgets/terminals can re-theme in real time.
+pub fn emit_live_theme_ipc(wallpaper_path: &Path, accent: [f32; 4]) {
+    use windows::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
+    let (accent_hex, palette_hex) = format_theme_palette_hex(accent);
+    let unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let payload = serde_json::json!({
+        "wallpaper_path": wallpaper_path.to_string_lossy(),
+        "accent_hex": accent_hex,
+        "palette_hex": palette_hex,
+        "applied_unix_ms": unix_ms,
+    });
+    let dir = AppConfig::cache_dir();
+    let _ = fs::create_dir_all(&dir);
+    let target = dir.join("theme_state.json");
+    let tmp = dir.join(format!("theme_state.{}.tmp", unique_tmp_suffix()));
+    if let Ok(text) = serde_json::to_string_pretty(&payload) {
+        if fs::write(&tmp, text).is_ok() {
+            let _ = fs::rename(&tmp, &target);
+        }
+    }
+    let ev_name = to_wide_null("Local\\WallFlow.WallpaperChanged");
+    unsafe {
+        if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(ev_name.as_ptr())) {
+            let _ = SetEvent(ev);
+            let _ = windows::Win32::Foundation::CloseHandle(ev);
+        }
+    }
+}
+
+// ---- Custom Global Hotkey Parser (e.g. "Alt+W", "Ctrl+Shift+Space", "Alt+F9") ----
+
+/// Parses a human-readable hotkey string into `(win32_mod_flags, vk_code)`.
+/// Mod flags match Win32 `MOD_ALT=1, MOD_CONTROL=2, MOD_SHIFT=4, MOD_WIN=8`.
+pub fn parse_hotkey_spec(spec: &str) -> Option<(u32, u32)> {
+    let mut mods = 0u32;
+    let mut vk: Option<u32> = None;
+    for raw in spec.split('+') {
+        let tok = raw.trim().to_ascii_uppercase();
+        if tok.is_empty() {
+            continue;
+        }
+        match tok.as_str() {
+            "ALT" => mods |= 0x0001,
+            "CTRL" | "CONTROL" => mods |= 0x0002,
+            "SHIFT" => mods |= 0x0004,
+            "WIN" | "SUPER" | "META" => mods |= 0x0008,
+            "SPACE" => vk = Some(0x20),
+            "LEFT" => vk = Some(0x25),
+            "UP" => vk = Some(0x26),
+            "RIGHT" => vk = Some(0x27),
+            "DOWN" => vk = Some(0x28),
+            s if s.len() == 1 => {
+                let b = s.as_bytes()[0];
+                if b.is_ascii_uppercase() || b.is_ascii_digit() {
+                    vk = Some(b as u32);
+                } else {
+                    return None;
+                }
+            }
+            s if s.starts_with('F') => {
+                let n: u32 = s[1..].parse().ok()?;
+                if (1..=12).contains(&n) {
+                    vk = Some(0x70 + (n - 1));
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    let key = vk?;
+    if mods == 0 {
+        return None;
+    }
+    Some((mods, key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotkey_parser_accepts_valid_and_rejects_unmodified() {
+        assert_eq!(parse_hotkey_spec("Alt+W"), Some((0x0001, b'W' as u32)));
+        assert_eq!(
+            parse_hotkey_spec("Ctrl+Shift+Space"),
+            Some((0x0002 | 0x0004, 0x20))
+        );
+        assert_eq!(parse_hotkey_spec("Alt+F9"), Some((0x0001, 0x78)));
+        assert_eq!(parse_hotkey_spec("Win+Alt+Right"), Some((0x0008 | 0x0001, 0x27)));
+        assert_eq!(parse_hotkey_spec("W"), None);
+        assert_eq!(parse_hotkey_spec("Alt+F13"), None);
+        assert_eq!(parse_hotkey_spec(""), None);
+    }
+
+    #[test]
+    fn wav_builder_emits_valid_pcm16_header() {
+        let samples = [0i16, 1200, -1200, 300];
+        let wav = build_wav_pcm16(22_050, &samples);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[36..40], b"data");
+        assert_eq!(wav.len(), 44 + samples.len() * 2);
+    }
+
+    #[test]
+    fn theme_palette_hex_formats_five_rrggbb_entries() {
+        let (main_hex, pal) = format_theme_palette_hex([0.478, 0.635, 0.969, 1.0]);
+        assert_eq!(main_hex.len(), 7);
+        assert!(main_hex.starts_with('#'));
+        assert_eq!(pal.len(), 5);
+        for c in &pal {
+            assert_eq!(c.len(), 7);
+            assert!(c.starts_with('#'));
+            assert!(c[1..].chars().all(|ch| ch.is_ascii_hexdigit()));
+        }
+    }
+}

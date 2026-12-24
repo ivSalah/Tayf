@@ -20,8 +20,8 @@ use crate::win_util::{
     blur_wallpaper_for_backdrop, current_memory_mb, decode_image_bytes_wic, decode_image_file_wic,
     enum_monitors, extract_vibrant_accent, get_desktop_wallpaper_position,
     get_wallpaper_for_monitor, init_dpi_and_com, list_local_wallpapers, monitor_at_cursor,
-    to_wide_null, window_dpi_scale, ComGuard, DesktopWallpaperPosition, MonitorRect, RgbaImage,
-    WicDecoderSession, DEFAULT_ACCENT,
+    play_ui_sound, to_wide_null, window_dpi_scale, ComGuard, DesktopWallpaperPosition, MonitorRect,
+    RgbaImage, UiSound, WicDecoderSession, DEFAULT_ACCENT,
 };
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -1769,6 +1769,7 @@ fn run_picker_loop(
         let mut last_predecoded_path = PathBuf::new();
         let mut focus_changed_at = Instant::now();
         let mut last_focus_idx: Option<usize> = None;
+        let mut last_tick_sound_at = Instant::now() - Duration::from_secs(1);
 
         let mut drawn_slots: Vec<DrawnSlot> = Vec::with_capacity(POOL_SIZE);
         let mut state_btn_hit: Option<(D2D_RECT_F, StateAction)> = None;
@@ -2383,6 +2384,13 @@ fn run_picker_loop(
                 let ci = wrap_mod(scroll_spring.target.round() as i32, filtered_indices.len());
                 let cur_item_idx = filtered_indices[ci];
                 if last_focus_idx != Some(cur_item_idx) {
+                    if last_focus_idx.is_some()
+                        && cfg.ui_sounds
+                        && last_tick_sound_at.elapsed() >= Duration::from_millis(48)
+                    {
+                        play_ui_sound(true, UiSound::Tick);
+                        last_tick_sound_at = Instant::now();
+                    }
                     last_focus_idx = Some(cur_item_idx);
                     focus_changed_at = Instant::now();
                 } else if focus_changed_at.elapsed() >= Duration::from_millis(35) {
@@ -3259,6 +3267,7 @@ fn run_picker_loop(
             }
 
             if let Some((apply_path, clicked_item_idx, mon_override)) = trigger_apply_local {
+                play_ui_sound(cfg.ui_sounds, UiSound::Apply);
                 let effective_target = mon_override.unwrap_or(cfg.target_monitor);
                 // EVERY transition (Expand, Ripple, Circle, Wave, Diagonal, Zoom, Burn, Random)
                 // launches directly from the selected card's exact rect/tilt when active monitor is targeted!
