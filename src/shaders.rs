@@ -405,16 +405,20 @@ float4 PSMain(VSOut inp) : SV_Target
         return float4(col * a, a);
     }
 
-    // Pass 2: Pre-blurred cached wallpaper backdrop dimmed with #0B0C0F veil
+    // Pass 2: Cached wallpaper backdrop — blurred+dimmed when BackdropDim > 0, or sharp & undimmed when BackdropDim == 0
     if (PassMode >= 1.5)
     {
         float2 rawUv = screenPx / ViewportSize;
         float2 texUv = (rawUv - 0.5) * UvScale + 0.5;
         float3 texCol = cardTex.Sample(linSampler, saturate(texUv)).rgb;
-        float2 nuv = rawUv - 0.5;
-        float vig = saturate(BackdropDim + dot(nuv, nuv) * 0.42);
-        float3 baseBg = float3(0.043, 0.047, 0.059);
-        float3 col = lerp(texCol, baseBg, vig);
+        float3 col = texCol;
+        if (BackdropDim > 0.001)
+        {
+            float2 nuv = rawUv - 0.5;
+            float vig = saturate(BackdropDim + dot(nuv, nuv) * 0.40);
+            float3 baseBg = float3(0.043, 0.047, 0.059);
+            col = lerp(texCol, baseBg, vig);
+        }
         float a = saturate(Opacity);
         if (a <= 0.001) discard;
         return float4(col * a, a);

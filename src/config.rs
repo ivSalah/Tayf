@@ -172,6 +172,37 @@ impl PickerStyle {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum CardEdges {
+    Clean,
+    Framed,
+}
+
+impl<'de> Deserialize<'de> for CardEdges {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let val = serde_json::Value::deserialize(deserializer)?;
+        Ok(match val.as_str() {
+            Some("Clean") => Self::Clean,
+            Some("Framed") => Self::Framed,
+            _ => Self::Clean,
+        })
+    }
+}
+
+impl CardEdges {
+    pub const ALL: &'static [CardEdges] = &[Self::Clean, Self::Framed];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Clean => "Clean",
+            Self::Framed => "Framed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum SourceMode {
     Local,
     Wallhaven,
@@ -213,6 +244,7 @@ pub struct AppConfig {
 
     // Picker
     pub picker_style: PickerStyle,
+    pub card_edges: CardEdges,
     pub background_blur: bool,
     pub dynamic_accent: bool,
     pub dim_opacity: f32,
@@ -257,6 +289,7 @@ impl Default for AppConfig {
             origin: OriginKind::Cursor,
             target_monitor: -1,
             picker_style: PickerStyle::Coverflow,
+            card_edges: CardEdges::Clean,
             background_blur: true,
             dynamic_accent: true,
             dim_opacity: 0.56,

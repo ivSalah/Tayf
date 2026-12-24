@@ -1,4 +1,4 @@
-use crate::config::{AppConfig, OriginKind, PickerStyle, TransitionKind};
+use crate::config::{AppConfig, CardEdges, OriginKind, PickerStyle, TransitionKind};
 use crate::daemon::spawn_self;
 use crate::wallhaven::search_wallhaven;
 use crate::win_util::{enum_monitors, is_startup_enabled, set_startup_enabled};
@@ -624,7 +624,7 @@ impl SettingsApp {
             "Picker appearance, startup behavior, automation, and cache.",
         );
 
-        // Picker style & backdrop
+        // Picker style, card edges & backdrop
         Self::card_frame().show(ui, |ui| {
             Self::card_label(ui, "Picker layout");
             ui.horizontal(|ui| {
@@ -636,10 +636,20 @@ impl SettingsApp {
                 }
             });
             ui.add_space(6.0);
+            Self::card_label(ui, "Card edges");
+            ui.horizontal(|ui| {
+                for &edge in CardEdges::ALL {
+                    if Self::choice_chip(ui, self.cfg.card_edges == edge, edge.name()).clicked() {
+                        self.cfg.card_edges = edge;
+                        dirty = true;
+                    }
+                }
+            });
+            ui.add_space(6.0);
             if ui
                 .checkbox(
                     &mut self.cfg.background_blur,
-                    "Background blur (blurred current wallpaper behind picker)",
+                    "Background blur (press B in picker to toggle)",
                 )
                 .changed()
             {
@@ -648,7 +658,7 @@ impl SettingsApp {
             if ui
                 .checkbox(
                     &mut self.cfg.dynamic_accent,
-                    "Match selected card border to wallpaper color",
+                    "Match selected card border to wallpaper color (Framed mode)",
                 )
                 .changed()
             {

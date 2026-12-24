@@ -1,4 +1,4 @@
-use crate::config::{AppConfig, PickerStyle, SourceMode};
+use crate::config::{AppConfig, CardEdges, PickerStyle, SourceMode};
 use crate::daemon::open_or_focus_settings;
 use crate::shaders::get_shader_bytecodes;
 use crate::transition::{
@@ -621,38 +621,52 @@ fn run_picker_loop(
         .unwrap_or(1920)
         .clamp(1280, 3840);
 
-    // Pre-decode current monitor wallpaper(s) in background AND generate the cached blurred
-    // backdrop image ONCE from the active monitor's current wallpaper (zero per-frame blur cost).
+    // Pre-decode current monitor wallpaper(s) in background AND prepare both sharp and cached
+    // blurred backdrop images ONCE from the active monitor's wallpaper so pressing B toggles
+    // instantaneously with zero per-frame blur cost.
     let predecoded_old_slot: Arc<Mutex<Option<PredecodedOldMonitors>>> = Arc::new(Mutex::new(None));
-    let (blur_tx, blur_rx) = mpsc::channel::<RgbaImage>();
+    let (backdrop_tx, backdrop_rx) = mpsc::channel::<(RgbaImage, RgbaImage)>();
     {
         let slot = predecoded_old_slot.clone();
         let mon_rects: Vec<RECT> = all_monitors.iter().map(|m| m.bounds).collect();
         let active_bounds = mon.bounds;
-        let want_blur = cfg.background_blur;
         std::thread::spawn(move || {
             init_dpi_and_com();
             let mut decoded = Vec::with_capacity(mon_rects.len());
-            let mut sent_blur = false;
+            let mut sent_backdrop = false;
             for r in mon_rects {
                 if let Some(p) = get_wallpaper_for_monitor(r) {
                     if let Some(img) = decode_image_file_wic(&p, max_mon_w) {
-                        if want_blur
-                            && !sent_blur
+                        if !sent_backdrop
                             && r.left == active_bounds.left
                             && r.top == active_bounds.top
                         {
                             let blurred = blur_wallpaper_for_backdrop(&img);
-                            let _ = blur_tx.send(blurred);
-                            sent_blur = true;
+                            let sharp = RgbaImage {
+                                width: img.width,
+                                height: img.height,
+                                orig_width: img.orig_width,
+                                orig_height: img.orig_height,
+                                pixels: img.pixels.clone(),
+                            };
+                            let _ = backdrop_tx.send((sharp, blurred));
+                            sent_backdrop = true;
                         }
                         decoded.push((r, img));
                     }
                 }
             }
-            if want_blur && !sent_blur {
+            if !sent_backdrop {
                 if let Some((_, first_img)) = decoded.first() {
-                    let _ = blur_tx.send(blur_wallpaper_for_backdrop(first_img));
+                    let blurred = blur_wallpaper_for_backdrop(first_img);
+                    let sharp = RgbaImage {
+                        width: first_img.width,
+                        height: first_img.height,
+                        orig_width: first_img.orig_width,
+                        orig_height: first_img.orig_height,
+                        pixels: first_img.pixels.clone(),
+                    };
+                    let _ = backdrop_tx.send((sharp, blurred));
                 }
             }
             if let Ok(mut guard) = slot.lock() {
@@ -1024,6 +1038,7 @@ fn run_picker_loop(
         let mut active_gen = start_source_load(cfg, None, &source_gen, &src_tx);
         let mut load_state = LoadState::Loading;
 
+        let mut sharp_backdrop: Option<(ID3D11ShaderResourceView, u32, u32)> = None;
         let mut blurred_backdrop: Option<(ID3D11ShaderResourceView, u32, u32)> = None;
 
         let mut all_items: Vec<PickerItem> = Vec::new();
@@ -1263,9 +1278,12 @@ fn run_picker_loop(
                 last_clock_poll = Instant::now();
             }
 
-            // Upload cached blurred wallpaper backdrop once when ready (zero per-frame blur cost).
-            if cfg.background_blur && blurred_backdrop.is_none() {
-                if let Ok(blurred_img) = blur_rx.try_recv() {
+            // Upload sharp + cached blurred wallpaper backdrops once when ready (zero per-frame blur cost).
+            if blurred_backdrop.is_none() {
+                if let Ok((sharp_img, blurred_img)) = backdrop_rx.try_recv() {
+                    if let Some(srv) = create_texture_srv(&dev, &sharp_img) {
+                        sharp_backdrop = Some((srv, sharp_img.width, sharp_img.height));
+                    }
                     if let Some(srv) = create_texture_srv(&dev, &blurred_img) {
                         blurred_backdrop = Some((srv, blurred_img.width, blurred_img.height));
                     }
@@ -1910,6 +1928,16 @@ fn run_picker_loop(
                                     );
                                 }
                             }
+                            0x42 => {
+                                cfg.background_blur = !cfg.background_blur;
+                                cfg.save_diff(baseline_cfg);
+                                toast_text = if cfg.background_blur {
+                                    "Background blur · On".into()
+                                } else {
+                                    "Background blur · Off".into()
+                                };
+                                toast_until = Instant::now() + Duration::from_millis(1200);
+                            }
                             0x43 => {
                                 request_close(
                                     PendingClose::OpenSettings,
@@ -2026,6 +2054,7 @@ fn run_picker_loop(
 
                     let cur_pose = compute_style_pose(
                         cfg.picker_style,
+                        cfg.card_edges,
                         offset,
                         cx,
                         cy,
@@ -2037,6 +2066,7 @@ fn run_picker_loop(
                     let mut pose = if morph_t < 0.999 && prev_style != cfg.picker_style {
                         let old_pose = compute_style_pose(
                             prev_style,
+                            cfg.card_edges,
                             offset,
                             cx,
                             cy,
@@ -2089,9 +2119,60 @@ fn run_picker_loop(
             ctx.VSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
             ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
 
-            // Backdrop Pass: cached blurred current wallpaper (when enabled) OR quiet dimmed desktop (#0B0C0F).
-            if let Some((ref blur_srv, bw, bh)) = blurred_backdrop.as_ref().filter(|_| cfg.background_blur) {
-                let uv_sc = uv_scale_uniform_to_fill(w, h, *bw, *bh);
+            // Backdrop Pass:
+            // - Blur ON: cached pre-blurred wallpaper dimmed subtly (#0B0C0F veil).
+            // - Blur OFF: sharp, undimmed current wallpaper (no dim veil).
+            if cfg.background_blur {
+                if let Some((ref blur_srv, bw, bh)) = blurred_backdrop {
+                    let uv_sc = uv_scale_uniform_to_fill(w, h, bw, bh);
+                    let bg_cb = CardCB {
+                        viewport_size: [wf, hf],
+                        center_px: [cx, cy],
+                        half_size_px: [wf * 0.5, hf * 0.5],
+                        uv_scale: uv_sc,
+                        rotation_rad: 0.0,
+                        skew_x: 0.0,
+                        tilt_y: 0.0,
+                        corner_rad_px: 0.0,
+                        opacity: open_ease,
+                        border_px: 0.0,
+                        depth_dim: 1.0,
+                        shadow_strength: 0.0,
+                        border_color: [0.0; 4],
+                        pass_mode: 2.0,
+                        backdrop_dim: 0.46,
+                        pad0: 0.0,
+                        pad1: 0.0,
+                    };
+                    ctx.UpdateSubresource(&cb, 0, None, &bg_cb as *const _ as *const _, 0, 0);
+                    ctx.PSSetShaderResources(0, Some(&[Some(blur_srv.clone())]));
+                    ctx.Draw(4, 0);
+                } else {
+                    let bg_cb = CardCB {
+                        viewport_size: [wf, hf],
+                        center_px: [cx, cy],
+                        half_size_px: [wf * 0.5, hf * 0.5],
+                        uv_scale: [1.0, 1.0],
+                        rotation_rad: 0.0,
+                        skew_x: 0.0,
+                        tilt_y: 0.0,
+                        corner_rad_px: 0.0,
+                        opacity: 0.46 * open_ease,
+                        border_px: 0.0,
+                        depth_dim: 1.0,
+                        shadow_strength: 0.0,
+                        border_color: [0.0; 4],
+                        pass_mode: 1.0,
+                        backdrop_dim: 0.0,
+                        pad0: 0.0,
+                        pad1: 0.0,
+                    };
+                    ctx.UpdateSubresource(&cb, 0, None, &bg_cb as *const _ as *const _, 0, 0);
+                    ctx.PSSetShaderResources(0, Some(&[Some(dummy_srv.clone())]));
+                    ctx.Draw(4, 0);
+                }
+            } else if let Some((ref sharp_srv, sw, sh)) = sharp_backdrop {
+                let uv_sc = uv_scale_uniform_to_fill(w, h, sw, sh);
                 let bg_cb = CardCB {
                     viewport_size: [wf, hf],
                     center_px: [cx, cy],
@@ -2107,39 +2188,17 @@ fn run_picker_loop(
                     shadow_strength: 0.0,
                     border_color: [0.0; 4],
                     pass_mode: 2.0,
-                    backdrop_dim: 0.52,
-                    pad0: 0.0,
-                    pad1: 0.0,
-                };
-                ctx.UpdateSubresource(&cb, 0, None, &bg_cb as *const _ as *const _, 0, 0);
-                ctx.PSSetShaderResources(0, Some(&[Some(blur_srv.clone())]));
-                ctx.Draw(4, 0);
-            } else {
-                let bg_cb = CardCB {
-                    viewport_size: [wf, hf],
-                    center_px: [cx, cy],
-                    half_size_px: [wf * 0.5, hf * 0.5],
-                    uv_scale: [1.0, 1.0],
-                    rotation_rad: 0.0,
-                    skew_x: 0.0,
-                    tilt_y: 0.0,
-                    corner_rad_px: 0.0,
-                    opacity: 0.58 * open_ease,
-                    border_px: 0.0,
-                    depth_dim: 1.0,
-                    shadow_strength: 0.0,
-                    border_color: [0.0; 4],
-                    pass_mode: 1.0,
                     backdrop_dim: 0.0,
                     pad0: 0.0,
                     pad1: 0.0,
                 };
                 ctx.UpdateSubresource(&cb, 0, None, &bg_cb as *const _ as *const _, 0, 0);
-                ctx.PSSetShaderResources(0, Some(&[Some(dummy_srv.clone())]));
+                ctx.PSSetShaderResources(0, Some(&[Some(sharp_srv.clone())]));
                 ctx.Draw(4, 0);
             }
 
-            // Card Pass: center-cropped (UniformToFill, never stretched), subtle dynamic accent on hero border only.
+            // Card Pass: center-cropped (UniformToFill, never stretched).
+            let is_clean_edges = cfg.card_edges == CardEdges::Clean;
             for ds in &drawn_slots {
                 let it = &all_items[ds.item_idx];
                 let p = ds.pose;
@@ -2159,10 +2218,20 @@ fn run_picker_loop(
                     (placeholder_srv.clone(), [1.0, 1.0])
                 };
 
-                let border_col = if p.is_hero {
+                let border_col = if p.border_px <= 0.05 {
+                    [0.0; 4]
+                } else if p.is_hero {
                     [cur_accent[0], cur_accent[1], cur_accent[2], 0.78]
                 } else {
                     [RGB_BORDER.0, RGB_BORDER.1, RGB_BORDER.2, 0.45]
+                };
+
+                let shadow_strength = if is_clean_edges {
+                    if p.is_hero { 0.18 } else { 0.09 }
+                } else if p.is_hero {
+                    0.38
+                } else {
+                    0.22
                 };
 
                 let card_cb = CardCB {
@@ -2177,7 +2246,7 @@ fn run_picker_loop(
                     opacity: p.opacity * open_ease,
                     border_px: p.border_px,
                     depth_dim: p.depth_dim,
-                    shadow_strength: if p.is_hero { 0.40 } else { 0.22 },
+                    shadow_strength,
                     border_color: border_col,
                     pass_mode: 0.0,
                     backdrop_dim: 0.0,
@@ -2550,6 +2619,7 @@ fn run_picker_loop(
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = DestroyWindow(hwnd);
 
+        drop(sharp_backdrop);
         drop(blurred_backdrop);
         drop(all_items);
         drop(d2d_rt);
@@ -2879,7 +2949,7 @@ pub fn bench_picker_open_ms() -> Result<(f64, Vec<f64>, String), String> {
             ctx.Draw(4, 0);
             for s in 0..11 {
                 let rel = slot_to_rel_step(s) as f32;
-                let p = compute_style_pose(PickerStyle::Coverflow, rel, wf * 0.5, hf * 0.54, wf, hf * 0.65, 1.0, 16.0);
+                let p = compute_style_pose(PickerStyle::Coverflow, CardEdges::Clean, rel, wf * 0.5, hf * 0.54, wf, hf * 0.65, 1.0, 16.0);
                 let c = CardCB {
                     viewport_size: [wf, hf],
                     center_px: [p.x, p.y],
@@ -2960,6 +3030,7 @@ fn visible_slot_count(style: PickerStyle, count: usize) -> usize {
 #[allow(clippy::too_many_arguments)]
 fn compute_style_pose(
     style: PickerStyle,
+    edges: CardEdges,
     offset: f32,
     cx: f32,
     cy: f32,
@@ -2971,15 +3042,33 @@ fn compute_style_pose(
     let abs_off = offset.abs();
     let focus = (-(offset * offset) * 2.4).exp();
     let is_hero = abs_off < 0.48;
+    let is_clean = edges == CardEdges::Clean;
 
     match style {
-        // Default: wide row of tall, slanted cards (1 center hero + 5 each side) matching reference layout.
+        // Default: Clean = upright square borderless cards (center slightly taller, ~5 per side fading outward);
+        // Framed = slanted rounded cards with subtle accent border on center hero.
         PickerStyle::Coverflow => {
             let hero_h = (stage_avail_h * 0.84).clamp(240.0, 560.0 * dpi);
-            let hero_w = (hero_h * 0.56).min(stage_w * 0.148).max(120.0);
-            let step_x = (stage_w * 0.84 / 10.6).min(hero_w * 0.76);
-            let scale = (0.91 - abs_off * 0.068 + 0.09 * focus).clamp(0.54, 1.0);
-            let op = (1.0 - (abs_off - 2.2).max(0.0) * 0.23).clamp(0.18, 1.0);
+            let hero_w = if is_clean {
+                (hero_h * 0.54).min(stage_w * 0.142).max(116.0)
+            } else {
+                (hero_h * 0.56).min(stage_w * 0.148).max(120.0)
+            };
+            let step_x = if is_clean {
+                (stage_w * 0.84 / 10.6).min(hero_w * 0.82)
+            } else {
+                (stage_w * 0.84 / 10.6).min(hero_w * 0.76)
+            };
+            let scale = if is_clean {
+                (0.90 - abs_off * 0.056 + 0.10 * focus).clamp(0.58, 1.0)
+            } else {
+                (0.91 - abs_off * 0.068 + 0.09 * focus).clamp(0.54, 1.0)
+            };
+            let op = if is_clean {
+                (1.0 - (abs_off - 1.8).max(0.0) * 0.24).clamp(0.14, 1.0)
+            } else {
+                (1.0 - (abs_off - 2.2).max(0.0) * 0.23).clamp(0.18, 1.0)
+            };
             CardPose {
                 x: cx + offset * step_x,
                 y: cy,
@@ -2987,12 +3076,16 @@ fn compute_style_pose(
                 h: hero_h,
                 scale,
                 rot: 0.0,
-                skew_x: -0.15,
+                skew_x: if is_clean { 0.0 } else { -0.15 },
                 tilt_y: 0.0,
-                corner_rad: radius_card,
-                border_px: if is_hero { 1.8 * dpi } else { 0.0 },
+                corner_rad: if is_clean { 0.0 } else { radius_card },
+                border_px: if is_clean { 0.0 } else if is_hero { 1.8 * dpi } else { 0.0 },
                 opacity: op,
-                depth_dim: (0.34 + 0.66 * (-abs_off * 0.34).exp()).clamp(0.28, 1.0),
+                depth_dim: if is_clean {
+                    (0.46 + 0.54 * (-abs_off * 0.28).exp()).clamp(0.36, 1.0)
+                } else {
+                    (0.34 + 0.66 * (-abs_off * 0.34).exp()).clamp(0.28, 1.0)
+                },
                 z: 220 - (abs_off * 30.0) as i32,
                 is_hero,
             }
@@ -3013,8 +3106,8 @@ fn compute_style_pose(
                 rot: 0.0,
                 skew_x: 0.0,
                 tilt_y: 0.0,
-                corner_rad: radius_card,
-                border_px: if is_hero { 1.8 * dpi } else { 0.8 * dpi },
+                corner_rad: if is_clean { 0.0 } else { radius_card },
+                border_px: if is_clean { 0.0 } else if is_hero { 1.8 * dpi } else { 0.8 * dpi },
                 opacity: op,
                 depth_dim: (0.52 + 0.48 * focus).clamp(0.45, 1.0),
                 z: 220 - (abs_off * 30.0) as i32,
@@ -3043,8 +3136,8 @@ fn compute_style_pose(
                 rot: 0.0,
                 skew_x: 0.0,
                 tilt_y: 0.0,
-                corner_rad: radius_card,
-                border_px: if is_hero { 1.8 * dpi } else { 0.0 },
+                corner_rad: if is_clean { 0.0 } else { radius_card },
+                border_px: if is_clean { 0.0 } else if is_hero { 1.8 * dpi } else { 0.0 },
                 opacity: op,
                 depth_dim: (0.46 + 0.54 * cos_t.powf(1.25)).clamp(0.42, 1.0),
                 z: 200 - (abs_off * 40.0) as i32,
