@@ -1,4 +1,5 @@
 use crate::config::{AppConfig, OriginKind, TransitionKind};
+use crate::motion::{ease_out_cubic, expand_bezier, REDUCE_MOTION_DURATION_SECS};
 use crate::shaders::get_shader_bytecodes;
 use crate::win_util::{
     client_area_animations_enabled, cursor_pos, decode_image_file_wic, enum_monitors,
@@ -194,11 +195,6 @@ pub fn self_test_warm_d3d_cache() -> Result<(), String> {
         return Err("Warm device still present after expiry release".into());
     }
     Ok(())
-}
-
-fn ease_out_smooth(t: f32) -> f32 {
-    let u = 1.0 - t.clamp(0.0, 1.0);
-    1.0 - u * u * u
 }
 
 /// Cross-process + cross-thread non-blocking lock. If a transition is already running,
@@ -711,9 +707,14 @@ pub fn run_transition_fast(
                 ctx.RSSetViewports(Some(&[vp]));
                 ctx.OMSetRenderTargets(Some(&[Some(ov.rtv.clone())]), None);
 
+                let mode_val = if cfg.reduce_motion {
+                    7.0
+                } else {
+                    (resolved as u32) as f32
+                };
                 let data = TransitionCB {
                     progress,
-                    mode: (resolved as u32) as f32,
+                    mode: mode_val,
                     aspect: ov.width as f32 / ov.height.max(1) as f32,
                     feather: FIXED_FEATHER,
                     origin: ov.origin,
@@ -813,7 +814,13 @@ pub fn run_transition_fast(
         };
 
         // Native 60Hz–240Hz VSync GPU Transition Loop
-        let dur = cfg.duration_secs.clamp(0.20, 2.50);
+        let dur = if cfg.reduce_motion {
+            REDUCE_MOTION_DURATION_SECS
+        } else if resolved == TransitionKind::Expand {
+            crate::motion::EXPAND_DURATION_SECS
+        } else {
+            cfg.duration_secs.clamp(0.20, 2.50)
+        };
         let start = Instant::now();
         let mut msg = MSG::default();
         let mut device_lost = false;
@@ -827,7 +834,11 @@ pub fn run_transition_fast(
             check_fade_activity(&mut saw_explorer_fade);
 
             let raw_t = (start.elapsed().as_secs_f32() / dur).clamp(0.0, 1.0);
-            let eased = ease_out_smooth(raw_t);
+            let eased = if !cfg.reduce_motion && resolved == TransitionKind::Expand {
+                expand_bezier(raw_t)
+            } else {
+                ease_out_cubic(raw_t)
+            };
             if !draw_all(eased, true) {
                 device_lost = true;
                 break;

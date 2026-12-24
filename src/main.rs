@@ -3,6 +3,7 @@
 mod brand_icon;
 mod config;
 mod daemon;
+mod motion;
 mod picker;
 mod settings_ui;
 mod shaders;
@@ -212,12 +213,12 @@ fn run_self_test(out_path: Option<&str>) {
         }
     }
 
-    // 11. Verify critically damped spring frame-rate independence (60/144/240Hz), zero overshoot,
-    //     and 160 ms open / 120 ms close ease-out timing bounds.
-    match picker::self_test_spring_and_timings() {
-        Ok(()) => lines.push("SPRING_AND_ANIMATION_TIMINGS=OK".into()),
+    // 11. Verify shared critically damped spring physics (60–240Hz, zero overshoot, interruptibility)
+    //     and Expand cubic-bezier(0.65, 0, 0.35, 1) accuracy.
+    match motion::self_test_motion() {
+        Ok(()) => lines.push("SHARED_SPRING_AND_EXPAND_CURVE=OK (60/120/144/165/240Hz)".into()),
         Err(e) => {
-            lines.push(format!("SPRING_AND_ANIMATION_TIMINGS=FAIL ({e})"));
+            lines.push(format!("SHARED_SPRING_AND_EXPAND_CURVE=FAIL ({e})"));
             ok = false;
         }
     }

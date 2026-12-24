@@ -176,7 +176,7 @@ pub fn get_shader_bytecodes() -> Result<&'static ShaderBytecodes, String> {
 }
 
 /// Direct3D 11 HLSL Shader Model 5.0 (vs_5_0 + ps_5_0) for full-screen GPU wallpaper transitions.
-/// Modes: 0=Circle, 1=Ripple, 2=Wave, 3=Diagonal, 4=Zoom, 5=Burn.
+/// Modes: 0=Circle, 1=Ripple, 2=Wave, 3=Diagonal, 4=Zoom, 5=Burn, 6=Expand, 7=Crossfade.
 pub const TRANSITION_HLSL: &str = r#"
 Texture2D oldTex : register(t0);
 Texture2D newTex : register(t1);
@@ -297,6 +297,28 @@ float4 PSMain(VSOut inp) : SV_Target
         float zNew = lerp(1.0 + 0.05 * k, 1.0, p);
         float zOld = lerp(1.0, 1.0 - 0.03 * k, p);
         return lerp(sampleOld((uv - 0.5) / zOld + 0.5), sampleNew((uv - 0.5) / zNew + 0.5), p);
+    }
+    if (mode == 6) // Expand standalone fallback (centered cropped card growing to full screen)
+    {
+        float2 halfBox = lerp(float2(0.14, 0.28), float2(0.50, 0.50), p);
+        float2 d = abs(uv - 0.5) - halfBox;
+        float dist = max(d.x, d.y);
+        float aa = max(0.002, f * 0.12);
+        float mask = 1.0 - smoothstep(-aa, aa, dist);
+        // Crop new texture uniformly inside the expanding box (never stretched)
+        float2 localUv = saturate((uv - (0.5 - halfBox)) / max(halfBox * 2.0, float2(0.001, 0.001)));
+        float boxAspect = (halfBox.x * Aspect) / max(halfBox.y, 0.001);
+        float imgAspect = (NewUvScale.y / max(NewUvScale.x, 0.001)) * Aspect;
+        float2 cropScale = (imgAspect > boxAspect)
+            ? float2(boxAspect / max(imgAspect, 0.001), 1.0)
+            : float2(1.0, imgAspect / max(boxAspect, 0.001));
+        float4 cNew = newTex.Sample(linSampler, saturate((localUv - 0.5) * cropScale + 0.5));
+        float4 cOld = sampleOld(uv);
+        return lerp(cOld, cNew, mask);
+    }
+    if (mode == 7) // Pure smooth crossfade (used for secondary monitors during Expand & Reduce Motion)
+    {
+        return lerp(sampleOld(uv), sampleNew(uv), p);
     }
     // 5: Burn
     {

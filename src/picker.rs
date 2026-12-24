@@ -1,5 +1,8 @@
 use crate::config::{AppConfig, BackdropMode, CardEdges, PickerStyle, SourceMode};
 use crate::daemon::open_or_focus_settings;
+use crate::motion::{
+    ease_out_cubic, Spring1D, SpringColor, OMEGA_ACCENT, OMEGA_SCROLL,
+};
 use crate::shaders::get_shader_bytecodes;
 use crate::transition::{
     create_d3d11_device, create_texture_srv, park_warm_d3d11, release_warm_d3d11_now,
@@ -23,7 +26,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
 };
@@ -57,12 +60,14 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIFactory2, IDXGISurface, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
-    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain2, DXGI_ERROR_DEVICE_REMOVED,
+    DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW,
@@ -259,7 +264,18 @@ const POOL_SIZE: usize = 11;
 const WH_SORTS: [&str; 4] = ["toplist", "hot", "views", "random"];
 const OPEN_DURATION_SECS: f32 = 0.160;
 const CLOSE_DURATION_SECS: f32 = 0.120;
-const SPRING_OMEGA: f32 = 18.5;
+
+struct WaitableHandle(Option<HANDLE>);
+
+impl Drop for WaitableHandle {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
 
 enum PendingClose {
     Dismiss,
@@ -898,12 +914,19 @@ fn run_picker_loop(
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+            Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
             ..Default::default()
         };
         let Ok(swap) = factory.CreateSwapChainForComposition(&dev, &sc_desc, None) else {
             let _ = DestroyWindow(hwnd);
             return PickerExitAction::None;
         };
+        // Low-latency waitable frame pacing (<= 1 frame input-to-screen latency at 60–240 Hz).
+        let frame_waitable = WaitableHandle(swap.cast::<IDXGISwapChain2>().ok().and_then(|sc2| {
+            let _ = sc2.SetMaximumFrameLatency(1);
+            let h = sc2.GetFrameLatencyWaitableObject();
+            if h.is_invalid() { None } else { Some(h) }
+        }));
 
         let Ok(dxgi_dev): Result<IDXGIDevice, _> = dev.cast() else {
             let _ = DestroyWindow(hwnd);
@@ -1176,14 +1199,12 @@ fn run_picker_loop(
         let mut download_rx: Option<Receiver<DownloadMsg>> = None;
         let mut download_status: Option<String> = None;
 
-        let mut target_index: f32 = 0.0;
-        let mut smooth_index: f32 = 0.0;
-        let mut scroll_vel: f32 = 0.0;
+        let mut scroll_spring = Spring1D::new(0.0, OMEGA_SCROLL);
 
         let mut prev_style = cfg.picker_style;
         let mut style_morph_start = Instant::now() - Duration::from_secs(2);
 
-        let mut cur_accent = DEFAULT_ACCENT;
+        let mut accent_spring = SpringColor::new(DEFAULT_ACCENT, OMEGA_ACCENT);
         let mut mouse_x = -1000.0f32;
         let mut mouse_y = -1000.0f32;
         let mut drag_active = false;
@@ -1355,6 +1376,9 @@ fn run_picker_loop(
         };
 
         while running {
+            if let Some(fw) = frame_waitable.0 {
+                let _ = WaitForSingleObject(fw, 100);
+            }
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -1471,13 +1495,11 @@ fn run_picker_loop(
                                     .to_string_lossy()
                                     .eq_ignore_ascii_case(&cfg.last_wallpaper)
                             }) {
-                                target_index = pos as f32;
-                                smooth_index = pos as f32;
-                                scroll_vel = 0.0;
+                                scroll_spring.snap(pos as f32);
                             }
                         }
                         if !filtered_indices.is_empty() {
-                            let ci = wrap_mod(target_index.round() as i32, filtered_indices.len());
+                            let ci = wrap_mod(scroll_spring.target.round() as i32, filtered_indices.len());
                             let p = all_items[filtered_indices[ci]].full_path.clone();
                             start_predecode(p, &mut last_predecoded_path, &predecode_gen, &predecoded_new_slot);
                         }
@@ -1561,7 +1583,7 @@ fn run_picker_loop(
             // 4. Windowed on-demand local thumbnail scheduling + VRAM eviction for large folders.
             if cfg.source_mode == SourceMode::Local && !filtered_indices.is_empty() {
                 let count = filtered_indices.len();
-                let center = wrap_mod(target_index.round() as i32, count);
+                let center = wrap_mod(scroll_spring.target.round() as i32, count);
                 let window_radius = 14usize.min(count / 2 + 1);
                 let mut queued_this_frame = 0usize;
                 for step in 0..=window_radius {
@@ -1608,7 +1630,7 @@ fn run_picker_loop(
 
             // 5. Predictive 1-slot pre-decode of currently focused local wallpaper.
             if !filtered_indices.is_empty() && closing_since.is_none() {
-                let ci = wrap_mod(target_index.round() as i32, filtered_indices.len());
+                let ci = wrap_mod(scroll_spring.target.round() as i32, filtered_indices.len());
                 let cur_item_idx = filtered_indices[ci];
                 if last_focus_idx != Some(cur_item_idx) {
                     last_focus_idx = Some(cur_item_idx);
@@ -1658,9 +1680,9 @@ fn run_picker_loop(
                             }
                             if drag_moved {
                                 let delta_idx = -dx / (175.0 * dpi);
-                                target_index += delta_idx;
-                                smooth_index += delta_idx;
-                                scroll_vel = (delta_idx * 38.0).clamp(-14.0, 14.0);
+                                scroll_spring.target += delta_idx;
+                                scroll_spring.pos += delta_idx;
+                                scroll_spring.vel = (delta_idx * 38.0).clamp(-14.0, 14.0);
                             }
                             drag_last_x = mx;
                         }
@@ -1683,7 +1705,7 @@ fn run_picker_loop(
                         drag_active = false;
                         drag_moved = false;
                         if was_drag {
-                            target_index = (smooth_index + scroll_vel / SPRING_OMEGA).round();
+                            scroll_spring.set_target((scroll_spring.pos + scroll_spring.vel / OMEGA_SCROLL).round());
                         } else if rect_contains(search_rect, mx, my) {
                             is_searching = true;
                         } else if rect_contains(seg_local_rect, mx, my) {
@@ -1766,8 +1788,8 @@ fn run_picker_loop(
                                     }
                                 }
                             } else {
-                                let base_anchor = (smooth_index + 0.5).floor();
-                                target_index = base_anchor + ds.rel_step as f32;
+                                let base_anchor = (scroll_spring.pos + 0.5).floor();
+                                scroll_spring.set_target(base_anchor + ds.rel_step as f32);
                             }
                         } else if is_searching {
                             is_searching = false;
@@ -1811,7 +1833,7 @@ fn run_picker_loop(
                     PickerEvent::Wheel(delta) => {
                         if !filtered_indices.is_empty() {
                             let notches = -(delta as f32 / 120.0);
-                            target_index = (target_index + notches).round();
+                            scroll_spring.set_target((scroll_spring.target + notches).round());
                         }
                     }
                     PickerEvent::KeyDown(vk, shift) => match vk {
@@ -1842,15 +1864,13 @@ fn run_picker_loop(
                                 is_searching = false;
                                 all_items.clear();
                                 filtered_indices.clear();
-                                target_index = 0.0;
-                                smooth_index = 0.0;
-                                scroll_vel = 0.0;
+                                scroll_spring.snap(0.0);
                                 load_state = LoadState::Loading;
                                 active_gen = start_source_load(cfg, Some(q.clone()), &source_gen, &src_tx);
                                 toast_text = format!("Wallhaven · \"{q}\"");
                                 toast_until = Instant::now() + Duration::from_millis(1400);
                             } else if !filtered_indices.is_empty() && download_rx.is_none() {
-                                let ci = wrap_mod(target_index.round() as i32, filtered_indices.len());
+                                let ci = wrap_mod(scroll_spring.target.round() as i32, filtered_indices.len());
                                 let it = &all_items[filtered_indices[ci]];
                                 if it.is_online {
                                     begin_online_download(
@@ -1877,31 +1897,29 @@ fn run_picker_loop(
                                 is_searching = false;
                             }
                             rebuild_filter(&all_items, cfg, favorites_only, &search_query, &mut filtered_indices);
-                            target_index = 0.0;
-                            smooth_index = 0.0;
-                            scroll_vel = 0.0;
+                            scroll_spring.snap(0.0);
                         }
                         0x27 | 0x28 | 0x44 if !is_searching || vk != 0x44 => {
                             if !filtered_indices.is_empty() {
-                                target_index = target_index.round() + 1.0;
+                                scroll_spring.set_target(scroll_spring.target.round() + 1.0);
                             }
                         }
                         0x25 | 0x26 | 0x41 if !is_searching || vk != 0x41 => {
                             if !filtered_indices.is_empty() {
-                                target_index = target_index.round() - 1.0;
+                                scroll_spring.set_target(scroll_spring.target.round() - 1.0);
                             }
                         }
                         0x21 if !filtered_indices.is_empty() => {
-                            target_index = target_index.round() - 5.0;
+                            scroll_spring.set_target(scroll_spring.target.round() - 5.0);
                         }
                         0x22 if !filtered_indices.is_empty() => {
-                            target_index = target_index.round() + 5.0;
+                            scroll_spring.set_target(scroll_spring.target.round() + 5.0);
                         }
                         0x24 if !filtered_indices.is_empty() => {
-                            target_index = 0.0;
+                            scroll_spring.set_target(0.0);
                         }
                         0x23 if !filtered_indices.is_empty() => {
-                            target_index = (filtered_indices.len() - 1) as f32;
+                            scroll_spring.set_target((filtered_indices.len() - 1) as f32);
                         }
                         _ if !is_searching => match vk {
                             0x53 => {
@@ -1942,9 +1960,7 @@ fn run_picker_loop(
                                 cfg.save_diff(baseline_cfg);
                                 all_items.clear();
                                 filtered_indices.clear();
-                                target_index = 0.0;
-                                smooth_index = 0.0;
-                                scroll_vel = 0.0;
+                                scroll_spring.snap(0.0);
                                 load_state = LoadState::Loading;
                                 active_gen = start_source_load(cfg, None, &source_gen, &src_tx);
                                 toast_text = format!("Wallhaven · {}", cfg.wallhaven_sorting);
@@ -1967,7 +1983,7 @@ fn run_picker_loop(
                             0x56 if cfg.source_mode == SourceMode::Local
                                 && !filtered_indices.is_empty() =>
                             {
-                                let ci = wrap_mod(target_index.round() as i32, filtered_indices.len());
+                                let ci = wrap_mod(scroll_spring.target.round() as i32, filtered_indices.len());
                                 let p = all_items[filtered_indices[ci]]
                                     .full_path
                                     .to_string_lossy()
@@ -2090,9 +2106,7 @@ fn run_picker_loop(
                                 &search_query,
                                 &mut filtered_indices,
                             );
-                            target_index = 0.0;
-                            smooth_index = 0.0;
-                            scroll_vel = 0.0;
+                            scroll_spring.snap(0.0);
                         }
                     }
                     _ => {}
@@ -2105,9 +2119,7 @@ fn run_picker_loop(
                 all_items.clear();
                 filtered_indices.clear();
                 search_query.clear();
-                target_index = 0.0;
-                smooth_index = 0.0;
-                scroll_vel = 0.0;
+                scroll_spring.snap(0.0);
                 download_rx = None;
                 download_status = None;
                 load_state = LoadState::Loading;
@@ -2138,23 +2150,23 @@ fn run_picker_loop(
             cur_vis_alpha = open_ease;
 
             if !drag_active {
-                step_critically_damped_spring(&mut smooth_index, &mut scroll_vel, target_index, SPRING_OMEGA, dt);
+                scroll_spring.step(dt);
             }
+            let smooth_index = scroll_spring.pos;
 
             let morph_raw = (style_morph_start.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
             let morph_t = 1.0 - (1.0 - morph_raw).powi(3);
 
             let count = filtered_indices.len();
             let target_accent = if count > 0 && cfg.dynamic_accent {
-                let ci = wrap_mod(target_index.round() as i32, count);
+                let ci = wrap_mod(scroll_spring.target.round() as i32, count);
                 all_items[filtered_indices[ci]].accent
             } else {
                 DEFAULT_ACCENT
             };
-            let c_alpha = 1.0 - (-10.0 * dt).exp();
-            for k in 0..3 {
-                cur_accent[k] += (target_accent[k] - cur_accent[k]) * c_alpha;
-            }
+            accent_spring.set_target(target_accent);
+            accent_spring.step(dt);
+            let cur_accent = accent_spring.rgba();
 
             drawn_slots.clear();
             if count > 0 {
@@ -2767,7 +2779,7 @@ fn run_picker_loop(
                     );
                 }
             } else if count > 0 {
-                let ci = wrap_mod(target_index.round() as i32, count);
+                let ci = wrap_mod(scroll_spring.target.round() as i32, count);
                 let it = &all_items[filtered_indices[ci]];
                 let star = if !it.is_online && cfg.is_favorite(&it.full_path.to_string_lossy()) {
                     "★ "
@@ -2952,6 +2964,7 @@ fn run_picker_loop(
         drop(dcomp_visual);
         drop(dcomp_target);
         drop(dcomp);
+        drop(frame_waitable);
         drop(swap);
         drop(dummy_srv);
         drop(placeholder_srv);
@@ -2993,94 +3006,6 @@ fn run_picker_loop(
             }
         }
     }
-}
-
-pub fn ease_out_cubic(t: f32) -> f32 {
-    let u = 1.0 - t.clamp(0.0, 1.0);
-    1.0 - u * u * u
-}
-
-/// Analytical frame-rate-independent critically damped spring with guaranteed zero overshoot.
-pub fn step_critically_damped_spring(
-    pos: &mut f32,
-    vel: &mut f32,
-    target: f32,
-    omega: f32,
-    dt: f32,
-) {
-    let x = *pos - target;
-    // Bound velocity toward target to the critical non-overshoot envelope so x(t) never crosses 0.
-    let mut v = *vel;
-    if (x < 0.0 && v > -omega * x) || (x > 0.0 && v < -omega * x) {
-        v = -omega * x;
-    }
-    let e = (-omega * dt).exp();
-    let v_plus_wx = v + omega * x;
-    let new_x = (x + v_plus_wx * dt) * e;
-    let new_v = (v - omega * v_plus_wx * dt) * e;
-    if new_x.abs() < 0.0003 && new_v.abs() < 0.001 {
-        *pos = target;
-        *vel = 0.0;
-    } else {
-        *pos = target + new_x;
-        *vel = new_v;
-    }
-}
-
-/// Verifies frame-rate independence (60 / 120 / 144 / 165 / 240 Hz), zero overshoot (even with
-/// large drag flicks or rapid wheel bursts), and 160 ms open / 120 ms close ease-out timing bounds.
-pub fn self_test_spring_and_timings() -> Result<(), String> {
-    let simulate = |hz: u32, init_vel: f32, target: f32| -> Result<(f32, f32), String> {
-        let mut pos = 0.0f32;
-        let mut vel = init_vel;
-        let dt = 1.0 / hz as f32;
-        let steps_250ms = ((0.25 * hz as f32).round() as u32).max(1);
-        let mut max_pos = 0.0f32;
-        let mut pos_at_250ms = 0.0f32;
-        for step in 1..=(hz * 2) {
-            step_critically_damped_spring(&mut pos, &mut vel, target, SPRING_OMEGA, dt);
-            if pos > max_pos {
-                max_pos = pos;
-            }
-            if step == steps_250ms {
-                pos_at_250ms = pos;
-            }
-        }
-        if max_pos > target + 0.0001 {
-            return Err(format!("Spring overshot target {target} at {hz}Hz (max={max_pos:.6})"));
-        }
-        if (pos - target).abs() > 0.001 {
-            return Err(format!("Spring failed to settle at {hz}Hz (pos={pos:.6})"));
-        }
-        Ok((pos_at_250ms, max_pos))
-    };
-
-    let (p60, _) = simulate(60, 0.0, 1.0)?;
-    let (p120, _) = simulate(120, 0.0, 1.0)?;
-    let (p144, _) = simulate(144, 0.0, 1.0)?;
-    let (p240, _) = simulate(240, 0.0, 1.0)?;
-    if (p60 - p120).abs() > 0.0001
-        || (p120 - p144).abs() > 0.0001
-        || (p144 - p240).abs() > 0.0001
-    {
-        return Err(format!(
-            "Spring is not frame-rate independent: 60Hz={p60:.5}, 120Hz={p120:.5}, 144Hz={p144:.5}, 240Hz={p240:.5}"
-        ));
-    }
-    // Check 165 Hz and fast drag flicks + multi-card jumps at 60 / 144 / 165 / 240 Hz with zero overshoot
-    for hz in [60u32, 120, 144, 165, 240] {
-        let _ = simulate(hz, 60.0, 1.0)?;
-        let _ = simulate(hz, 45.0, 5.0)?;
-    }
-
-    // Check 160 ms open & 120 ms close ease-out endpoints
-    if (ease_out_cubic(0.0) - 0.0).abs() > 1e-6 || (ease_out_cubic(1.0) - 1.0).abs() > 1e-6 {
-        return Err("Ease-out curve endpoints invalid".into());
-    }
-    if (OPEN_DURATION_SECS - 0.160).abs() > 1e-6 || (CLOSE_DURATION_SECS - 0.120).abs() > 1e-6 {
-        return Err("Open/close durations do not match 160ms/120ms".into());
-    }
-    Ok(())
 }
 
 pub struct PickerOpenBench {

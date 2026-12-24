@@ -16,6 +16,7 @@ pub enum TransitionKind {
     Diagonal = 3,
     Zoom = 4,
     Burn = 5,
+    Expand = 6,
     Random = 99,
 }
 
@@ -26,6 +27,7 @@ impl<'de> Deserialize<'de> for TransitionKind {
     {
         let val = serde_json::Value::deserialize(deserializer)?;
         Ok(match val.as_str() {
+            Some("Expand") => Self::Expand,
             Some("Circle") => Self::Circle,
             Some("Ripple") => Self::Ripple,
             Some("Wave") => Self::Wave,
@@ -33,13 +35,14 @@ impl<'de> Deserialize<'de> for TransitionKind {
             Some("Zoom") => Self::Zoom,
             Some("Burn") => Self::Burn,
             Some("Random") => Self::Random,
-            _ => Self::Ripple,
+            _ => Self::Expand,
         })
     }
 }
 
 impl TransitionKind {
     pub const ALL: &'static [TransitionKind] = &[
+        Self::Expand,
         Self::Ripple,
         Self::Circle,
         Self::Wave,
@@ -60,6 +63,7 @@ impl TransitionKind {
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::Expand => "Expand",
             Self::Circle => "Circle",
             Self::Ripple => "Ripple",
             Self::Wave => "Wave",
@@ -300,6 +304,7 @@ pub struct AppConfig {
 
     // Performance & Motion
     pub instant_mode: bool,
+    pub reduce_motion: bool,
 
     // State
     pub favorites: Vec<String>,
@@ -330,7 +335,7 @@ impl Default for AppConfig {
             wallhaven_categories: "111".into(),
             wallhaven_purity: "100".into(),
             wallhaven_query: String::new(),
-            transition: TransitionKind::Ripple,
+            transition: TransitionKind::Expand,
             duration_secs: 0.65,
             origin: OriginKind::Cursor,
             target_monitor: -1,
@@ -346,6 +351,7 @@ impl Default for AppConfig {
             day_folder: String::new(),
             night_folder: String::new(),
             instant_mode: true,
+            reduce_motion: false,
             favorites: Vec::new(),
             last_wallpaper: String::new(),
         }
@@ -547,7 +553,7 @@ pub fn self_test_config_persistence() -> Result<(), String> {
         let _ = fs::remove_dir_all(&dir);
         return Err("Corrupt config.json was not backed up to config.json.bak".into());
     }
-    if loaded.transition != TransitionKind::Ripple {
+    if loaded.transition != TransitionKind::Expand {
         let _ = fs::remove_dir_all(&dir);
         return Err("Corrupt config did not fall back to default".into());
     }
@@ -614,8 +620,8 @@ pub fn self_test_config_persistence() -> Result<(), String> {
     if legacy_bak_exists {
         return Err("Valid legacy config with removed enum variants was wrongly treated as corrupt".into());
     }
-    if legacy_cfg.picker_style != PickerStyle::Coverflow || legacy_cfg.transition != TransitionKind::Ripple {
-        return Err("Removed enum variants did not fall back to Coverflow / Ripple defaults".into());
+    if legacy_cfg.picker_style != PickerStyle::Coverflow || legacy_cfg.transition != TransitionKind::Expand {
+        return Err("Removed enum variants did not fall back to Coverflow / Expand defaults".into());
     }
     if legacy_cfg.wallpaper_folder != "D:\\LegacyWallpapers" || legacy_cfg.wallhaven_api_key != "keep-this-key" {
         return Err("Legacy config lost preserved user fields".into());

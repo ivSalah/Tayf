@@ -753,6 +753,15 @@ impl SettingsApp {
                 }
             }
             if ui
+                .checkbox(
+                    &mut self.cfg.reduce_motion,
+                    "Reduce motion (short fades instead of zooms and glides)",
+                )
+                .changed()
+            {
+                dirty = true;
+            }
+            if ui
                 .checkbox(&mut self.startup, "Start silently in the tray with Windows")
                 .changed()
             {
