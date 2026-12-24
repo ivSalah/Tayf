@@ -799,6 +799,20 @@ impl SettingsApp {
             });
         });
 
+        // Creative Features (each toggleable)
+        Self::show_card(ui, |ui| {
+            Self::card_label(ui, "Picker features");
+            if ui
+                .checkbox(
+                    &mut self.cfg.feature_peek,
+                    "Peek (hold Space to preview selected wallpaper full screen)",
+                )
+                .changed()
+            {
+                dirty = true;
+            }
+        });
+
         // Day / Night folders
         Self::show_card(ui, |ui| {
             Self::card_label(ui, "Day and night folders");

@@ -3,7 +3,8 @@ use crate::daemon::open_or_focus_settings;
 use crate::motion::{
     ease_out_cubic, expand_bezier, project_momentum_target, Spring1D, SpringColor,
     EXPAND_DURATION_SECS, MOMENTUM_DECAY_LAMBDA, OMEGA_ACCENT, OMEGA_CLOSE, OMEGA_HOVER,
-    OMEGA_MORPH, OMEGA_OPEN, OMEGA_SCROLL, REDUCE_MOTION_DURATION_SECS, SOFT_RETURN_DURATION_SECS,
+    OMEGA_MORPH, OMEGA_OPEN, OMEGA_PEEK, OMEGA_SCROLL, REDUCE_MOTION_DURATION_SECS,
+    SOFT_RETURN_DURATION_SECS,
 };
 use crate::shaders::get_shader_bytecodes;
 use crate::transition::{
@@ -76,9 +77,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW,
     LoadCursorW, PeekMessageW, RegisterClassW, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
     ShowWindow, TranslateMessage, CS_DBLCLKS, GWLP_USERDATA, IDC_ARROW, MSG, PM_REMOVE, SW_HIDE,
-    SW_SHOW, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
-    WM_SETCURSOR, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SW_SHOW, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_KEYUP,
+    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCDESTROY, WM_SETCURSOR, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 // Calm design palette tokens
@@ -318,7 +320,8 @@ enum PendingClose {
 
 enum PickerEvent {
     Wheel(i32),
-    KeyDown(u32, bool),
+    KeyDown(u32, bool, bool), // (vk, shift, is_repeat)
+    KeyUp(u32),
     Char(char),
     MouseMove(f32, f32),
     MouseDown(f32, f32),
@@ -718,11 +721,21 @@ unsafe extern "system" fn picker_wndproc(
             }
             WM_KEYDOWN => {
                 let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                let is_repeat = (lparam.0 & (1 << 30)) != 0;
                 if let Ok(mut li) = evs.last_input_at.lock() {
                     *li = Some(Instant::now());
                 }
                 if let Ok(mut q) = evs.queue.lock() {
-                    q.push(PickerEvent::KeyDown(wparam.0 as u32, shift));
+                    q.push(PickerEvent::KeyDown(wparam.0 as u32, shift, is_repeat));
+                }
+                return LRESULT(0);
+            }
+            WM_KEYUP => {
+                if let Ok(mut li) = evs.last_input_at.lock() {
+                    *li = Some(Instant::now());
+                }
+                if let Ok(mut q) = evs.queue.lock() {
+                    q.push(PickerEvent::KeyUp(wparam.0 as u32));
                 }
                 return LRESULT(0);
             }
@@ -1373,6 +1386,11 @@ fn run_picker_loop(
         let mut accent_spring = SpringColor::new(DEFAULT_ACCENT, OMEGA_ACCENT);
         let mut expand_state: Option<ExpandState> = None;
 
+        // Feature 1 (Peek): Hold Space to smoothly preview selected wallpaper full screen
+        let mut peek_spring = Spring1D::new(0.0, OMEGA_PEEK);
+        let mut peek_active = false;
+        let mut peek_full_srv: Option<(PathBuf, ID3D11ShaderResourceView, u32, u32)> = None;
+
         let mut mouse_x = -1000.0f32;
         let mut mouse_y = -1000.0f32;
         let mut drag_active = false;
@@ -1898,7 +1916,7 @@ fn run_picker_loop(
                 if let Some(ref mut exp) = expand_state {
                     let can_cancel = exp.phase == ExpandPhase::Growing && !exp.handoff_spawned;
                     match ev {
-                        PickerEvent::KeyDown(vk, _) if can_cancel => match vk {
+                        PickerEvent::KeyDown(vk, _, _) if can_cancel => match vk {
                             0x1B => {
                                 let cur_b = expand_bezier(exp.progress_t);
                                 exp.phase = ExpandPhase::Reversing;
@@ -2157,9 +2175,22 @@ fn run_picker_loop(
                             }
                         }
                     }
-                    PickerEvent::KeyDown(vk, shift) => match vk {
+                    PickerEvent::KeyUp(vk) => {
+                        if vk == 0x20 && peek_active {
+                            peek_active = false;
+                            if cfg.reduce_motion {
+                                peek_spring.snap(0.0);
+                            } else {
+                                peek_spring.set_target(0.0);
+                            }
+                        }
+                    }
+                    PickerEvent::KeyDown(vk, shift, is_repeat) => match vk {
                         0x1B => {
-                            if is_searching || !search_query.is_empty() {
+                            if peek_active || peek_spring.pos > 0.05 {
+                                peek_active = false;
+                                peek_spring.set_target(0.0);
+                            } else if is_searching || !search_query.is_empty() {
                                 is_searching = false;
                                 search_query.clear();
                                 rebuild_filter(&all_items, cfg, favorites_only, "", &mut filtered_indices);
@@ -2183,7 +2214,31 @@ fn run_picker_loop(
                                 );
                             }
                         }
+                        0x20 if !is_searching && cfg.feature_peek => {
+                            if !is_repeat && !filtered_indices.is_empty() && download_rx.is_none() {
+                                peek_active = true;
+                                if cfg.reduce_motion {
+                                    peek_spring.snap(1.0);
+                                } else {
+                                    peek_spring.set_target(1.0);
+                                }
+                                let ci = wrap_mod(scroll_spring.target.round() as i32, filtered_indices.len());
+                                let it = &all_items[filtered_indices[ci]];
+                                if !it.is_online {
+                                    start_predecode(
+                                        it.full_path.clone(),
+                                        &mut last_predecoded_path,
+                                        &predecode_gen,
+                                        &predecoded_new_slot,
+                                    );
+                                }
+                            }
+                        }
                         0x0D | 0x20 if !is_searching || vk == 0x0D => {
+                            if peek_active {
+                                peek_active = false;
+                                peek_spring.snap(0.0);
+                            }
                             if is_searching
                                 && cfg.source_mode == SourceMode::Wallhaven
                                 && !search_query.trim().is_empty()
@@ -2583,6 +2638,35 @@ fn run_picker_loop(
             style_morph_spring.step(dt);
             let morph_t = style_morph_spring.pos.clamp(0.0, 1.0);
 
+            peek_spring.step(dt);
+            let peek_p = if expand_state.is_some() { 0.0 } else { peek_spring.pos.clamp(0.0, 1.0) };
+            if peek_p > 0.01 && !filtered_indices.is_empty() {
+                let ci = wrap_mod(scroll_spring.target.round() as i32, filtered_indices.len());
+                let cur_path = &all_items[filtered_indices[ci]].full_path;
+                let needs_upload = peek_full_srv
+                    .as_ref()
+                    .map(|(p, _, _, _)| p != cur_path)
+                    .unwrap_or(true);
+                if needs_upload {
+                    if let Ok(guard) = predecoded_new_slot.lock() {
+                        if let Some(pre) = guard.as_ref() {
+                            if pre.new_path == *cur_path {
+                                if let Some(srv) = create_texture_srv(&dev, &pre.new_img) {
+                                    peek_full_srv = Some((
+                                        cur_path.clone(),
+                                        srv,
+                                        pre.new_img.width,
+                                        pre.new_img.height,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if peek_p <= 0.001 && peek_full_srv.is_some() {
+                peek_full_srv = None;
+            }
+
             // Continuous accent color interpolation across fractional scroll position.
             let count = filtered_indices.len();
             let target_accent = if count > 0 && cfg.dynamic_accent {
@@ -2841,11 +2925,23 @@ fn run_picker_loop(
                     h_sp.set_target(target_h);
                     h_sp.step(dt);
                     let h_lift = if cfg.reduce_motion { 0.0 } else { h_sp.pos.clamp(0.0, 1.0) };
-                    if h_lift > 0.001 {
+                    if h_lift > 0.001 && peek_p < 0.05 {
                         pose.scale *= 1.0 + 0.028 * h_lift;
                         pose.y -= (2.5 * ui_s).min(3.0) * h_lift;
                         pose.depth_dim = (pose.depth_dim + 0.14 * h_lift).min(1.0);
                         pose.opacity = (pose.opacity + 0.12 * h_lift).min(1.0);
+                    }
+
+                    // Feature 1 (Peek): smoothly expand center card to full screen while side cards drift & fade.
+                    if peek_p > 0.002 {
+                        if rel == 0 {
+                            pose = CardPose::lerp(pose, full_open_pose, peek_p);
+                            pose.z = 270;
+                        } else {
+                            let drift_dir = if pose.x < cx { -1.0 } else { 1.0 };
+                            pose.x += drift_dir * (85.0 * dpi) * peek_p;
+                            pose.opacity *= (1.0 - peek_p * 1.35).clamp(0.0, 1.0);
+                        }
                     }
 
                     drawn_slots.push(DrawnSlot { pose, item_idx, rel_step: rel, offset });
@@ -2896,7 +2992,8 @@ fn run_picker_loop(
                     // Delay chrome entry slightly until the shrinking current wallpaper clears header/footer
                     ease_out_cubic(((p_open - 0.36) / 0.64).clamp(0.0, 1.0))
                 };
-                (open_ease, ch_open * dismiss_alpha)
+                let peek_hide = (1.0 - peek_p * 1.45).clamp(0.0, 1.0);
+                (open_ease * peek_hide, ch_open * dismiss_alpha * peek_hide)
             };
 
             // Backdrop Pass (skipped cleanly once Expand reaches WaitDesktop / SoftReturn!)
@@ -3224,7 +3321,24 @@ fn run_picker_loop(
                     let half_w = (p.w * final_scale * 0.5).max(8.0);
                     let half_h = (p.h * final_scale * 0.5).max(8.0);
 
-                    let (tex_srv, uv_sc) = if ds.rel_step == 0
+                    let (tex_srv, uv_sc) = if ds.rel_step == 0 && peek_p > 0.05 {
+                        if let Some((ref pp, ref psrv, pw, ph)) = peek_full_srv {
+                            if *pp == it.full_path {
+                                let uv = uv_scale_uniform_to_fill((half_w * 2.0) as u32, (half_h * 2.0) as u32, pw, ph);
+                                (psrv.clone(), uv)
+                            } else if let Some(ref srv) = it.srv {
+                                let uv = uv_scale_uniform_to_fill((half_w * 2.0) as u32, (half_h * 2.0) as u32, it.img_w, it.img_h);
+                                (srv.clone(), uv)
+                            } else {
+                                (placeholder_srv.clone(), [1.0, 1.0])
+                            }
+                        } else if let Some(ref srv) = it.srv {
+                            let uv = uv_scale_uniform_to_fill((half_w * 2.0) as u32, (half_h * 2.0) as u32, it.img_w, it.img_h);
+                            (srv.clone(), uv)
+                        } else {
+                            (placeholder_srv.clone(), [1.0, 1.0])
+                        }
+                    } else if ds.rel_step == 0
                         && !cfg.reduce_motion
                         && p_open < 0.72
                         && (!open_focused_current_wp || it.srv.is_none())
@@ -3271,11 +3385,11 @@ fn run_picker_loop(
                         [br, bg, bb, ba]
                     };
 
-                    let shadow_strength = if is_clean_edges {
+                    let shadow_strength = (if is_clean_edges {
                         0.09 + (0.18 - 0.09) * hw_blend
                     } else {
                         0.22 + (0.38 - 0.22) * hw_blend
-                    };
+                    }) * (1.0 - peek_p);
 
                     let card_cb = CardCB {
                         viewport_size: [wf, hf],
@@ -3840,6 +3954,7 @@ fn run_picker_loop(
 
         // Drop every texture, brush, format, swapchain, D2D RT, DComp, and shader resource BEFORE
         // parking the clean D3D11 device warm for 5 minutes (ensures zero leaked swapchain VRAM).
+        drop(peek_full_srv);
         drop(cached_meta);
         drop(keycap_layouts);
         drop(expand_state);

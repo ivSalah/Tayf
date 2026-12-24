@@ -306,6 +306,9 @@ pub struct AppConfig {
     pub instant_mode: bool,
     pub reduce_motion: bool,
 
+    // Creative Features (each toggleable in Settings)
+    pub feature_peek: bool,
+
     // State
     pub favorites: Vec<String>,
     pub last_wallpaper: String,
@@ -352,6 +355,7 @@ impl Default for AppConfig {
             night_folder: String::new(),
             instant_mode: true,
             reduce_motion: false,
+            feature_peek: true,
             favorites: Vec::new(),
             last_wallpaper: String::new(),
         }
