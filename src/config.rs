@@ -322,6 +322,10 @@ pub struct AppConfig {
     pub dynamic_accent: bool,
     /// Subtle 3D tilt & soft mouse-follow light on the selected card (off under Reduce motion).
     pub subtle_card_polish: bool,
+    /// Show bottom keyboard hint keycaps inside the picker (toggleable with `?`).
+    pub show_picker_hints: bool,
+    /// Marks whether the 2-step first-run intro has been dismissed.
+    pub intro_seen: bool,
     pub dim_opacity: f32,
 
     // Smart Automation
@@ -387,6 +391,8 @@ impl Default for AppConfig {
             background_blur: true,
             dynamic_accent: true,
             subtle_card_polish: true,
+            show_picker_hints: true,
+            intro_seen: false,
             dim_opacity: 0.28,
             auto_switch_minutes: 0,
             pause_when_fullscreen: true,

@@ -1504,6 +1504,18 @@ impl SettingsApp {
                     self.cfg.subtle_card_polish = card_polish;
                     dirty = true;
                 }
+                let mut hints_on = self.cfg.show_picker_hints;
+                if self.toggle_row(
+                    ui,
+                    "Show bottom shortcut hints",
+                    "Display compact keycaps along the bottom (toggle anytime with ?).",
+                    &mut hints_on,
+                    dt,
+                    needs_repaint,
+                ) {
+                    self.cfg.show_picker_hints = hints_on;
+                    dirty = true;
+                }
             });
         }
 

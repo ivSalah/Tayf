@@ -1754,6 +1754,9 @@ fn run_picker_loop(
 
         let mut mouse_x = -1000.0f32;
         let mut mouse_y = -1000.0f32;
+        let mut intro_step: u8 = if cfg.intro_seen { 0 } else { 1 };
+        let mut intro_next_rect = D2D_RECT_F::default();
+        let mut intro_skip_rect = D2D_RECT_F::default();
         let mut drag_active = false;
         let mut drag_moved = false;
         let mut drag_start_x = 0.0f32;
@@ -1840,6 +1843,15 @@ fn run_picker_loop(
             bottom: mood_cy + mood_pill_h * 0.5,
         };
         let show_mood_dots = cfg.feature_color_mood && mood_pill_rect.right < wf - 20.0 * ui_s;
+        // Clickable Multi-Monitor Target Pill (`All | M1 | M2`) sitting quietly left of seg_outer.
+        let mon_pill_w = (54.0 * ui_s).clamp(42.0, 72.0 * dpi);
+        let mon_pill_rect = D2D_RECT_F {
+            left: seg_outer.left - 10.0 * ui_s - mon_pill_w,
+            top: seg_outer.top,
+            right: seg_outer.left - 10.0 * ui_s,
+            bottom: seg_outer.bottom,
+        };
+        let show_mon_pill = mon_count > 1 && mon_pill_rect.left > day_rect.right + 12.0 * ui_s;
         struct MoodDot {
             mood: ColorMood,
             x: f32,
@@ -2548,6 +2560,35 @@ fn run_picker_loop(
                             };
                             scroll_spring.vel = drag_vel_ema.clamp(-24.0, 24.0);
                             scroll_spring.set_target(proj);
+                        } else if intro_step > 0 && rect_contains(intro_next_rect, mx, my) {
+                            if intro_step == 1 {
+                                intro_step = 2;
+                            } else {
+                                intro_step = 0;
+                                cfg.intro_seen = true;
+                                queue_cfg_save(cfg, baseline_cfg);
+                            }
+                        } else if intro_step > 0 && rect_contains(intro_skip_rect, mx, my) {
+                            intro_step = 0;
+                            cfg.intro_seen = true;
+                            queue_cfg_save(cfg, baseline_cfg);
+                        } else if show_mon_pill && rect_contains(mon_pill_rect, mx, my) {
+                            is_searching = false;
+                            let next = if cfg.target_monitor < 0 {
+                                0
+                            } else if (cfg.target_monitor + 1) as usize >= mon_count {
+                                -1
+                            } else {
+                                cfg.target_monitor + 1
+                            };
+                            cfg.target_monitor = next;
+                            queue_cfg_save(cfg, baseline_cfg);
+                            toast_text = if next < 0 {
+                                format!("Target · All Monitors ({mon_count})")
+                            } else {
+                                format!("Target · Monitor {}", next + 1)
+                            };
+                            toast_until = Instant::now() + Duration::from_millis(1100);
                         } else if rect_contains(search_rect, mx, my) {
                             is_searching = true;
                         } else if show_mood_dots && rect_contains(mood_pill_rect, mx, my) {
@@ -3160,9 +3201,22 @@ fn run_picker_loop(
                                 ignore_next_char = true;
                             }
                             0xBF => {
-                                is_searching = true;
-                                // Swallow the paired WM_CHAR ('/' on English or 'ظ' on Arabic) from this keystroke.
-                                ignore_next_char = true;
+                                if shift {
+                                    // '?' toggles quiet bottom hint bar live
+                                    cfg.show_picker_hints = !cfg.show_picker_hints;
+                                    queue_cfg_save(cfg, baseline_cfg);
+                                    toast_text = if cfg.show_picker_hints {
+                                        "Hints · Shown".into()
+                                    } else {
+                                        "Hints · Hidden (press ? to show)".into()
+                                    };
+                                    toast_until = Instant::now() + Duration::from_millis(1200);
+                                    ignore_next_char = true;
+                                } else {
+                                    is_searching = true;
+                                    // Swallow the paired WM_CHAR ('/' on English or 'ظ' on Arabic) from this keystroke.
+                                    ignore_next_char = true;
+                                }
                             }
                             _ => {}
                         },
@@ -4473,6 +4527,7 @@ fn run_picker_loop(
                 if is_searching { 1.4 * ui_s } else { 1.0 * ui_s },
                 None,
             );
+            draw_top_specular_line(&d2d_rt, search_rect, ctrl_rad, &brush_hover_fill, ui_s);
             let search_display = if is_searching {
                 format!("{search_query}|")
             } else if !search_query.is_empty() {
@@ -4505,6 +4560,7 @@ fn run_picker_loop(
                 let mood_rr = D2D1_ROUNDED_RECT { rect: mood_pill_rect, radiusX: mood_rad, radiusY: mood_rad };
                 d2d_rt.FillRoundedRectangle(&mood_rr, &brush_surface);
                 d2d_rt.DrawRoundedRectangle(&mood_rr, &brush_border, 1.0 * ui_s, None);
+                draw_top_specular_line(&d2d_rt, mood_pill_rect, mood_rad, &brush_hover_fill, ui_s);
                 for dot in &mood_dot_centers {
                     let (m, dx, dy, (dr, dg, db)) = (dot.mood, dot.x, dot.y, dot.rgb);
                     let selected = active_mood == m;
@@ -4525,11 +4581,42 @@ fn run_picker_loop(
                 brush_star.SetColor(&D2D1_COLOR_F { r: 0.96, g: 0.79, b: 0.42, a: 0.98 * open_ease });
             }
 
-            // 3. Clickable Local / Wallhaven segmented toggle (top-right).
+            // 3. Clickable Multi-Monitor Pill (when 2+ monitors) + Local / Wallhaven toggle (top-right).
+            if show_mon_pill {
+                draw_rounded_soft_shadow(&d2d_rt, mon_pill_rect, ctrl_rad, &brush_shadow, ui_s, shadow_strength * 0.60 * open_ease);
+                let mon_rr = D2D1_ROUNDED_RECT { rect: mon_pill_rect, radiusX: ctrl_rad, radiusY: ctrl_rad };
+                let single_selected = cfg.target_monitor >= 0;
+                d2d_rt.FillRoundedRectangle(&mon_rr, if single_selected { &brush_accent_fill } else { &brush_surface });
+                if rect_contains(mon_pill_rect, mouse_x, mouse_y) {
+                    d2d_rt.FillRoundedRectangle(&mon_rr, &brush_hover_fill);
+                }
+                d2d_rt.DrawRoundedRectangle(
+                    &mon_rr,
+                    if single_selected { &brush_accent } else { &brush_border },
+                    1.0 * ui_s,
+                    None,
+                );
+                draw_top_specular_line(&d2d_rt, mon_pill_rect, ctrl_rad, &brush_hover_fill, ui_s);
+                let mon_lbl = if cfg.target_monitor < 0 {
+                    "All".to_string()
+                } else {
+                    format!("M{}", cfg.target_monitor + 1)
+                };
+                let mon_u16: Vec<u16> = mon_lbl.encode_utf16().collect();
+                d2d_rt.DrawText(
+                    &mon_u16,
+                    &fmt_seg,
+                    &mon_pill_rect,
+                    if single_selected { &brush_text } else { &brush_muted },
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
             draw_rounded_soft_shadow(&d2d_rt, seg_outer, ctrl_rad, &brush_shadow, ui_s, shadow_strength * 0.65 * open_ease);
             let seg_rr = D2D1_ROUNDED_RECT { rect: seg_outer, radiusX: ctrl_rad, radiusY: ctrl_rad };
             d2d_rt.FillRoundedRectangle(&seg_rr, &brush_surface);
             d2d_rt.DrawRoundedRectangle(&seg_rr, &brush_border, 1.0 * ui_s, None);
+            draw_top_specular_line(&d2d_rt, seg_outer, ctrl_rad, &brush_hover_fill, ui_s);
             let inner_rad = (ctrl_rad - 2.0 * ui_s).max(4.0);
             if cfg.source_mode != SourceMode::Local && rect_contains(seg_local_rect, mouse_x, mouse_y) {
                 let hover_rr = D2D1_ROUNDED_RECT { rect: seg_local_rect, radiusX: inner_rad, radiusY: inner_rad };
@@ -4761,7 +4848,8 @@ fn run_picker_loop(
                 }
             }
 
-            // 6. Short, larger bottom keycap hint bar (pre-cached DirectWrite layouts — 0 allocations/frame!).
+            // 6. Short, larger bottom keycap hint bar (toggleable with `?`, 0 allocations/frame!).
+            if cfg.show_picker_hints {
             let key_label_gap = 7.0 * ui_s;
             let item_gap = 20.0 * ui_s;
             let mut x_cur = (cx - total_hints_w * 0.5).max(16.0 * ui_s);
@@ -4780,6 +4868,7 @@ fn run_picker_loop(
                 let krr = D2D1_ROUNDED_RECT { rect: kr, radiusX: cap_r_px, radiusY: cap_r_px };
                 d2d_rt.FillRoundedRectangle(&krr, &brush_surface);
                 d2d_rt.DrawRoundedRectangle(&krr, &brush_border, 1.0 * ui_s, None);
+                draw_top_specular_line(&d2d_rt, kr, cap_r_px, &brush_hover_fill, ui_s);
                 d2d_rt.DrawTextLayout(
                     D2D_POINT_2F { x: kr.left, y: kr.top },
                     &kc.kl,
@@ -4798,6 +4887,87 @@ fn run_picker_loop(
                     D2D1_DRAW_TEXT_OPTIONS_NONE,
                 );
                 x_cur += kc.kw + key_label_gap + kc.lw + item_gap;
+            }
+            }
+
+            // 6b. Calm skippable 2-step first-run intro pill (shown once until dismissed, bottom-right).
+            intro_next_rect = D2D_RECT_F::default();
+            intro_skip_rect = D2D_RECT_F::default();
+            if intro_step > 0 && count > 0 {
+                let iw = (370.0 * ui_s).min(wf - 32.0 * ui_s);
+                let ih = 128.0 * ui_s;
+                let ir = D2D_RECT_F {
+                    left: wf - iw - 24.0 * ui_s,
+                    top: bottom_meta_rect.top - ih - 14.0 * ui_s,
+                    right: wf - 24.0 * ui_s,
+                    bottom: bottom_meta_rect.top - 14.0 * ui_s,
+                };
+                let irad = (14.0 * ui_s).min(radius_card);
+                draw_rounded_soft_shadow(&d2d_rt, ir, irad, &brush_shadow, ui_s, shadow_strength * 0.78 * open_ease);
+                let irr = D2D1_ROUNDED_RECT { rect: ir, radiusX: irad, radiusY: irad };
+                d2d_rt.FillRoundedRectangle(&irr, &brush_surface);
+                d2d_rt.DrawRoundedRectangle(&irr, &brush_accent, 1.1 * ui_s, None);
+                draw_top_specular_line(&d2d_rt, ir, irad, &brush_hover_fill, ui_s);
+
+                let (ititle, ibody, inext) = if intro_step == 1 {
+                    (
+                        "Welcome to WallFlow  (1 / 2)",
+                        "Scroll or type anywhere to search. Press S to explore 6 layouts including Accordion, Film Roll, and Radial Fan.",
+                        "Next",
+                    )
+                } else {
+                    (
+                        "Quick shortcuts  (2 / 2)",
+                        "Enter applies from the selected card. Hold Space to Peek, 1/2 to throw to a monitor, Z to Undo, R for Surprise.",
+                        "Got it",
+                    )
+                };
+                let tr = D2D_RECT_F {
+                    left: ir.left + 16.0 * ui_s,
+                    top: ir.top + 12.0 * ui_s,
+                    right: ir.right - 16.0 * ui_s,
+                    bottom: ir.top + 34.0 * ui_s,
+                };
+                let br = D2D_RECT_F {
+                    left: ir.left + 16.0 * ui_s,
+                    top: ir.top + 36.0 * ui_s,
+                    right: ir.right - 16.0 * ui_s,
+                    bottom: ir.bottom - 40.0 * ui_s,
+                };
+                let tt: Vec<u16> = ititle.encode_utf16().collect();
+                d2d_rt.DrawText(&tt, &fmt_title, &tr, &brush_text, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                if let Some((bl, _)) = create_text_layout(&dwrite, &fmt_body, ibody, br.right - br.left, br.bottom - br.top, true) {
+                    d2d_rt.DrawTextLayout(D2D_POINT_2F { x: br.left, y: br.top }, &bl, &brush_muted, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                }
+
+                let btn_h = 28.0 * ui_s;
+                intro_next_rect = D2D_RECT_F {
+                    left: ir.right - 84.0 * ui_s,
+                    top: ir.bottom - btn_h - 10.0 * ui_s,
+                    right: ir.right - 14.0 * ui_s,
+                    bottom: ir.bottom - 10.0 * ui_s,
+                };
+                intro_skip_rect = D2D_RECT_F {
+                    left: intro_next_rect.left - 66.0 * ui_s,
+                    top: intro_next_rect.top,
+                    right: intro_next_rect.left - 8.0 * ui_s,
+                    bottom: intro_next_rect.bottom,
+                };
+                let nrr = D2D1_ROUNDED_RECT { rect: intro_next_rect, radiusX: 7.0 * ui_s, radiusY: 7.0 * ui_s };
+                d2d_rt.FillRoundedRectangle(&nrr, &brush_accent_fill);
+                if rect_contains(intro_next_rect, mouse_x, mouse_y) {
+                    d2d_rt.FillRoundedRectangle(&nrr, &brush_hover_fill);
+                }
+                d2d_rt.DrawRoundedRectangle(&nrr, &brush_accent, 1.0 * ui_s, None);
+                let nu: Vec<u16> = inext.encode_utf16().collect();
+                d2d_rt.DrawText(&nu, &fmt_seg, &intro_next_rect, &brush_text, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+
+                if rect_contains(intro_skip_rect, mouse_x, mouse_y) {
+                    let srr = D2D1_ROUNDED_RECT { rect: intro_skip_rect, radiusX: 7.0 * ui_s, radiusY: 7.0 * ui_s };
+                    d2d_rt.FillRoundedRectangle(&srr, &brush_hover_fill);
+                }
+                let su: Vec<u16> = "Skip".encode_utf16().collect();
+                d2d_rt.DrawText(&su, &fmt_seg, &intro_skip_rect, &brush_muted, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
             }
 
             // 7. Quiet transient toast (top-left, never covers clock or search box).
@@ -5670,6 +5840,28 @@ unsafe fn draw_layout_soft_shadow(
 }
 
 /// Soft layered drop shadow beneath floating glass pills (search box, source switch, keycaps).
+/// Raycast-inspired 1 px top-edge inset specular highlight simulating physical machined dark glass.
+unsafe fn draw_top_specular_line(
+    rt: &ID2D1RenderTarget,
+    rect: D2D_RECT_F,
+    radius: f32,
+    brush: &ID2D1SolidColorBrush,
+    scale: f32,
+) {
+    let inset = (radius * 0.72).max(4.0 * scale);
+    if rect.right - rect.left <= inset * 2.0 + 4.0 {
+        return;
+    }
+    let y = rect.top + 1.0 * scale;
+    rt.DrawLine(
+        D2D_POINT_2F { x: rect.left + inset, y },
+        D2D_POINT_2F { x: rect.right - inset, y },
+        brush,
+        (1.0 * scale).max(1.0),
+        None,
+    );
+}
+
 unsafe fn draw_rounded_soft_shadow(
     rt: &ID2D1RenderTarget,
     rect: D2D_RECT_F,
