@@ -228,8 +228,10 @@ pub struct AppConfig {
     pub wallpaper_folder: String,
     pub source_mode: SourceMode,
 
-    // Wallhaven API
+    // Wallhaven API (encrypted at rest via Windows DPAPI in `wallhaven_api_key_enc`)
     pub wallhaven_api_key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub wallhaven_api_key_enc: String,
     pub wallhaven_download_folder: String,
     pub wallhaven_sorting: String,
     pub wallhaven_categories: String,
@@ -279,6 +281,7 @@ impl Default for AppConfig {
             wallpaper_folder: default_local.to_string_lossy().into_owned(),
             source_mode: SourceMode::Local,
             wallhaven_api_key: String::new(),
+            wallhaven_api_key_enc: String::new(),
             wallhaven_download_folder: default_dl.to_string_lossy().into_owned(),
             wallhaven_sorting: "toplist".into(),
             wallhaven_categories: "111".into(),
@@ -358,7 +361,16 @@ impl AppConfig {
         }
         match fs::read_to_string(path) {
             Ok(text) => match serde_json::from_str::<Self>(&text) {
-                Ok(cfg) => cfg,
+                Ok(mut cfg) => {
+                    if cfg.wallhaven_api_key.is_empty() && !cfg.wallhaven_api_key_enc.is_empty() {
+                        if let Some(plain) =
+                            crate::win_util::dpapi_decrypt_secret(&cfg.wallhaven_api_key_enc)
+                        {
+                            cfg.wallhaven_api_key = plain;
+                        }
+                    }
+                    cfg
+                }
                 Err(_) => {
                     backup_corrupt_config(path);
                     Self::default()
@@ -393,13 +405,18 @@ impl AppConfig {
         };
 
         for (k, new_val) in &cur_map {
+            if k == "wallhaven_api_key_enc" {
+                continue;
+            }
             if base_map.get(k) != Some(new_val) {
                 disk_map.insert(k.clone(), new_val.clone());
             }
         }
 
-        let merged: AppConfig = serde_json::from_value(serde_json::Value::Object(disk_map))
+        let mut merged: AppConfig = serde_json::from_value(serde_json::Value::Object(disk_map))
             .unwrap_or_else(|_| self.clone());
+        // Always re-encrypt on disk write; keep decrypted key in memory for active session.
+        merged.wallhaven_api_key_enc.clear();
 
         if write_json_atomic(path, &merged).is_ok() {
             *self = merged.clone();
@@ -447,7 +464,16 @@ fn write_json_atomic(path: &Path, cfg: &AppConfig) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let json = serde_json::to_string_pretty(cfg)
+    let mut disk_cfg = cfg.clone();
+    if !disk_cfg.wallhaven_api_key.is_empty() {
+        if let Some(enc) = crate::win_util::dpapi_encrypt_secret(&disk_cfg.wallhaven_api_key) {
+            disk_cfg.wallhaven_api_key_enc = enc;
+            disk_cfg.wallhaven_api_key.clear();
+        }
+    } else {
+        disk_cfg.wallhaven_api_key_enc.clear();
+    }
+    let json = serde_json::to_string_pretty(&disk_cfg)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let pid = std::process::id();
     let tmp = path.with_extension(format!("json.{pid}.tmp"));
@@ -519,7 +545,26 @@ pub fn self_test_config_persistence() -> Result<(), String> {
     fs::write(&legacy_path, legacy_json).map_err(|e| format!("write legacy: {e}"))?;
     let legacy_cfg = AppConfig::load_from_path(&legacy_path);
     let legacy_bak_exists = legacy_path.with_extension("json.bak").exists();
+    // 4. Verify DPAPI encryption at rest: saved config.json must NOT contain plaintext API key,
+    //    and reloading must recover the exact original key transparently.
+    let sec_path = dir.join("secret.json");
+    let mut sec_base = AppConfig::default();
+    let mut sec_cfg = sec_base.clone();
+    sec_cfg.wallhaven_api_key = "test-secret-api-key-987654".into();
+    sec_cfg.save_diff_to_path(&sec_path, &mut sec_base);
+    let raw_disk = fs::read_to_string(&sec_path).unwrap_or_default();
+    let reloaded_sec = AppConfig::load_from_path(&sec_path);
     let _ = fs::remove_dir_all(&dir);
+
+    if raw_disk.contains("test-secret-api-key-987654") {
+        return Err("Plaintext wallhaven_api_key leaked onto disk instead of DPAPI ciphertext".into());
+    }
+    if !raw_disk.contains("dpapi:") {
+        return Err("DPAPI ciphertext prefix missing from saved config.json".into());
+    }
+    if reloaded_sec.wallhaven_api_key != "test-secret-api-key-987654" {
+        return Err("DPAPI decryption failed to recover original API key".into());
+    }
 
     if legacy_bak_exists {
         return Err("Valid legacy config with removed enum variants was wrongly treated as corrupt".into());

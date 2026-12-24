@@ -242,6 +242,17 @@ fn run_self_test(out_path: Option<&str>) {
         }
     }
 
+    // 15. Verify Wallhaven path/URL/magic security validation and desktop wallpaper position query.
+    let wp_pos = win_util::get_desktop_wallpaper_position();
+    lines.push(format!("DESKTOP_WALLPAPER_POSITION={wp_pos:?}"));
+    match wallhaven::self_test_wallhaven_security() {
+        Ok(()) => lines.push("WALLHAVEN_SECURITY_VALIDATION=OK".into()),
+        Err(e) => {
+            lines.push(format!("WALLHAVEN_SECURITY_VALIDATION=FAIL ({e})"));
+            ok = false;
+        }
+    }
+
     lines.push(format!("RESULT={}", if ok { "PASS" } else { "FAIL" }));
     let report = lines.join("\n");
     if let Some(p) = out_path {

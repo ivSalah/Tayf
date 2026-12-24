@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
-    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    CreateBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, OpenEventW, SetEvent, EVENT_MODIFY_STATE};
@@ -374,9 +374,8 @@ unsafe fn create_brand_hicon() -> HICON {
             pixels[i + 3] = rgba[i + 3]; // A
         }
     }
-    let mask = CreateCompatibleBitmap(hdc, w, h);
-    let old = SelectObject(hdc, mask);
-    let _ = SelectObject(hdc, old);
+    let mask_zeros = [0u8; 32 * 4]; // 32x32 1-bpp zeroed mask (alpha comes from 32-bpp DIB)
+    let mask = CreateBitmap(w, h, 1, 1, Some(mask_zeros.as_ptr() as *const _));
     let ii = ICONINFO {
         fIcon: true.into(),
         xHotspot: 0,

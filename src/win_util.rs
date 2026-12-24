@@ -2,9 +2,15 @@ use std::ffi::OsStr;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use windows::core::{Interface, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
+use std::sync::atomic::{AtomicU64, Ordering};
+use windows::core::{Interface, HSTRING, PCSTR, PCWSTR};
+use windows::Win32::Foundation::{
+    FreeLibrary, LocalFree, BOOL, HLOCAL, HWND, LPARAM, POINT, RECT, S_FALSE, S_OK, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR,
     GUID_WICPixelFormat32bppRGBA, IWICBitmapFrameEncode, IWICBitmapSource, IWICImagingFactory,
@@ -12,8 +18,10 @@ use windows::Win32::Graphics::Imaging::{
     WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::ProcessStatus::{
     K32EmptyWorkingSet, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     PROCESS_MEMORY_COUNTERS_EX,
@@ -27,14 +35,16 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Shell::{
-    DesktopWallpaper, IDesktopWallpaper, SHQueryUserNotificationState, QUNS_BUSY,
-    QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+    DesktopWallpaper, IDesktopWallpaper, SHQueryUserNotificationState, DWPOS_CENTER, DWPOS_FILL,
+    DWPOS_FIT, DWPOS_SPAN, DWPOS_STRETCH, DWPOS_TILE, QUNS_BUSY, QUNS_PRESENTATION_MODE,
+    QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetCursorPos, GetWindow,
-    SendMessageTimeoutW, SystemParametersInfoW, GW_CHILD, GW_HWNDNEXT, SMTO_NORMAL,
-    SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_GETCLIENTAREAANIMATION, SPI_GETDESKWALLPAPER,
-    SPI_SETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow,
+    GetWindow, GetWindowRect, IsIconic, IsWindowVisible, SendMessageTimeoutW,
+    SystemParametersInfoW, GW_CHILD, GW_HWNDNEXT, SMTO_NORMAL, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
+    SPI_GETCLIENTAREAANIMATION, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
 use crate::config::AppConfig;
@@ -83,6 +93,40 @@ pub fn init_dpi_and_com() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
+}
+
+/// RAII STA COM guard for worker threads: guarantees `CoUninitialize()` runs on thread exit so
+/// COM apartments, hidden OLE windows, and handles never leak across repeated picker/transition cycles.
+pub struct ComGuard {
+    should_uninit: bool,
+}
+
+impl ComGuard {
+    pub fn new() -> Self {
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            Self {
+                should_uninit: hr == S_OK || hr == S_FALSE,
+            }
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_tmp_suffix() -> String {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{}.{seq}.tmp", std::process::id())
 }
 
 pub fn trim_working_set() {
@@ -173,15 +217,88 @@ pub fn monitor_at_cursor(monitors: &[MonitorRect]) -> MonitorRect {
         })
 }
 
+/// Detects both exclusive Direct3D fullscreen apps AND modern borderless-windowed games/players.
 pub fn is_fullscreen_app_active() -> bool {
     unsafe {
         if let Ok(state) = SHQueryUserNotificationState() {
-            return state == QUNS_BUSY
+            if state == QUNS_BUSY
                 || state == QUNS_RUNNING_D3D_FULL_SCREEN
-                || state == QUNS_PRESENTATION_MODE;
+                || state == QUNS_PRESENTATION_MODE
+            {
+                return true;
+            }
+        }
+
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
+            return false;
+        }
+        let mut cls_buf = [0u16; 128];
+        let len = GetClassNameW(fg, &mut cls_buf) as usize;
+        let cls = String::from_utf16_lossy(&cls_buf[..len]);
+        if matches!(
+            cls.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Windows.UI.Core.CoreWindow"
+        ) || cls.starts_with("WallFlow")
+        {
+            return false;
+        }
+
+        let mut wr = RECT::default();
+        if GetWindowRect(fg, &mut wr).is_err() {
+            return false;
+        }
+        let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return false;
+        }
+        let mr = mi.rcMonitor;
+        // Borderless fullscreen window covers the entire monitor bounds (including taskbar area)
+        wr.left <= mr.left + 2
+            && wr.top <= mr.top + 2
+            && wr.right >= mr.right - 2
+            && wr.bottom >= mr.bottom - 2
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopWallpaperPosition {
+    Center,
+    Tile,
+    Stretch,
+    Fit,
+    Fill,
+    Span,
+}
+
+/// Queries Windows' active wallpaper positioning (`IDesktopWallpaper::GetPosition`) with registry fallback.
+pub fn get_desktop_wallpaper_position() -> DesktopWallpaperPosition {
+    let _com = ComGuard::new();
+    unsafe {
+        if let Ok(dw) = CoCreateInstance::<_, IDesktopWallpaper>(&DesktopWallpaper, None, CLSCTX_ALL)
+        {
+            if let Ok(pos) = dw.GetPosition() {
+                return match pos {
+                    p if p == DWPOS_CENTER => DesktopWallpaperPosition::Center,
+                    p if p == DWPOS_TILE => DesktopWallpaperPosition::Tile,
+                    p if p == DWPOS_STRETCH => DesktopWallpaperPosition::Stretch,
+                    p if p == DWPOS_FIT => DesktopWallpaperPosition::Fit,
+                    p if p == DWPOS_SPAN => DesktopWallpaperPosition::Span,
+                    p if p == DWPOS_FILL => DesktopWallpaperPosition::Fill,
+                    _ => DesktopWallpaperPosition::Fill,
+                };
+            }
         }
     }
-    false
+    DesktopWallpaperPosition::Fill
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -296,22 +413,29 @@ pub fn transcoded_wallpaper_path() -> PathBuf {
 }
 
 pub fn get_wallpaper_for_monitor(bounds: RECT) -> Option<PathBuf> {
+    let _com = ComGuard::new();
     unsafe {
         if let Ok(dw) = CoCreateInstance::<_, IDesktopWallpaper>(&DesktopWallpaper, None, CLSCTX_ALL) {
             if let Ok(count) = dw.GetMonitorDevicePathCount() {
                 for i in 0..count {
                     if let Ok(id) = dw.GetMonitorDevicePathAt(i) {
+                        let mut found_path: Option<PathBuf> = None;
                         if let Ok(r) = dw.GetMonitorRECT(PCWSTR(id.0)) {
                             if r.left == bounds.left && r.top == bounds.top {
                                 if let Ok(wp) = dw.GetWallpaper(PCWSTR(id.0)) {
                                     if let Ok(s) = wp.to_string() {
                                         let p = PathBuf::from(s);
                                         if p.exists() {
-                                            return Some(p);
+                                            found_path = Some(p);
                                         }
                                     }
+                                    CoTaskMemFree(Some(wp.0 as *const _));
                                 }
                             }
+                        }
+                        CoTaskMemFree(Some(id.0 as *const _));
+                        if found_path.is_some() {
+                            return found_path;
                         }
                     }
                 }
@@ -347,6 +471,7 @@ pub fn get_wallpaper_for_monitor(bounds: RECT) -> Option<PathBuf> {
 }
 
 pub fn set_windows_wallpaper(ready_path: &Path, single_monitor_bounds: Option<RECT>) -> bool {
+    let _com = ComGuard::new();
     let path_str = ready_path.to_string_lossy();
     let hpath = HSTRING::from(path_str.as_ref());
 
@@ -356,13 +481,17 @@ pub fn set_windows_wallpaper(ready_path: &Path, single_monitor_bounds: Option<RE
                 if let Ok(count) = dw.GetMonitorDevicePathCount() {
                     for i in 0..count {
                         if let Ok(id) = dw.GetMonitorDevicePathAt(i) {
-                            if let Ok(r) = dw.GetMonitorRECT(PCWSTR(id.0)) {
-                                if r.left == target.left
-                                    && r.top == target.top
-                                    && dw.SetWallpaper(PCWSTR(id.0), &hpath).is_ok()
-                                {
-                                    return true;
-                                }
+                            let matched = dw
+                                .GetMonitorRECT(PCWSTR(id.0))
+                                .ok()
+                                .is_some_and(|r| {
+                                    r.left == target.left
+                                        && r.top == target.top
+                                        && dw.SetWallpaper(PCWSTR(id.0), &hpath).is_ok()
+                                });
+                            CoTaskMemFree(Some(id.0 as *const _));
+                            if matched {
+                                return true;
                             }
                         }
                     }
@@ -502,8 +631,8 @@ pub struct RgbaImage {
 }
 
 pub fn decode_image_file_wic(path: &Path, max_width: u32) -> Option<RgbaImage> {
+    let _com = ComGuard::new();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let wide = to_wide_null(&path.to_string_lossy());
@@ -521,8 +650,8 @@ pub fn decode_image_file_wic(path: &Path, max_width: u32) -> Option<RgbaImage> {
 }
 
 pub fn decode_image_bytes_wic(bytes: &[u8], max_width: u32) -> Option<RgbaImage> {
+    let _com = ComGuard::new();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let stream = factory.CreateStream().ok()?;
@@ -609,8 +738,8 @@ pub fn prepare_wallpaper_for_windows(src: &Path) -> PathBuf {
     }
 
     // Encode via WIC JPEG encoder
+    let _com = ComGuard::new();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         if let Ok(factory) =
             CoCreateInstance::<_, IWICImagingFactory>(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
         {
@@ -625,7 +754,7 @@ pub fn prepare_wallpaper_for_windows(src: &Path) -> PathBuf {
                     let mut w = 0u32;
                     let mut h = 0u32;
                     if frame.GetSize(&mut w, &mut h).is_ok() && w > 0 && h > 0 {
-                        let tmp = cache_dir.join(format!("{hash:016x}.tmp"));
+                        let tmp = cache_dir.join(format!("{hash:016x}.{}", unique_tmp_suffix()));
                         let wide_out = to_wide_null(&tmp.to_string_lossy());
                         let ok = (|| -> windows::core::Result<()> {
                             let conv = factory.CreateFormatConverter()?;
@@ -932,8 +1061,15 @@ pub fn load_or_build_cached_thumb(path: &Path, max_w: u32) -> Option<(RgbaImage,
             let g = f32::from_le_bytes(bytes[24..28].try_into().ok()?);
             let b = f32::from_le_bytes(bytes[28..32].try_into().ok()?);
             let a = f32::from_le_bytes(bytes[32..36].try_into().ok()?);
-            let expected = (w as usize) * (h as usize) * 4;
-            if bytes.len() == 36 + expected {
+            let expected = (w as usize)
+                .checked_mul(h as usize)
+                .and_then(|n| n.checked_mul(4));
+            if w > 0
+                && h > 0
+                && w <= 4096
+                && h <= 4096
+                && expected.is_some_and(|exp| bytes.len() == 36usize.saturating_add(exp))
+            {
                 return Some((
                     RgbaImage {
                         width: w,
@@ -962,12 +1098,195 @@ pub fn load_or_build_cached_thumb(path: &Path, max_w: u32) -> Option<(RgbaImage,
         raw.extend_from_slice(&c.to_le_bytes());
     }
     raw.extend_from_slice(&img.pixels);
-    let tmp = cache_file.with_extension("wft.tmp");
+    let tmp = cache_dir.join(format!("{key:016x}.{}", unique_tmp_suffix()));
     if fs::write(&tmp, raw).is_ok() {
         let _ = fs::rename(&tmp, &cache_file);
     }
 
     Some((img, accent))
+}
+
+// ---- Windows DPAPI Secret Encryption (Zero External Crates) ----
+
+#[repr(C)]
+struct CryptoBlob {
+    cb_data: u32,
+    pb_data: *mut u8,
+}
+
+type CryptProtectDataFn = unsafe extern "system" fn(
+    p_data_in: *const CryptoBlob,
+    sz_data_descr: *const u16,
+    p_optional_entropy: *const CryptoBlob,
+    pv_reserved: *mut std::ffi::c_void,
+    p_prompt_struct: *const std::ffi::c_void,
+    dw_flags: u32,
+    p_data_out: *mut CryptoBlob,
+) -> i32;
+
+type CryptUnprotectDataFn = unsafe extern "system" fn(
+    p_data_in: *const CryptoBlob,
+    ppsz_data_descr: *mut *mut u16,
+    p_optional_entropy: *const CryptoBlob,
+    pv_reserved: *mut std::ffi::c_void,
+    p_prompt_struct: *const std::ffi::c_void,
+    dw_flags: u32,
+    p_data_out: *mut CryptoBlob,
+) -> i32;
+
+const DPAPI_PREFIX: &str = "dpapi:";
+const DPAPI_ENTROPY: &[u8] = b"WallFlow.ApiKey.v3";
+const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+fn b64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn b64_decode(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.trim().as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let val = |c: u8| -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for chunk in bytes.as_chunks::<4>().0 {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        let c_pad = chunk[2] == b'=';
+        let d_pad = chunk[3] == b'=';
+        let c = if c_pad { 0 } else { val(chunk[2])? };
+        let d = if d_pad { 0 } else { val(chunk[3])? };
+        let n = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((n >> 16) & 0xFF) as u8);
+        if !c_pad {
+            out.push(((n >> 8) & 0xFF) as u8);
+        }
+        if !d_pad {
+            out.push((n & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Encrypts a secret string for the current Windows user via DPAPI (`crypt32.dll`).
+pub fn dpapi_encrypt_secret(plaintext: &str) -> Option<String> {
+    if plaintext.is_empty() {
+        return Some(String::new());
+    }
+    unsafe {
+        let dll_w = to_wide_null("crypt32.dll");
+        let hmod = LoadLibraryW(PCWSTR(dll_w.as_ptr())).ok()?;
+        let proc = GetProcAddress(hmod, PCSTR(c"CryptProtectData".as_ptr() as *const u8));
+        let Some(pfn) = proc else {
+            let _ = FreeLibrary(hmod);
+            return None;
+        };
+        let protect: CryptProtectDataFn = std::mem::transmute(pfn);
+        let in_blob = CryptoBlob {
+            cb_data: plaintext.len() as u32,
+            pb_data: plaintext.as_ptr() as *mut u8,
+        };
+        let entropy = CryptoBlob {
+            cb_data: DPAPI_ENTROPY.len() as u32,
+            pb_data: DPAPI_ENTROPY.as_ptr() as *mut u8,
+        };
+        let mut out_blob = CryptoBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+        let ok = protect(
+            &in_blob,
+            std::ptr::null(),
+            &entropy,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        );
+        let result = if ok != 0 && !out_blob.pb_data.is_null() && out_blob.cb_data > 0 {
+            let slice = std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize);
+            Some(format!("{DPAPI_PREFIX}{}", b64_encode(slice)))
+        } else {
+            None
+        };
+        if !out_blob.pb_data.is_null() {
+            let _ = LocalFree(HLOCAL(out_blob.pb_data as *mut _));
+        }
+        let _ = FreeLibrary(hmod);
+        result
+    }
+}
+
+/// Decrypts a DPAPI-protected string produced by `dpapi_encrypt_secret`.
+pub fn dpapi_decrypt_secret(encoded: &str) -> Option<String> {
+    let b64 = encoded.strip_prefix(DPAPI_PREFIX)?;
+    let cipher = b64_decode(b64)?;
+    if cipher.is_empty() {
+        return None;
+    }
+    unsafe {
+        let dll_w = to_wide_null("crypt32.dll");
+        let hmod = LoadLibraryW(PCWSTR(dll_w.as_ptr())).ok()?;
+        let proc = GetProcAddress(hmod, PCSTR(c"CryptUnprotectData".as_ptr() as *const u8));
+        let Some(pfn) = proc else {
+            let _ = FreeLibrary(hmod);
+            return None;
+        };
+        let unprotect: CryptUnprotectDataFn = std::mem::transmute(pfn);
+        let in_blob = CryptoBlob {
+            cb_data: cipher.len() as u32,
+            pb_data: cipher.as_ptr() as *mut u8,
+        };
+        let entropy = CryptoBlob {
+            cb_data: DPAPI_ENTROPY.len() as u32,
+            pb_data: DPAPI_ENTROPY.as_ptr() as *mut u8,
+        };
+        let mut out_blob = CryptoBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+        let ok = unprotect(
+            &in_blob,
+            std::ptr::null_mut(),
+            &entropy,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        );
+        let result = if ok != 0 && !out_blob.pb_data.is_null() {
+            let slice = std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize);
+            String::from_utf8(slice.to_vec()).ok()
+        } else {
+            None
+        };
+        if !out_blob.pb_data.is_null() {
+            let _ = LocalFree(HLOCAL(out_blob.pb_data as *mut _));
+        }
+        let _ = FreeLibrary(hmod);
+        result
+    }
 }
 
 /// Verifies that `wallflow.exe` contains the embedded Win32 icon resource (ID 1)

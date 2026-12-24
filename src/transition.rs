@@ -793,7 +793,7 @@ pub fn run_transition_fast(
 
         if all_are_desktop_children {
             std::thread::spawn(move || {
-                crate::win_util::init_dpi_and_com();
+                let _com = crate::win_util::ComGuard::new();
                 set_windows_wallpaper(&ready_bg, single_bounds);
                 set_done_bg.store(true, Ordering::Release);
             });

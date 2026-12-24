@@ -13,8 +13,8 @@ use crate::win_util::{
     blur_wallpaper_for_backdrop, current_memory_mb, decode_image_bytes_wic, decode_image_file_wic,
     enum_monitors, extract_vibrant_accent, get_wallpaper_for_monitor, init_dpi_and_com,
     list_local_wallpapers, load_or_build_cached_thumb, monitor_at_cursor,
-    prepare_wallpaper_for_windows, to_wide_null, trim_working_set, window_dpi_scale,
-    DEFAULT_ACCENT, MonitorRect, RgbaImage,
+    prepare_wallpaper_for_windows, to_wide_null, trim_working_set, window_dpi_scale, ComGuard,
+    MonitorRect, RgbaImage, DEFAULT_ACCENT,
 };
 use rayon::prelude::*;
 use std::path::PathBuf;
@@ -517,7 +517,7 @@ fn spawn_local_thumb_workers(
         let tx = res_tx.clone();
         let gen_ref = active_gen.clone();
         std::thread::spawn(move || {
-            init_dpi_and_com();
+            let _com = ComGuard::new();
             loop {
                 let job = match rx.lock() {
                     Ok(guard) => match guard.recv() {
@@ -563,7 +563,7 @@ fn spawn_wallhaven_loader(
     let key = cfg.wallhaven_api_key.clone();
 
     std::thread::spawn(move || {
-        init_dpi_and_com();
+        let _com = ComGuard::new();
         match search_wallhaven(&q, &sort, &cats, &pur, &key, 1) {
             Ok(entries) => {
                 if active_gen.load(Ordering::Acquire) != gen_id {
@@ -633,7 +633,7 @@ fn run_picker_loop(
         let mon_rects: Vec<RECT> = all_monitors.iter().map(|m| m.bounds).collect();
         let active_bounds = mon.bounds;
         std::thread::spawn(move || {
-            init_dpi_and_com();
+            let _com = ComGuard::new();
             let mut decoded = Vec::with_capacity(mon_rects.len());
             let mut sent_backdrop = false;
             for r in mon_rects {
@@ -1239,7 +1239,7 @@ fn run_picker_loop(
             let gen_ref = gen_counter.clone();
             let slot_c = slot.clone();
             std::thread::spawn(move || {
-                init_dpi_and_com();
+                let _com = ComGuard::new();
                 if gen_ref.load(Ordering::Acquire) != gen_id {
                     return;
                 }
