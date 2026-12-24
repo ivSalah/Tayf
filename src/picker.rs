@@ -8,9 +8,10 @@ use crate::motion::{
 };
 use crate::shaders::get_shader_bytecodes;
 use crate::transition::{
-    create_d3d11_device, create_texture_srv, park_warm_d3d11, release_warm_d3d11_now,
-    spawn_expand_desktop_handoff, spawn_random_transition_async, spawn_transition_fast_async,
-    take_or_create_d3d11, uv_scale_uniform_to_fill, ExpandHandoffRequest, PredecodedTransition,
+    cancel_active_transition, create_d3d11_device, create_texture_srv, park_warm_d3d11,
+    release_warm_d3d11_now, spawn_expand_desktop_handoff, spawn_random_transition_async,
+    spawn_transition_fast_async, take_or_create_d3d11, uv_scale_uniform_to_fill, CardOriginSpec,
+    ExpandHandoffRequest, PredecodedTransition, TransitionCB,
 };
 use crate::wallhaven::{
     download_bytes, download_to_folder_with_progress, search_wallhaven, WallhavenEntry,
@@ -40,7 +41,9 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT,
 };
-use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
+use windows::Win32::Graphics::Direct3D::{
+    D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+};
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
     ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
@@ -519,6 +522,9 @@ struct ExpandState {
     item_idx: Option<usize>,
     path: PathBuf,
     target_monitor_override: Option<i32>,
+    transition: TransitionKind,
+    duration_secs: f32,
+    card_origin: CardOriginSpec,
     start_pose: CardPose,
     started_at: Instant,
     progress_t: f32,
@@ -605,9 +611,12 @@ struct WarmPickerPipeline {
     dcomp: IDCompositionDevice,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
+    trans_vs: ID3D11VertexShader,
+    trans_ps: ID3D11PixelShader,
     sampler: ID3D11SamplerState,
     blend: ID3D11BlendState,
     cb: ID3D11Buffer,
+    trans_cb: ID3D11Buffer,
     dummy_srv: ID3D11ShaderResourceView,
     placeholder_srv: ID3D11ShaderResourceView,
 }
@@ -677,9 +686,13 @@ fn get_or_create_picker_pipeline(
             let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi_dev).ok()?;
             let mut vs: Option<ID3D11VertexShader> = None;
             let mut ps: Option<ID3D11PixelShader> = None;
+            let mut trans_vs: Option<ID3D11VertexShader> = None;
+            let mut trans_ps: Option<ID3D11PixelShader> = None;
             dev.CreateVertexShader(&shaders.picker_vs, None, Some(&mut vs)).ok()?;
             dev.CreatePixelShader(&shaders.picker_ps, None, Some(&mut ps)).ok()?;
-            let (vs, ps) = (vs?, ps?);
+            dev.CreateVertexShader(&shaders.trans_vs, None, Some(&mut trans_vs)).ok()?;
+            dev.CreatePixelShader(&shaders.trans_ps, None, Some(&mut trans_ps)).ok()?;
+            let (vs, ps, trans_vs, trans_ps) = (vs?, ps?, trans_vs?, trans_ps?);
 
             let samp_desc = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
@@ -718,6 +731,15 @@ fn get_or_create_picker_pipeline(
             let mut cb: Option<ID3D11Buffer> = None;
             dev.CreateBuffer(&cb_desc, None, Some(&mut cb)).ok()?;
             let cb = cb?;
+            let trans_cb_desc = D3D11_BUFFER_DESC {
+                ByteWidth: std::mem::size_of::<TransitionCB>() as u32,
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                ..Default::default()
+            };
+            let mut trans_cb: Option<ID3D11Buffer> = None;
+            dev.CreateBuffer(&trans_cb_desc, None, Some(&mut trans_cb)).ok()?;
+            let trans_cb = trans_cb?;
 
             let dummy_img = RgbaImage {
                 width: 1,
@@ -741,9 +763,12 @@ fn get_or_create_picker_pipeline(
                 dcomp,
                 vs,
                 ps,
+                trans_vs,
+                trans_ps,
                 sampler,
                 blend,
                 cb,
+                trans_cb,
                 dummy_srv,
                 placeholder_srv,
             };
@@ -1279,16 +1304,24 @@ fn run_picker_loop(
 ) -> PickerExitAction {
     let perf_log_path = std::env::var("WALLFLOW_PERF_LOG").ok().filter(|s| !s.is_empty());
     let mon_count = all_monitors.len();
-    // Cover the FULL monitor bounds so Blurred/Wallpaper backdrops match Windows' wallpaper
-    // positioning pixel-for-pixel (and Expand morphs seamlessly to 100% monitor bounds).
-    // Chrome layout stays strictly inside `mon.work` so nothing collides with the taskbar.
-    let area = mon.bounds;
+    // Strictly bound the topmost Picker window to `mon.work` so it NEVER draws a single pixel
+    // over the taskbar at any frame! Behind a transparent taskbar, the synchronized Progman
+    // desktop-layer swapchain renders the exact continuation of every transition in real time.
+    let area = mon.work;
     let w = (area.right - area.left).max(320) as u32;
     let h = (area.bottom - area.top).max(240) as u32;
-    let work_left = (mon.work.left - mon.bounds.left) as f32;
-    let work_top = (mon.work.top - mon.bounds.top) as f32;
-    let work_w = (mon.work.right - mon.work.left).max(320) as f32;
-    let work_h = (mon.work.bottom - mon.work.top).max(240) as f32;
+    let work_left = 0.0_f32;
+    let work_top = 0.0_f32;
+    let work_w = w as f32;
+    let work_h = h as f32;
+    let mon_w_f = mon.width().max(1) as f32;
+    let mon_h_f = mon.height().max(1) as f32;
+    let mon_aspect = mon_w_f / mon_h_f;
+    let sub_origin_uv = [
+        (area.left - mon.bounds.left) as f32 / mon_w_f,
+        (area.top - mon.bounds.top) as f32 / mon_h_f,
+    ];
+    let sub_size_uv = [w as f32 / mon_w_f, h as f32 / mon_h_f];
     let mut wp_position = DesktopWallpaperPosition::Fill;
     let max_mon_w = all_monitors
         .iter()
@@ -1324,9 +1357,12 @@ fn run_picker_loop(
             dcomp,
             vs,
             ps,
+            trans_vs,
+            trans_ps,
             sampler,
             blend,
             cb,
+            trans_cb,
             dummy_srv,
             placeholder_srv,
             ..
@@ -2027,9 +2063,9 @@ fn run_picker_loop(
                         DownloadMsg::Done(local_path) => {
                             download_status = None;
                             finished = true;
-                            let expand_here = cfg.transition == TransitionKind::Expand
-                                && (cfg.target_monitor < 0 || Some(cfg.target_monitor as usize) == active_mon_idx);
-                            if expand_here {
+                            let unified_here =
+                                cfg.target_monitor < 0 || Some(cfg.target_monitor as usize) == active_mon_idx;
+                            if unified_here {
                                 start_predecode(local_path.clone(), &mut last_predecoded_path, &predecode_gen, &predecoded_new_slot);
                                 let hero_slot = drawn_slots.iter().find(|s| s.rel_step == 0);
                                 let start_pose = hero_slot.map(|s| s.pose).unwrap_or_else(|| {
@@ -2041,11 +2077,41 @@ fn run_picker_loop(
                                     .filter(|s| Some(s.item_idx) != item_idx)
                                     .map(|s| (s.item_idx, s.pose, s.offset))
                                     .collect();
+                                let resolved_tr = if cfg.transition == TransitionKind::Random {
+                                    use rand::Rng;
+                                    let mut rng = rand::thread_rng();
+                                    TransitionKind::CONCRETE[rng.gen_range(0..TransitionKind::CONCRETE.len())]
+                                } else {
+                                    cfg.transition
+                                };
+                                let tr_dur = if cfg.reduce_motion {
+                                    REDUCE_MOTION_DURATION_SECS
+                                } else if resolved_tr == TransitionKind::Expand {
+                                    EXPAND_DURATION_SECS
+                                } else {
+                                    cfg.duration_secs.clamp(0.25, 2.0)
+                                };
+                                let card_origin = CardOriginSpec {
+                                    center_uv: [
+                                        sub_origin_uv[0] + (start_pose.x / wf) * sub_size_uv[0],
+                                        sub_origin_uv[1] + (start_pose.y / hf) * sub_size_uv[1],
+                                    ],
+                                    half_uv: [
+                                        (start_pose.w * start_pose.scale * 0.5) / mon_w_f,
+                                        (start_pose.h * start_pose.scale * 0.5) / mon_h_f,
+                                    ],
+                                    skew_x: start_pose.skew_x,
+                                    rot_rad: start_pose.rot.to_radians(),
+                                    rad_uv: start_pose.corner_rad / mon_h_f,
+                                };
                                 expand_state = Some(ExpandState {
                                     phase: if cfg.reduce_motion { ExpandPhase::WaitDesktop } else { ExpandPhase::Growing },
                                     item_idx,
                                     path: local_path,
                                     target_monitor_override: None,
+                                    transition: resolved_tr,
+                                    duration_secs: tr_dur,
+                                    card_origin,
                                     start_pose,
                                     started_at: Instant::now(),
                                     progress_t: if cfg.reduce_motion { 1.0 } else { 0.0 },
@@ -2344,18 +2410,24 @@ fn run_picker_loop(
                     scroll_spring.omega = OMEGA_SCROLL;
                     scroll_spring.set_target(scroll_spring.pos.round());
                 }
-                // Mid-flight interruptibility during Expand (before desktop handoff commits at ~220 ms)
+                // Mid-flight interruptibility during active card transition (before desktop commit window)
                 if let Some(ref mut exp) = expand_state {
-                    let can_cancel = exp.phase == ExpandPhase::Growing && !exp.handoff_spawned;
+                    let can_cancel = exp.phase == ExpandPhase::Growing && exp.progress_t < 0.36;
                     match ev {
                         PickerEvent::KeyDown(vk, _, _) if can_cancel => match vk {
                             0x1B => {
+                                if exp.handoff_spawned {
+                                    let _ = cancel_active_transition();
+                                }
                                 let cur_b = expand_bezier(exp.progress_t);
                                 exp.phase = ExpandPhase::Reversing;
                                 exp.reverse_spring = Spring1D::new(cur_b, OMEGA_OPEN);
                                 exp.reverse_spring.set_target(0.0);
                             }
                             0x27 | 0x28 | 0x44 => {
+                                if exp.handoff_spawned {
+                                    let _ = cancel_active_transition();
+                                }
                                 let cur_b = expand_bezier(exp.progress_t);
                                 exp.phase = ExpandPhase::Reversing;
                                 exp.reverse_spring = Spring1D::new(cur_b, OMEGA_OPEN);
@@ -2365,6 +2437,9 @@ fn run_picker_loop(
                                 }
                             }
                             0x25 | 0x26 | 0x41 => {
+                                if exp.handoff_spawned {
+                                    let _ = cancel_active_transition();
+                                }
                                 let cur_b = expand_bezier(exp.progress_t);
                                 exp.phase = ExpandPhase::Reversing;
                                 exp.reverse_spring = Spring1D::new(cur_b, OMEGA_OPEN);
@@ -2376,6 +2451,9 @@ fn run_picker_loop(
                             _ => {}
                         },
                         PickerEvent::Wheel(delta) if can_cancel => {
+                            if exp.handoff_spawned {
+                                let _ = cancel_active_transition();
+                            }
                             let cur_b = expand_bezier(exp.progress_t);
                             exp.phase = ExpandPhase::Reversing;
                             exp.reverse_spring = Spring1D::new(cur_b, OMEGA_OPEN);
@@ -2386,6 +2464,9 @@ fn run_picker_loop(
                             }
                         }
                         PickerEvent::MouseDown(_, _) if can_cancel => {
+                            if exp.handoff_spawned {
+                                let _ = cancel_active_transition();
+                            }
                             let cur_b = expand_bezier(exp.progress_t);
                             exp.phase = ExpandPhase::Reversing;
                             exp.reverse_spring = Spring1D::new(cur_b, OMEGA_OPEN);
@@ -3040,6 +3121,10 @@ fn run_picker_loop(
                                             new_img: pre_match,
                                             predecoded_old: None,
                                             reduce_motion: cfg.reduce_motion,
+                                            transition: TransitionKind::Expand,
+                                            duration_secs: 0.34,
+                                            started_at: Instant::now(),
+                                            card_origin: None,
                                             reveal_new: Arc::new(AtomicBool::new(true)),
                                         });
                                         toast_text = format!("Sent to Monitor {}", target_idx + 1);
@@ -3118,9 +3203,11 @@ fn run_picker_loop(
 
             if let Some((apply_path, clicked_item_idx, mon_override)) = trigger_apply_local {
                 let effective_target = mon_override.unwrap_or(cfg.target_monitor);
-                let expand_here = cfg.transition == TransitionKind::Expand
-                    && (effective_target < 0 || Some(effective_target as usize) == active_mon_idx);
-                if expand_here {
+                // EVERY transition (Expand, Ripple, Circle, Wave, Diagonal, Zoom, Burn, Random)
+                // launches directly from the selected card's exact rect/tilt when active monitor is targeted!
+                let unified_here =
+                    effective_target < 0 || Some(effective_target as usize) == active_mon_idx;
+                if unified_here {
                     start_predecode(apply_path.clone(), &mut last_predecoded_path, &predecode_gen, &predecoded_new_slot);
                     let chosen_slot = clicked_item_idx
                         .and_then(|idx| drawn_slots.iter().find(|s| s.item_idx == idx))
@@ -3134,6 +3221,34 @@ fn run_picker_loop(
                         .filter(|s| Some(s.item_idx) != chosen_idx)
                         .map(|s| (s.item_idx, s.pose, s.offset))
                         .collect();
+
+                    let resolved_tr = if cfg.transition == TransitionKind::Random {
+                        use rand::Rng;
+                        let mut rng = rand::thread_rng();
+                        TransitionKind::CONCRETE[rng.gen_range(0..TransitionKind::CONCRETE.len())]
+                    } else {
+                        cfg.transition
+                    };
+                    let tr_dur = if cfg.reduce_motion {
+                        REDUCE_MOTION_DURATION_SECS
+                    } else if resolved_tr == TransitionKind::Expand {
+                        EXPAND_DURATION_SECS
+                    } else {
+                        cfg.duration_secs.clamp(0.25, 2.0)
+                    };
+                    let card_origin = CardOriginSpec {
+                        center_uv: [
+                            sub_origin_uv[0] + (start_pose.x / wf) * sub_size_uv[0],
+                            sub_origin_uv[1] + (start_pose.y / hf) * sub_size_uv[1],
+                        ],
+                        half_uv: [
+                            (start_pose.w * start_pose.scale * 0.5) / mon_w_f,
+                            (start_pose.h * start_pose.scale * 0.5) / mon_h_f,
+                        ],
+                        skew_x: start_pose.skew_x,
+                        rot_rad: start_pose.rot.to_radians(),
+                        rad_uv: start_pose.corner_rad / mon_h_f,
+                    };
 
                     // Grab predecoded full-res image IMMEDIATELY if ready (0ms disk I/O on UI thread!)
                     let mut full_srv = None;
@@ -3156,6 +3271,9 @@ fn run_picker_loop(
                         item_idx: chosen_idx,
                         path: apply_path,
                         target_monitor_override: mon_override,
+                        transition: resolved_tr,
+                        duration_secs: tr_dur,
+                        card_origin,
                         start_pose,
                         started_at: Instant::now(),
                         progress_t: if cfg.reduce_motion { 1.0 } else { 0.0 },
@@ -3365,10 +3483,11 @@ fn run_picker_loop(
 
                 match exp.phase {
                     ExpandPhase::Growing => {
-                        exp.progress_t = (exp.started_at.elapsed().as_secs_f32() / EXPAND_DURATION_SECS).clamp(0.0, 1.0);
-                        // Spawn Progman desktop-layer handoff at ~220 ms (past cancel window) even if
-                        // predecode hasn't finished yet (background handoff decodes off UI thread!).
-                        if !exp.handoff_spawned && exp.progress_t >= 0.44 {
+                        exp.progress_t = (exp.started_at.elapsed().as_secs_f32() / exp.duration_secs).clamp(0.0, 1.0);
+                        // Spawn synchronized Progman desktop-layer transition right after the brief
+                        // cancel window (~18%) so the area BEHIND the transparent taskbar transforms
+                        // in 100% real-time lockstep with the work-area Picker overlay!
+                        if !exp.handoff_spawned && exp.progress_t >= 0.18 {
                             let pre_old = predecoded_old_slot.lock().ok().and_then(|mut g| g.take());
                             exp.desktop_ready = spawn_expand_desktop_handoff(ExpandHandoffRequest {
                                 active_monitor: mon,
@@ -3378,12 +3497,14 @@ fn run_picker_loop(
                                 new_img: exp.full_img_arc.clone(),
                                 predecoded_old: pre_old,
                                 reduce_motion: cfg.reduce_motion,
+                                transition: exp.transition,
+                                duration_secs: exp.duration_secs,
+                                started_at: exp.started_at,
+                                card_origin: Some(exp.card_origin),
                                 reveal_new: exp.reveal_new.clone(),
                             });
                             exp.handoff_spawned = true;
                         }
-                        // Signal the desktop-layer handoff to flip 0 -> 1 right as the growing card
-                        // reaches full monitor bounds (~490 ms) so 350 ms margins stay 100% OLD!
                         if exp.progress_t >= 0.98 {
                             exp.reveal_new.store(true, Ordering::Release);
                         }
@@ -3411,6 +3532,10 @@ fn run_picker_loop(
                                 new_img: exp.full_img_arc.clone(),
                                 predecoded_old: pre_old,
                                 reduce_motion: cfg.reduce_motion,
+                                transition: exp.transition,
+                                duration_secs: exp.duration_secs,
+                                started_at: exp.started_at,
+                                card_origin: Some(exp.card_origin),
                                 reveal_new: exp.reveal_new.clone(),
                             });
                             exp.handoff_spawned = true;
@@ -3788,15 +3913,10 @@ fn run_picker_loop(
             let is_clean_edges = cfg.card_edges == CardEdges::Clean;
             if let Some(ref exp) = expand_state {
                 // 3a. Side cards drift outward and fade smoothly (still ~45% visible at 150 ms, gone by 280 ms).
-                let (b, side_t) = match exp.phase {
-                    ExpandPhase::Growing => {
-                        (expand_bezier(exp.progress_t), (exp.progress_t / 0.56).clamp(0.0, 1.0))
-                    }
-                    ExpandPhase::Reversing => {
-                        let rb = exp.reverse_spring.pos.clamp(0.0, 1.0);
-                        (rb, (rb * 1.4).clamp(0.0, 1.0))
-                    }
-                    ExpandPhase::WaitDesktop | ExpandPhase::SoftReturn => (1.0, 1.0),
+                let side_t = match exp.phase {
+                    ExpandPhase::Growing => (exp.progress_t / 0.56).clamp(0.0, 1.0),
+                    ExpandPhase::Reversing => (exp.reverse_spring.pos.clamp(0.0, 1.0) * 1.4).clamp(0.0, 1.0),
+                    ExpandPhase::WaitDesktop | ExpandPhase::SoftReturn => 1.0,
                 };
                 let side_smooth = side_t * side_t * (3.0 - 2.0 * side_t);
                 let side_alpha = 1.0 - side_smooth;
@@ -3844,21 +3964,20 @@ fn run_picker_loop(
                     }
                 }
 
-                // 3b. Expanding selected card: grows from exact start rect -> full monitor bounds,
-                // smoothly morphing aspect ratio via UniformToFill center-cropping (never stretched!),
-                // then fades 1.0 -> 0.0 during SoftReturn over the pixel-identical Progman desktop layer.
-                let start_w = exp.start_pose.w * exp.start_pose.scale;
-                let start_h = exp.start_pose.h * exp.start_pose.scale;
-                let cur_w = start_w + (wf - start_w) * b;
-                let cur_h = start_h + (hf - start_h) * b;
-                let cur_x = exp.start_pose.x + (wf * 0.5 - exp.start_pose.x) * b;
-                let cur_y = exp.start_pose.y + (hf * 0.5 - exp.start_pose.y) * b;
-                let cur_rad = exp.start_pose.corner_rad * (1.0 - b);
-                let cur_skew = exp.start_pose.skew_x * (1.0 - b);
-                let cur_border = exp.start_pose.border_px * (1.0 - (b * 2.5).min(1.0));
-                let start_shadow = if is_clean_edges { 0.18 } else { 0.38 };
-                let cur_shadow = start_shadow * (1.0 - ease_out_cubic(((b - 0.65) / 0.35).clamp(0.0, 1.0)));
-
+                // 3b. Unified Card-Origin Transition Shader (ALL 7 effects start from exact selected card,
+                // strictly bounded to `mon.work` so it NEVER draws over the taskbar, while Progman runs
+                // the identical shader in lockstep underneath the transparent taskbar!).
+                let tr_eased = match exp.phase {
+                    ExpandPhase::Growing => {
+                        if exp.transition == TransitionKind::Expand {
+                            expand_bezier(exp.progress_t)
+                        } else {
+                            ease_out_cubic(exp.progress_t)
+                        }
+                    }
+                    ExpandPhase::Reversing => exp.reverse_spring.pos.clamp(0.0, 1.0),
+                    ExpandPhase::WaitDesktop | ExpandPhase::SoftReturn => 1.0,
+                };
                 let hero_opacity = if exp.phase == ExpandPhase::SoftReturn {
                     let sr_dur = if cfg.reduce_motion {
                         REDUCE_MOTION_DURATION_SECS
@@ -3869,8 +3988,6 @@ fn run_picker_loop(
                         .soft_return_start
                         .map(|s| (s.elapsed().as_secs_f32() / sr_dur).clamp(0.0, 1.0))
                         .unwrap_or(1.0);
-                    // Smooth S-curve so at 500 ms the card holds full screen cleanly, then
-                    // open apps, icons, and taskbar glide back softly over 500..660 ms.
                     let smooth_st = st * st * (3.0 - 2.0 * st);
                     1.0 - smooth_st
                 } else {
@@ -3889,36 +4006,41 @@ fn run_picker_loop(
                     } else {
                         (placeholder_srv.clone(), 1, 1)
                     };
-                    let uv_sc = uv_scale_uniform_to_fill(
-                        cur_w.round().max(1.0) as u32,
-                        cur_h.round().max(1.0) as u32,
+                    let new_uv_full = uv_scale_uniform_to_fill(
+                        mon.width() as u32,
+                        mon.height() as u32,
                         tex_w,
                         tex_h,
                     );
-                    let card_cb = CardCB {
-                        viewport_size: [wf, hf],
-                        center_px: [cur_x, cur_y],
-                        half_size_px: [cur_w * 0.5, cur_h * 0.5],
-                        uv_scale: uv_sc,
-                        rotation_rad: 0.0,
-                        skew_x: cur_skew,
-                        tilt_y: 0.0,
-                        corner_rad_px: cur_rad,
-                        opacity: hero_opacity,
-                        border_px: cur_border,
-                        depth_dim: 1.0,
-                        shadow_strength: cur_shadow,
-                        border_color: [cur_accent[0], cur_accent[1], cur_accent[2], 0.78],
-                        pass_mode: 0.0,
-                        backdrop_dim: 0.0,
-                        uv_offset: [0.0, 0.0],
-                        wp_pos_mode: 0.0,
-                        light_pos_norm: [0.0, 0.0],
-                            sheen_strength: 0.0,
+                    let mode_f = if cfg.reduce_motion {
+                        7.0
+                    } else {
+                        (exp.transition as u32) as f32
                     };
-                    ctx.UpdateSubresource(&cb, 0, None, &card_cb as *const _ as *const _, 0, 0);
-                    ctx.PSSetShaderResources(0, Some(&[Some(tex_srv)]));
-                    ctx.Draw(4, 0);
+                    let tcb = TransitionCB::from_card(
+                        tr_eased,
+                        mode_f,
+                        mon_aspect,
+                        [1.0, 1.0],
+                        new_uv_full,
+                        exp.card_origin,
+                        true,
+                        hero_opacity,
+                        sub_origin_uv,
+                        sub_size_uv,
+                    );
+                    ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    ctx.VSSetShader(&trans_vs, None);
+                    ctx.PSSetShader(&trans_ps, None);
+                    ctx.PSSetConstantBuffers(0, Some(&[Some(trans_cb.clone())]));
+                    ctx.UpdateSubresource(&trans_cb, 0, None, &tcb as *const _ as *const _, 0, 0);
+                    ctx.PSSetShaderResources(0, Some(&[Some(dummy_srv.clone()), Some(tex_srv)]));
+                    ctx.Draw(3, 0);
+                    // Restore card shader pipeline state for any remaining draws (e.g. ThrowAnim)
+                    ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                    ctx.VSSetShader(&vs, None);
+                    ctx.PSSetShader(&ps, None);
+                    ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
                 }
 
                 // Feature 3 (Monitor Throw): flying card ghost gliding smoothly toward target monitor bezel
@@ -4836,10 +4958,13 @@ fn run_picker_loop(
         drop(dummy_srv);
         drop(placeholder_srv);
         drop(cb);
+        drop(trans_cb);
         drop(blend);
         drop(sampler);
         drop(ps);
         drop(vs);
+        drop(trans_ps);
+        drop(trans_vs);
 
         if device_lost {
             release_cached_picker_factories();
@@ -5290,7 +5415,7 @@ fn backdrop_uv_for_windows_position(
     let sa = mw / mh;
     let ia = iw / ih;
 
-    match pos {
+    let (base_sc, base_off, pos_mode) = match pos {
         DesktopWallpaperPosition::Fill => (uv_scale_uniform_to_fill(mon.width() as u32, mon.height() as u32, img_w, img_h), [0.0, 0.0], 0.0),
         DesktopWallpaperPosition::Stretch => ([1.0, 1.0], [0.0, 0.0], 0.0),
         DesktopWallpaperPosition::Fit => {
@@ -5311,6 +5436,27 @@ fn backdrop_uv_for_windows_position(
             let mon_cy_frac = ((mon.bounds.top - min_y) as f32 + mh * 0.5) / vh - 0.5;
             ([fill[0] * (mw / vw), fill[1] * (mh / vh)], [mon_cx_frac * fill[0], mon_cy_frac * fill[1]], 0.0)
         }
+    };
+    // Map `mon.work` sub-rect into `mon.bounds` so work-area backdrop aligns pixel-for-pixel!
+    let sub_ox = (mon.work.left - mon.bounds.left) as f32 / mw;
+    let sub_oy = (mon.work.top - mon.bounds.top) as f32 / mh;
+    let sub_sx = (mon.work.right - mon.work.left).max(1) as f32 / mw;
+    let sub_sy = (mon.work.bottom - mon.work.top).max(1) as f32 / mh;
+    if pos_mode > 1.5 {
+        // Tile mode uses `frac(rawUv * UvScale + UvOffset)`
+        (
+            [base_sc[0] * sub_sx, base_sc[1] * sub_sy],
+            [base_off[0] + sub_ox * base_sc[0], base_off[1] + sub_oy * base_sc[1]],
+            pos_mode,
+        )
+    } else {
+        let shift_x = (sub_ox + 0.5 * sub_sx - 0.5) * base_sc[0];
+        let shift_y = (sub_oy + 0.5 * sub_sy - 0.5) * base_sc[1];
+        (
+            [base_sc[0] * sub_sx, base_sc[1] * sub_sy],
+            [base_off[0] + shift_x, base_off[1] + shift_y],
+            pos_mode,
+        )
     }
 }
 
@@ -6383,5 +6529,12 @@ mod tests {
         let g1 = crate::transition::cancel_active_transition();
         let g2 = crate::transition::cancel_active_transition();
         assert!(g2 > g1);
+    }
+
+    #[test]
+    fn hlsl_shaders_compile_with_d3dcompile() {
+        let sc = crate::shaders::get_shader_bytecodes().expect("HLSL shaders must compile cleanly");
+        assert!(!sc.trans_vs.is_empty() && !sc.trans_ps.is_empty());
+        assert!(!sc.picker_vs.is_empty() && !sc.picker_ps.is_empty());
     }
 }

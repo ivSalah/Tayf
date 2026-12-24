@@ -175,7 +175,8 @@ pub fn get_shader_bytecodes() -> Result<&'static ShaderBytecodes, String> {
     }
 }
 
-/// Direct3D 11 HLSL Shader Model 5.0 (vs_5_0 + ps_5_0) for full-screen GPU wallpaper transitions.
+/// Direct3D 11 HLSL Shader Model 5.0 (vs_5_0 + ps_5_0) for full-screen & unified card-origin
+/// GPU wallpaper transitions.
 /// Modes: 0=Circle, 1=Ripple, 2=Wave, 3=Diagonal, 4=Zoom, 5=Burn, 6=Expand, 7=Crossfade.
 pub const TRANSITION_HLSL: &str = r#"
 Texture2D oldTex : register(t0);
@@ -188,11 +189,24 @@ cbuffer TransitionCB : register(b0)
     float Mode;
     float Aspect;
     float Feather;
+
     float2 Origin;
     float2 OldUvScale;
+
     float2 NewUvScale;
     float Intensity;
-    float Pad0;
+    float HasCard;         // 1.0 when starting directly from a selected Picker card
+
+    float2 CardCenterUv;   // Selected card center in full-monitor UV (0..1)
+    float2 CardHalfUv;     // Selected card half-size in full-monitor UV
+
+    float CardSkewX;
+    float CardRotRad;
+    float CardRadUv;       // Corner radius in UV-height units
+    float AlphaMaskOnly;   // 0.0 = opaque desktop (old->new), 1.0 = premultiplied Picker work-area layer
+
+    float2 SubRectOriginUv; // Work-area origin inside full monitor UV (0,0 on desktop layer)
+    float2 SubRectSizeUv;   // Work-area size inside full monitor UV (1,1 on desktop layer)
 };
 
 struct VSOut
@@ -239,17 +253,195 @@ float fbm(float2 p)
     return v;
 }
 
+float sdRoundBox2(float2 p, float2 b, float r)
+{
+    float rr = min(r, min(b.x, b.y));
+    float2 q = abs(p) - b + rr;
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rr;
+}
+
 float4 sampleOld(float2 uv) { return oldTex.Sample(linSampler, saturate((uv - 0.5) * OldUvScale + 0.5)); }
 float4 sampleNew(float2 uv) { return newTex.Sample(linSampler, saturate((uv - 0.5) * NewUvScale + 0.5)); }
 
+// Samples the new wallpaper cropped smoothly from the exact card aspect ratio at p=0
+// to the full monitor UniformToFill crop at p=1 (never stretched!).
+float4 sampleCardCroppedNew(float2 uv, float2 boxCenter, float2 boxHalf, float skewX, float rotRad, float p)
+{
+    float2 rel = uv - boxCenter;
+    // Invert rotation & skew in aspect-corrected space
+    float2 relA = float2(rel.x * Aspect, rel.y);
+    float s = sin(-rotRad);
+    float c = cos(-rotRad);
+    float2 unrot = float2(relA.x * c - relA.y * s, relA.x * s + relA.y * c);
+    float2 unskew = float2(unrot.x - unrot.y * skewX, unrot.y);
+    float2 localUv = float2(unskew.x / max(boxHalf.x * Aspect * 2.0, 0.001), unskew.y / max(boxHalf.y * 2.0, 0.001)) + 0.5;
+
+    float boxAspect = (boxHalf.x * Aspect) / max(boxHalf.y, 0.001);
+    float imgAspect = (NewUvScale.y / max(NewUvScale.x, 0.001)) * Aspect;
+    float2 cropScale = (imgAspect > boxAspect)
+        ? float2(boxAspect / max(imgAspect, 0.001), 1.0)
+        : float2(1.0, imgAspect / max(boxAspect, 0.001));
+    float2 cardTexUv = saturate((localUv - 0.5) * cropScale + 0.5);
+    float2 fullTexUv = saturate((uv - 0.5) * NewUvScale + 0.5);
+    // Blend seamlessly into full monitor UV as the card fills the screen
+    float blendFull = smoothstep(0.62, 1.0, p);
+    return newTex.Sample(linSampler, lerp(cardTexUv, fullTexUv, blendFull));
+}
+
+// Signed distance in aspect-corrected UV units to the selected card (negative inside, 0 on border).
+float cardSdf(float2 uv, float2 boxCenter, float2 boxHalf, float skewX, float rotRad, float radUv)
+{
+    float2 rel = uv - boxCenter;
+    float2 relA = float2(rel.x * Aspect, rel.y);
+    float s = sin(-rotRad);
+    float c = cos(-rotRad);
+    float2 unrot = float2(relA.x * c - relA.y * s, relA.x * s + relA.y * c);
+    float2 unskew = float2(unrot.x - unrot.y * skewX, unrot.y);
+    return sdRoundBox2(unskew, float2(boxHalf.x * Aspect, boxHalf.y), radUv);
+}
+
+float4 finishPixel(float4 cOld, float3 newRgb, float mask, float overlayOpacity)
+{
+    float m = saturate(mask);
+    if (AlphaMaskOnly > 0.5)
+    {
+        float a = saturate(m * overlayOpacity);
+        if (a <= 0.001) discard;
+        return float4(saturate(newRgb) * a, a);
+    }
+    return float4(saturate(lerp(cOld.rgb, newRgb, m)), 1.0);
+}
+
 float4 PSMain(VSOut inp) : SV_Target
 {
-    float2 uv = inp.uv;
+    // Map local viewport UV into full-monitor UV so work-area Picker & full-monitor Progman
+    // align pixel-for-pixel at the taskbar edge!
+    float2 uv = SubRectOriginUv + inp.uv * SubRectSizeUv;
     float p = saturate(Progress);
     float f = max(0.004, Feather);
     float k = max(0.1, Intensity);
     int mode = (int)(Mode + 0.5);
 
+    if (mode == 7) // Pure smooth crossfade (secondary monitors & Reduce Motion)
+    {
+        float4 cOld = sampleOld(uv);
+        float4 cNew = sampleNew(uv);
+        return finishPixel(cOld, cNew.rgb, p, k);
+    }
+
+    // ---- UNIFIED CARD-ORIGIN TRANSITIONS (HasCard > 0.5): ALL 7 effects start from exact card! ----
+    if (HasCard > 0.5)
+    {
+        float2 curCenter = lerp(CardCenterUv, float2(0.5, 0.5), p);
+        float2 curHalf   = lerp(CardHalfUv, float2(0.5, 0.5), p);
+        float curSkew    = CardSkewX * (1.0 - p);
+        float curRot     = CardRotRad * (1.0 - p);
+        float curRad     = CardRadUv * (1.0 - p);
+        float4 cOld      = (AlphaMaskOnly > 0.5) ? float4(0.0, 0.0, 0.0, 0.0) : sampleOld(uv);
+        float maxDiag    = length(float2(Aspect, 1.0)) + f * 2.5 + 0.12;
+
+        if (mode == 6) // Expand (calm growth from exact card rect -> full monitor)
+        {
+            float d = cardSdf(uv, curCenter, curHalf, curSkew, curRot, curRad);
+            float aa = max(0.0014, f * 0.03);
+            float m = 1.0 - smoothstep(-aa, aa, d);
+            float4 cNew = sampleCardCroppedNew(uv, curCenter, curHalf, curSkew, curRot, p);
+            return finishPixel(cOld, cNew.rgb, m, k);
+        }
+
+        // Initial card SDF (exact card shape at p=0)
+        float d0 = cardSdf(uv, CardCenterUv, CardHalfUv, CardSkewX * (1.0 - smoothstep(0.0, 0.45, p)), CardRotRad * (1.0 - smoothstep(0.0, 0.45, p)), CardRadUv * (1.0 - smoothstep(0.0, 0.55, p)));
+        float4 cNewCard = sampleCardCroppedNew(uv, curCenter, curHalf, curSkew, curRot, p);
+
+        if (mode == 0) // Circle: morphs smoothly from exact card perimeter into expanding circle
+        {
+            float radGrow = p * maxDiag;
+            float dCircle = length((uv - CardCenterUv) * float2(Aspect, 1.0)) - radGrow;
+            float dBlend = lerp(d0 - radGrow, dCircle, smoothstep(0.0, 0.40, p));
+            float edgeF = lerp(0.002, f * 0.85, smoothstep(0.0, 0.25, p));
+            float m = 1.0 - smoothstep(-edgeF, edgeF, dBlend);
+            return finishPixel(cOld, cNewCard.rgb, m, k);
+        }
+        if (mode == 1) // Ripple: liquid concentric waves erupting from the exact card perimeter
+        {
+            float radGrow = p * maxDiag;
+            float edge = d0 - radGrow;
+            float waveEnv = sin(p * 3.14159265);
+            float band = exp(-(edge * edge) * 180.0) * waveEnv;
+            float ring2 = exp(-((edge + 0.055) * (edge + 0.055)) * 280.0) * waveEnv * 0.45;
+            float2 delta = (uv - CardCenterUv) * float2(Aspect, 1.0);
+            float dist = length(delta);
+            float2 dir = dist > 0.0001 ? normalize(delta) : float2(0.0, 0.0);
+            float2 off = dir * (band + ring2) * 0.022 / float2(Aspect, 1.0);
+            float edgeF = lerp(0.002, f * 0.80, smoothstep(0.0, 0.20, p));
+            float m = 1.0 - smoothstep(-edgeF, edgeF, edge);
+            float4 cNewR = sampleCardCroppedNew(uv + off, curCenter, curHalf, curSkew, curRot, p);
+            float4 cOldR = (AlphaMaskOnly > 0.5) ? cOld : sampleOld(uv - off);
+            float3 litNew = cNewR.rgb + (band * 0.08 + ring2 * 0.04);
+            return finishPixel(cOldR, litNew, m, k);
+        }
+        if (mode == 2) // Wave: fluid sinusoidal wave sweeping outward from the card's edges
+        {
+            float waveEnv = sin(p * 3.14159265);
+            float wOffset = sin(uv.y * 10.5 + p * 9.0) * 0.048 * waveEnv;
+            float radGrow = p * (maxDiag + 0.08);
+            float edge = d0 - radGrow + wOffset;
+            float edgeF = lerp(0.002, f * 0.90, smoothstep(0.0, 0.22, p));
+            float m = 1.0 - smoothstep(-edgeF, edgeF, edge);
+            float sheen = exp(-pow(edge / max(f * 1.1, 0.015), 2.0)) * waveEnv * 0.06;
+            return finishPixel(cOld, cNewCard.rgb + sheen, m, k);
+        }
+        if (mode == 3) // Diagonal: angled sweep expanding outward from the card with specular sheen
+        {
+            float2 dRel = (uv - CardCenterUv) * float2(Aspect, 1.0);
+            float diagBias = (dRel.x * 0.72 + dRel.y * 0.34) * 0.36;
+            float radGrow = p * (maxDiag + 0.28);
+            float edge = d0 + diagBias * smoothstep(0.0, 0.35, p) - radGrow;
+            float edgeF = lerp(0.002, f * 0.85, smoothstep(0.0, 0.20, p));
+            float m = 1.0 - smoothstep(-edgeF, edgeF, edge);
+            float sheen = exp(-pow(edge / max(f * 1.3, 0.02), 2.0)) * sin(p * 3.14159265) * 0.08;
+            return finishPixel(cOld, cNewCard.rgb + sheen, m, k);
+        }
+        if (mode == 4) // Zoom: card expands smoothly with depth zoom on both new & old layers
+        {
+            float zNew = lerp(1.07, 1.0, p);
+            float zOld = lerp(1.0, 0.96, p);
+            float2 zUvNew = (uv - curCenter) / zNew + curCenter;
+            float2 zUvOld = (uv - 0.5) / zOld + 0.5;
+            float d = cardSdf(uv, curCenter, curHalf, curSkew, curRot, curRad);
+            float edgeF = lerp(0.002, f * 0.40, smoothstep(0.0, 0.5, p));
+            float m = 1.0 - smoothstep(-edgeF, edgeF, d);
+            float4 cNewZ = sampleCardCroppedNew(zUvNew, curCenter, curHalf, curSkew, curRot, p);
+            float4 cOldZ = (AlphaMaskOnly > 0.5) ? cOld : sampleOld(zUvOld);
+            return finishPixel(cOldZ, cNewZ.rgb, m, k);
+        }
+        // 5: Burn — ember ring ignites right along the exact card border and burns outward!
+        {
+            float n = fbm(uv * float2(Aspect * 4.8, 4.8));
+            float waveEnv = sin(p * 3.14159265);
+            float radGrow = p * (maxDiag + 0.30);
+            float field = d0 + (n - 0.5) * 0.36 * smoothstep(0.0, 0.25, p) - radGrow;
+            float edgeF = lerp(0.002, 0.045, smoothstep(0.0, 0.22, p));
+            float burned = 1.0 - smoothstep(-edgeF, edgeF, field);
+            float charEdge = exp(-pow(field / 0.046, 2.0)) * waveEnv;
+            float hotCore = exp(-pow((field + 0.014) / 0.019, 2.0)) * waveEnv;
+            float4 cOldB = cOld;
+            cOldB.rgb *= (1.0 - charEdge * 0.70);
+            float3 emberRgb = float3(1.0, 0.36, 0.05) * charEdge * 1.15 + float3(1.0, 0.92, 0.55) * hotCore * 1.05;
+            if (AlphaMaskOnly > 0.5)
+            {
+                float glowA = saturate(max(burned, (charEdge * 0.85 + hotCore * 0.95)));
+                float3 col = lerp(emberRgb, cNewCard.rgb + emberRgb * 0.65, burned);
+                float a = saturate(glowA * k);
+                if (a <= 0.001) discard;
+                return float4(saturate(col) * a, a);
+            }
+            float3 res = lerp(cOldB.rgb, cNewCard.rgb, burned) + emberRgb;
+            return float4(saturate(res), 1.0);
+        }
+    }
+
+    // ---- STANDALONE FULL-SCREEN MODES (e.g. Alt+Shift+W Random outside Picker) ----
     if (mode == 0) // Circle
     {
         float2 d = (uv - Origin) * float2(Aspect, 1.0);
@@ -258,7 +450,7 @@ float4 PSMain(VSOut inp) : SV_Target
         float m = 1.0 - smoothstep(r - f, r + f, length(d));
         return lerp(sampleOld(uv), sampleNew(uv), m);
     }
-    if (mode == 1) // Ripple (default)
+    if (mode == 1) // Ripple
     {
         float2 delta = (uv - Origin) * float2(Aspect, 1.0);
         float dist = length(delta);
@@ -298,14 +490,13 @@ float4 PSMain(VSOut inp) : SV_Target
         float zOld = lerp(1.0, 1.0 - 0.03 * k, p);
         return lerp(sampleOld((uv - 0.5) / zOld + 0.5), sampleNew((uv - 0.5) / zNew + 0.5), p);
     }
-    if (mode == 6) // Expand standalone fallback (centered cropped card growing to full screen)
+    if (mode == 6) // Expand standalone fallback
     {
         float2 halfBox = lerp(float2(0.14, 0.28), float2(0.50, 0.50), p);
         float2 d = abs(uv - 0.5) - halfBox;
         float dist = max(d.x, d.y);
         float aa = max(0.002, f * 0.12);
         float mask = 1.0 - smoothstep(-aa, aa, dist);
-        // Crop new texture uniformly inside the expanding box (never stretched)
         float2 localUv = saturate((uv - (0.5 - halfBox)) / max(halfBox * 2.0, float2(0.001, 0.001)));
         float boxAspect = (halfBox.x * Aspect) / max(halfBox.y, 0.001);
         float imgAspect = (NewUvScale.y / max(NewUvScale.x, 0.001)) * Aspect;
@@ -315,10 +506,6 @@ float4 PSMain(VSOut inp) : SV_Target
         float4 cNew = newTex.Sample(linSampler, saturate((localUv - 0.5) * cropScale + 0.5));
         float4 cOld = sampleOld(uv);
         return lerp(cOld, cNew, mask);
-    }
-    if (mode == 7) // Pure smooth crossfade (used for secondary monitors during Expand & Reduce Motion)
-    {
-        return lerp(sampleOld(uv), sampleNew(uv), p);
     }
     // 5: Burn
     {

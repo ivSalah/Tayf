@@ -335,21 +335,110 @@ pub fn self_test_transition_lock() -> Result<(), String> {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct TransitionCB {
-    progress: f32,
-    mode: f32,
-    aspect: f32,
-    feather: f32,
-    origin: [f32; 2],
-    old_uv_scale: [f32; 2],
-    new_uv_scale: [f32; 2],
-    intensity: f32,
-    pad0: f32,
+pub struct TransitionCB {
+    pub progress: f32,
+    pub mode: f32,
+    pub aspect: f32,
+    pub feather: f32,
+
+    pub origin: [f32; 2],
+    pub old_uv_scale: [f32; 2],
+
+    pub new_uv_scale: [f32; 2],
+    pub intensity: f32,
+    pub has_card: f32,
+
+    pub card_center_uv: [f32; 2],
+    pub card_half_uv: [f32; 2],
+
+    pub card_skew_x: f32,
+    pub card_rot_rad: f32,
+    pub card_rad_uv: f32,
+    pub alpha_mask_only: f32,
+
+    pub sub_rect_origin_uv: [f32; 2],
+    pub sub_rect_size_uv: [f32; 2],
+}
+
+impl TransitionCB {
+    pub fn fullscreen(
+        progress: f32,
+        mode: f32,
+        aspect: f32,
+        origin: [f32; 2],
+        old_uv_scale: [f32; 2],
+        new_uv_scale: [f32; 2],
+    ) -> Self {
+        Self {
+            progress,
+            mode,
+            aspect,
+            feather: FIXED_FEATHER,
+            origin,
+            old_uv_scale,
+            new_uv_scale,
+            intensity: FIXED_INTENSITY,
+            has_card: 0.0,
+            card_center_uv: [0.5, 0.5],
+            card_half_uv: [0.15, 0.25],
+            card_skew_x: 0.0,
+            card_rot_rad: 0.0,
+            card_rad_uv: 0.0,
+            alpha_mask_only: 0.0,
+            sub_rect_origin_uv: [0.0, 0.0],
+            sub_rect_size_uv: [1.0, 1.0],
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_card(
+        progress: f32,
+        mode: f32,
+        aspect: f32,
+        old_uv_scale: [f32; 2],
+        new_uv_scale: [f32; 2],
+        card: CardOriginSpec,
+        alpha_mask_only: bool,
+        overlay_opacity: f32,
+        sub_rect_origin_uv: [f32; 2],
+        sub_rect_size_uv: [f32; 2],
+    ) -> Self {
+        Self {
+            progress,
+            mode,
+            aspect,
+            feather: FIXED_FEATHER,
+            origin: card.center_uv,
+            old_uv_scale,
+            new_uv_scale,
+            intensity: if alpha_mask_only { overlay_opacity } else { FIXED_INTENSITY },
+            has_card: 1.0,
+            card_center_uv: card.center_uv,
+            card_half_uv: card.half_uv,
+            card_skew_x: card.skew_x,
+            card_rot_rad: card.rot_rad,
+            card_rad_uv: card.rad_uv,
+            alpha_mask_only: if alpha_mask_only { 1.0 } else { 0.0 },
+            sub_rect_origin_uv,
+            sub_rect_size_uv,
+        }
+    }
+}
+
+/// Exact monitor-UV geometry of the selected Picker card at `t = 0` so EVERY transition
+/// (Expand, Ripple, Circle, Wave, Diagonal, Zoom, Burn) launches seamlessly from that card.
+#[derive(Clone, Copy)]
+pub struct CardOriginSpec {
+    pub center_uv: [f32; 2],
+    pub half_uv: [f32; 2],
+    pub skew_x: f32,
+    pub rot_rad: f32,
+    pub rad_uv: f32,
 }
 
 // Compile-time verification that Rust TransitionCB matches HLSL cbuffer TransitionCB byte-for-byte.
 const _: () = {
-    assert!(std::mem::size_of::<TransitionCB>() == 48);
+    assert!(std::mem::size_of::<TransitionCB>() == 96);
     assert!(std::mem::offset_of!(TransitionCB, progress) == 0);
     assert!(std::mem::offset_of!(TransitionCB, mode) == 4);
     assert!(std::mem::offset_of!(TransitionCB, aspect) == 8);
@@ -358,7 +447,15 @@ const _: () = {
     assert!(std::mem::offset_of!(TransitionCB, old_uv_scale) == 24);
     assert!(std::mem::offset_of!(TransitionCB, new_uv_scale) == 32);
     assert!(std::mem::offset_of!(TransitionCB, intensity) == 40);
-    assert!(std::mem::offset_of!(TransitionCB, pad0) == 44);
+    assert!(std::mem::offset_of!(TransitionCB, has_card) == 44);
+    assert!(std::mem::offset_of!(TransitionCB, card_center_uv) == 48);
+    assert!(std::mem::offset_of!(TransitionCB, card_half_uv) == 56);
+    assert!(std::mem::offset_of!(TransitionCB, card_skew_x) == 64);
+    assert!(std::mem::offset_of!(TransitionCB, card_rot_rad) == 68);
+    assert!(std::mem::offset_of!(TransitionCB, card_rad_uv) == 72);
+    assert!(std::mem::offset_of!(TransitionCB, alpha_mask_only) == 76);
+    assert!(std::mem::offset_of!(TransitionCB, sub_rect_origin_uv) == 80);
+    assert!(std::mem::offset_of!(TransitionCB, sub_rect_size_uv) == 88);
 };
 
 /// Drop guard: syncs the Windows accent (only if the user opted in) when a transition exits.
@@ -396,9 +493,10 @@ pub struct ExpandHandoffRequest {
     pub new_img: Option<Arc<RgbaImage>>,
     pub predecoded_old: Option<Vec<(RECT, Arc<RgbaImage>)>>,
     pub reduce_motion: bool,
-    /// Signaled by the Picker once the expanding card reaches full monitor bounds (~490 ms)
-    /// so the desktop layer stays 100% OLD in the margins during 0..490 ms (matching storyboard panel 3)
-    /// and flips to 100% NEW in 1 frame right before the 500 ms soft return!
+    pub transition: TransitionKind,
+    pub duration_secs: f32,
+    pub started_at: Instant,
+    pub card_origin: Option<CardOriginSpec>,
     pub reveal_new: Arc<AtomicBool>,
 }
 
@@ -760,7 +858,12 @@ fn run_expand_desktop_handoff_inner(
             return;
         }
 
-        let draw_overlay = |ov: &MonitorOverlay, progress: f32, vsync: bool| -> bool {
+        let draw_overlay = |ov: &MonitorOverlay,
+                            progress: f32,
+                            mode_f: f32,
+                            card_opt: Option<CardOriginSpec>,
+                            vsync: bool|
+         -> bool {
             ctx.OMSetBlendState(None, None, 0xFFFFFFFF);
             ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             ctx.VSSetShader(&vs, None);
@@ -779,16 +882,29 @@ fn run_expand_desktop_handoff_inner(
             ctx.RSSetViewports(Some(&[vp]));
             ctx.OMSetRenderTargets(Some(&[Some(ov.rtv.clone())]), None);
 
-            let data = TransitionCB {
-                progress,
-                mode: 7.0, // Pure smooth crossfade (exact crop match at 1.0)
-                aspect: ov.width as f32 / ov.height.max(1) as f32,
-                feather: FIXED_FEATHER,
-                origin: ov.origin,
-                old_uv_scale: ov.old_uv_scale,
-                new_uv_scale: ov.new_uv_scale,
-                intensity: FIXED_INTENSITY,
-                pad0: 0.0,
+            let aspect = ov.width as f32 / ov.height.max(1) as f32;
+            let data = if let Some(card) = card_opt {
+                TransitionCB::from_card(
+                    progress,
+                    mode_f,
+                    aspect,
+                    ov.old_uv_scale,
+                    ov.new_uv_scale,
+                    card,
+                    false,
+                    1.0,
+                    [0.0, 0.0],
+                    [1.0, 1.0],
+                )
+            } else {
+                TransitionCB::fullscreen(
+                    progress,
+                    mode_f,
+                    aspect,
+                    ov.origin,
+                    ov.old_uv_scale,
+                    ov.new_uv_scale,
+                )
             };
             ctx.UpdateSubresource(&cb, 0, None, &data as *const _ as *const _, 0, 0);
             ctx.PSSetShaderResources(0, Some(&[Some(ov.old_srv.clone()), Some(new_srv.clone())]));
@@ -825,17 +941,42 @@ fn run_expand_desktop_handoff_inner(
         let reduce_motion = req.reduce_motion;
         let new_path_owned = req.new_path;
         let reveal_new = req.reveal_new;
+        let trans_kind = req.transition;
+        let trans_dur = if reduce_motion {
+            REDUCE_MOTION_DURATION_SECS
+        } else {
+            req.duration_secs.clamp(0.20, 2.50)
+        };
+        let started_at = req.started_at;
+        let card_origin = if reduce_motion { None } else { req.card_origin };
+        let active_mode_f = if reduce_motion || card_origin.is_none() {
+            7.0
+        } else {
+            (trans_kind as u32) as f32
+        };
         drop(new_img);
         drop(req.predecoded_old);
 
-        // Present initial desktop-layer frames BEFORE showing:
-        // Hold ALL monitors at 100% OLD (0.0) while the topmost Expand card is still growing
-        // (0..490 ms) so the margins outside the expanding card at 350 ms stay 100% pure OLD
-        // wallpaper + open apps + taskbar, matching storyboard panel 3 pixel-for-pixel!
-        let reveal_already = reveal_new.load(Ordering::Acquire) || reduce_motion;
+        let eval_progress = |raw_t: f32| -> f32 {
+            let t = raw_t.clamp(0.0, 1.0);
+            if reduce_motion {
+                ease_out_cubic(t)
+            } else if trans_kind == TransitionKind::Expand {
+                expand_bezier(t)
+            } else {
+                ease_out_cubic(t)
+            }
+        };
+
+        // Present initial desktop-layer frames BEFORE showing so there is ZERO flash on frame 0!
+        let init_raw = (started_at.elapsed().as_secs_f32() / trans_dur).clamp(0.0, 1.0);
+        let init_p = eval_progress(init_raw);
         for (ov, is_active) in &overlays {
-            let p0 = if *is_active && reveal_already { 1.0 } else { 0.0 };
-            let _ = draw_overlay(ov, p0, false);
+            if *is_active && card_origin.is_some() {
+                let _ = draw_overlay(ov, init_p, active_mode_f, card_origin, false);
+            } else {
+                let _ = draw_overlay(ov, 0.0, 7.0, None, false);
+            }
         }
         for (ov, _) in &overlays {
             let _ = ShowWindow(ov.hwnd, SW_SHOWNOACTIVATE);
@@ -875,41 +1016,9 @@ fn run_expand_desktop_handoff_inner(
         };
 
         let mut msg = MSG::default();
-        if !reveal_already {
-            let wait_reveal = Instant::now();
-            while !reveal_new.load(Ordering::Acquire)
-                && !is_canceled()
-                && wait_reveal.elapsed() < Duration::from_millis(800)
-            {
-                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-                pin_behind_defview(false);
-                check_fade_activity(&mut saw_explorer_fade);
-                let _ = DwmFlush();
-            }
-            if !is_canceled() {
-                for (ov, is_active) in &overlays {
-                    if *is_active {
-                        let _ = draw_overlay(ov, 1.0, false);
-                    }
-                }
-                pin_behind_defview(false);
-                let _ = DwmFlush();
-            }
-        }
-        desktop_ready.store(true, Ordering::Release);
-
-        // Smooth crossfade on any secondary monitors while active monitor holds steady at 100% new.
-        let has_secondary = overlays.iter().any(|(_, is_active)| !*is_active);
-        if has_secondary && !is_canceled() {
-            let dur = if reduce_motion {
-                REDUCE_MOTION_DURATION_SECS
-            } else {
-                0.320
-            };
-            let start = Instant::now();
+        // Synchronized real-time lockstep loop on Progman desktop layer (covers full monitor bounds
+        // INCLUDING behind the transparent taskbar, plus smooth crossfade on secondary monitors!).
+        if !is_canceled() {
             loop {
                 if is_canceled() {
                     break;
@@ -920,31 +1029,37 @@ fn run_expand_desktop_handoff_inner(
                 }
                 pin_behind_defview(false);
                 check_fade_activity(&mut saw_explorer_fade);
-                let raw_t = (start.elapsed().as_secs_f32() / dur).clamp(0.0, 1.0);
-                let eased = ease_out_cubic(raw_t);
+                let raw_t = (started_at.elapsed().as_secs_f32() / trans_dur).clamp(0.0, 1.0);
+                let eased = eval_progress(raw_t);
+                let sec_eased = ease_out_cubic(raw_t);
                 let mut vsync_used = false;
                 let mut ok = true;
                 for (ov, is_active) in &overlays {
-                    if !*is_active {
-                        if !draw_overlay(ov, eased, !vsync_used) {
-                            ok = false;
-                            break;
-                        }
-                        vsync_used = true;
+                    let drawn = if *is_active && card_origin.is_some() {
+                        draw_overlay(ov, eased, active_mode_f, card_origin, !vsync_used)
+                    } else {
+                        draw_overlay(ov, sec_eased, 7.0, None, !vsync_used)
+                    };
+                    if !drawn {
+                        ok = false;
+                        break;
                     }
+                    vsync_used = true;
                 }
                 if !ok || raw_t >= 1.0 {
                     break;
                 }
             }
             if !is_canceled() {
-                for (ov, is_active) in &overlays {
-                    if !*is_active {
-                        let _ = draw_overlay(ov, 1.0, false);
-                    }
+                for (ov, _) in &overlays {
+                    let _ = draw_overlay(ov, 1.0, 7.0, None, false);
                 }
+                pin_behind_defview(false);
+                let _ = DwmFlush();
             }
         }
+        let _ = reveal_new.load(Ordering::Acquire);
+        desktop_ready.store(true, Ordering::Release);
 
         let set_done = if !all_are_desktop_children {
             queue_windows_wallpaper_commit(new_path_owned, single_bounds)
@@ -1463,17 +1578,14 @@ pub fn run_transition_fast(
                 } else {
                     (resolved as u32) as f32
                 };
-                let data = TransitionCB {
+                let data = TransitionCB::fullscreen(
                     progress,
-                    mode: mode_val,
-                    aspect: ov.width as f32 / ov.height.max(1) as f32,
-                    feather: FIXED_FEATHER,
-                    origin: ov.origin,
-                    old_uv_scale: ov.old_uv_scale,
-                    new_uv_scale: ov.new_uv_scale,
-                    intensity: FIXED_INTENSITY,
-                    pad0: 0.0,
-                };
+                    mode_val,
+                    ov.width as f32 / ov.height.max(1) as f32,
+                    ov.origin,
+                    ov.old_uv_scale,
+                    ov.new_uv_scale,
+                );
                 ctx.UpdateSubresource(&cb, 0, None, &data as *const _ as *const _, 0, 0);
                 ctx.PSSetShaderResources(0, Some(&[Some(ov.old_srv.clone()), Some(new_srv.clone())]));
                 ctx.Draw(3, 0);
@@ -1807,17 +1919,14 @@ pub fn self_test_transition_shader() -> Result<[u8; 4], String> {
         ctx.PSSetSamplers(0, Some(&[Some(sampler)]));
         ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
 
-        let data = TransitionCB {
-            progress: 1.0,
-            mode: (TransitionKind::Circle as u32) as f32,
-            aspect: 1.0,
-            feather: 0.05,
-            origin: [0.5, 0.5],
-            old_uv_scale: [1.0, 1.0],
-            new_uv_scale: [1.0, 1.0],
-            intensity: 1.0,
-            pad0: 0.0,
-        };
+        let data = TransitionCB::fullscreen(
+            1.0,
+            (TransitionKind::Circle as u32) as f32,
+            1.0,
+            [0.5, 0.5],
+            [1.0, 1.0],
+            [1.0, 1.0],
+        );
         ctx.UpdateSubresource(&cb, 0, None, &data as *const _ as *const _, 0, 0);
         ctx.PSSetShaderResources(0, Some(&[Some(old_srv), Some(new_srv)]));
         ctx.Draw(3, 0);
@@ -2078,17 +2187,14 @@ pub fn bench_click_to_first_frame(cfg: &AppConfig) -> Result<(f64, f64, String),
             ctx.PSSetShader(&ps, None);
             ctx.PSSetSamplers(0, Some(&[Some(sampler)]));
             ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
-            let data = TransitionCB {
-                progress: 0.0,
-                mode: (TransitionKind::Ripple as u32) as f32,
-                aspect: ow as f32 / oh.max(1) as f32,
-                feather: FIXED_FEATHER,
-                origin: [0.5, 0.5],
-                old_uv_scale: uv_scale_uniform_to_fill(ow, oh, old_img.width, old_img.height),
-                new_uv_scale: uv_scale_uniform_to_fill(ow, oh, new_img.width, new_img.height),
-                intensity: FIXED_INTENSITY,
-                pad0: 0.0,
-            };
+            let data = TransitionCB::fullscreen(
+                0.0,
+                (TransitionKind::Ripple as u32) as f32,
+                ow as f32 / oh.max(1) as f32,
+                [0.5, 0.5],
+                uv_scale_uniform_to_fill(ow, oh, old_img.width, old_img.height),
+                uv_scale_uniform_to_fill(ow, oh, new_img.width, new_img.height),
+            );
             ctx.UpdateSubresource(&cb, 0, None, &data as *const _ as *const _, 0, 0);
             ctx.PSSetShaderResources(0, Some(&[Some(old_srv), Some(new_srv)]));
             ctx.Draw(3, 0);
