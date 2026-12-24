@@ -33,6 +33,7 @@ struct WhThumbs {
 }
 
 const MAX_THUMB_BYTES: u64 = 10 * 1024 * 1024;      // 10 MB hard cap for thumbnails
+const MAX_PREVIEW_BYTES: u64 = 25 * 1024 * 1024;    // 25 MB hard cap for HD wheel previews
 const MAX_WALLPAPER_BYTES: u64 = 40 * 1024 * 1024;  // 40 MB hard cap for full wallpapers
 
 fn api_agent() -> &'static ureq::Agent {
@@ -201,28 +202,56 @@ pub fn search_wallhaven(
 }
 
 pub fn download_bytes(url: &str) -> Result<Vec<u8>, String> {
+    download_bytes_capped(url, MAX_THUMB_BYTES, api_agent())
+}
+
+/// Downloads a full Wallhaven image for crisp HD wheel previews (strictly HTTPS on `*.wallhaven.cc`,
+/// no redirects, valid image magic header, and capped at 25 MB).
+pub fn download_preview_bytes(url: &str) -> Result<Vec<u8>, String> {
+    download_bytes_capped(url, MAX_PREVIEW_BYTES, download_agent())
+}
+
+fn download_bytes_capped(url: &str, max_bytes: u64, agent: &ureq::Agent) -> Result<Vec<u8>, String> {
     validate_wallhaven_url(url)?;
-    let resp = api_agent().get(url).call().map_err(format_ureq_error)?;
+    let resp = agent.get(url).call().map_err(format_ureq_error)?;
     if let Some(len) = resp
         .header("Content-Length")
         .and_then(|s| s.parse::<u64>().ok())
     {
-        if len > MAX_THUMB_BYTES {
-            return Err(format!("Thumbnail exceeds maximum allowed size ({len} bytes)."));
+        if len > max_bytes {
+            return Err(format!("Image exceeds maximum allowed size ({len} bytes)."));
         }
     }
-    let mut bytes = Vec::with_capacity(128 * 1024);
+    let mut bytes = Vec::with_capacity(256 * 1024);
     resp.into_reader()
-        .take(MAX_THUMB_BYTES + 1)
+        .take(max_bytes + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("Download read failed: {e}"))?;
-    if bytes.len() as u64 > MAX_THUMB_BYTES {
-        return Err("Thumbnail exceeded maximum allowed size (10 MB).".into());
+    if bytes.len() as u64 > max_bytes {
+        return Err("Image exceeded maximum allowed preview size.".into());
     }
     if !validate_image_magic(&bytes) {
-        return Err("Downloaded thumbnail is not a valid image.".into());
+        return Err("Downloaded image is not a valid image.".into());
     }
     Ok(bytes)
+}
+
+/// Checks if a Wallhaven wallpaper with `id` was already downloaded to `target_folder`.
+pub fn find_existing_download(id: &str, target_folder: &str) -> Option<PathBuf> {
+    let safe_id = sanitize_wallhaven_id(id).ok()?;
+    let dir = if target_folder.trim().is_empty() {
+        let up = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Users\\Public".into());
+        PathBuf::from(up).join("Pictures").join("WallFlow")
+    } else {
+        PathBuf::from(target_folder)
+    };
+    for ext in ["jpg", "png", "jpeg", "webp"] {
+        let candidate = dir.join(format!("wallhaven-{safe_id}.{ext}"));
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 pub fn download_to_folder_with_progress<F>(
@@ -366,4 +395,24 @@ pub fn self_test_wallhaven_security() -> Result<(), String> {
         return Err("Valid image magic bytes rejected".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_existing_download_finds_safe_local_file_and_rejects_traversal() {
+        let dir = std::env::temp_dir().join(format!("wallflow_wh_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let img = dir.join("wallhaven-abc123.png");
+        fs::write(&img, b"\x89PNG\r\n\x1a\n").expect("write test png");
+
+        let found = find_existing_download("abc123", &dir.to_string_lossy());
+        assert_eq!(found, Some(img.clone()));
+        assert_eq!(find_existing_download("../evil", &dir.to_string_lossy()), None);
+        assert_eq!(find_existing_download("missing99", &dir.to_string_lossy()), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

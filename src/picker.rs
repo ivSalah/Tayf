@@ -14,7 +14,8 @@ use crate::transition::{
     ExpandHandoffRequest, PredecodedTransition, TransitionCB,
 };
 use crate::wallhaven::{
-    download_bytes, download_to_folder_with_progress, search_wallhaven, WallhavenEntry,
+    download_bytes, download_preview_bytes, download_to_folder_with_progress,
+    find_existing_download, search_wallhaven, WallhavenEntry,
 };
 use crate::win_util::{
     blur_wallpaper_for_backdrop, current_memory_mb, decode_image_bytes_wic, decode_image_file_wic,
@@ -154,6 +155,14 @@ enum ThumbState {
     Failed,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HdState {
+    Idle,
+    Queued,
+    Loaded,
+    Failed,
+}
+
 struct PickerItem {
     name: String,
     name_lower: String,
@@ -167,6 +176,7 @@ struct PickerItem {
     accent: [f32; 4],
     srv: Option<ID3D11ShaderResourceView>,
     thumb_state: ThumbState,
+    hd_state: HdState,
     hover_spring: Spring1D,
 }
 
@@ -205,6 +215,118 @@ struct LocalThumbResult {
     gen_id: u64,
     item_idx: usize,
     decoded: Option<(Arc<RgbaImage>, [f32; 4])>,
+}
+
+const WH_HD_PREVIEW_MAX_W: u32 = 1280;
+
+struct WhHdJob {
+    gen_id: u64,
+    item_idx: usize,
+    filter_pos: usize,
+    wh_id: String,
+    full_url: String,
+    download_folder: String,
+}
+
+struct WhHdResult {
+    gen_id: u64,
+    item_idx: usize,
+    decoded: Option<(Arc<RgbaImage>, [f32; 4])>,
+}
+
+struct WhHdQueueState {
+    jobs: Vec<WhHdJob>,
+    center_pos: usize,
+    list_len: usize,
+    closed: bool,
+}
+
+/// Center-priority Wallhaven HD preview upgrader: upgrades the focused card and its
+/// immediate visible neighbors (`circular_dist <= 4`) from Wallhaven's tiny 300 px
+/// thumbnail to crisp 1280 px HD without wasting bandwidth on off-screen cards.
+struct WhHdQueue {
+    inner: Mutex<WhHdQueueState>,
+    cv: Condvar,
+}
+
+impl WhHdQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(WhHdQueueState {
+                jobs: Vec::new(),
+                center_pos: 0,
+                list_len: 1,
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn update_center(&self, center_pos: usize, list_len: usize) {
+        if let Ok(mut st) = self.inner.lock() {
+            let new_len = list_len.max(1);
+            if st.center_pos != center_pos || st.list_len != new_len {
+                st.center_pos = center_pos;
+                st.list_len = new_len;
+                if !st.jobs.is_empty() {
+                    self.cv.notify_all();
+                }
+            }
+        }
+    }
+
+    fn push(&self, job: WhHdJob) {
+        if let Ok(mut st) = self.inner.lock() {
+            if st.closed {
+                return;
+            }
+            if !st.jobs.iter().any(|j| j.gen_id == job.gen_id && j.item_idx == job.item_idx) {
+                st.jobs.push(job);
+            }
+            self.cv.notify_one();
+        }
+    }
+
+    fn try_pop_nearest_locked(st: &mut WhHdQueueState, cur_gen: u64) -> Option<WhHdJob> {
+        let center = st.center_pos;
+        let len = st.list_len.max(1);
+        st.jobs.retain(|j| j.gen_id == cur_gen);
+        let mut best_i: Option<usize> = None;
+        let mut best_d = usize::MAX;
+        for (i, j) in st.jobs.iter().enumerate() {
+            let d = circular_dist(j.filter_pos, center, len);
+            if d <= 4 && d < best_d {
+                best_d = d;
+                best_i = Some(i);
+                if d == 0 {
+                    break;
+                }
+            }
+        }
+        best_i.map(|i| st.jobs.swap_remove(i))
+    }
+
+    fn pop_nearest(&self, active_gen: &AtomicU64) -> Option<WhHdJob> {
+        let mut st = self.inner.lock().ok()?;
+        loop {
+            let cur_gen = active_gen.load(Ordering::Acquire);
+            if let Some(job) = Self::try_pop_nearest_locked(&mut st, cur_gen) {
+                return Some(job);
+            }
+            if st.closed {
+                return None;
+            }
+            st = self.cv.wait(st).ok()?;
+        }
+    }
+
+    fn close(&self) {
+        if let Ok(mut st) = self.inner.lock() {
+            st.closed = true;
+            st.jobs.clear();
+            self.cv.notify_all();
+        }
+    }
 }
 
 /// Bounded in-memory LRU cache of decoded thumbnails inside the warm `--gpu-helper` process.
@@ -1215,6 +1337,74 @@ fn spawn_local_thumb_workers(
     (queue, res_rx)
 }
 
+fn spawn_wallhaven_hd_workers(
+    active_gen: Arc<AtomicU64>,
+) -> (Arc<WhHdQueue>, Receiver<WhHdResult>) {
+    let queue = WhHdQueue::new();
+    let (res_tx, res_rx) = mpsc::channel::<WhHdResult>();
+    for _ in 0..2 {
+        let q = queue.clone();
+        let tx = res_tx.clone();
+        let gen_ref = active_gen.clone();
+        std::thread::spawn(move || {
+            let _com = ComGuard::new();
+            let wic = WicDecoderSession::new();
+            while let Some(job) = q.pop_nearest(&gen_ref) {
+                if gen_ref.load(Ordering::Acquire) != job.gen_id {
+                    continue;
+                }
+                let mem_key = format!("wh-hd|{}|{}", job.wh_id, WH_HD_PREVIEW_MAX_W);
+                let cached_mem = warm_thumb_cache()
+                    .lock()
+                    .ok()
+                    .and_then(|mut c| c.get(&mem_key));
+                let decoded = if let Some(hit) = cached_mem {
+                    Some(hit)
+                } else {
+                    let img_opt = if let Some(local_path) =
+                        find_existing_download(&job.wh_id, &job.download_folder)
+                    {
+                        if let Some(ref session) = wic {
+                            session.decode_file(&local_path, WH_HD_PREVIEW_MAX_W)
+                        } else {
+                            decode_image_file_wic(&local_path, WH_HD_PREVIEW_MAX_W)
+                        }
+                    } else if let Ok(bytes) = download_preview_bytes(&job.full_url) {
+                        if gen_ref.load(Ordering::Acquire) != job.gen_id {
+                            continue;
+                        }
+                        decode_image_bytes_wic(&bytes, WH_HD_PREVIEW_MAX_W)
+                    } else {
+                        None
+                    };
+                    img_opt.map(|img| {
+                        let accent = extract_vibrant_accent(&img);
+                        let arc_img = Arc::new(img);
+                        if let Ok(mut c) = warm_thumb_cache().lock() {
+                            c.insert(mem_key, Arc::clone(&arc_img), accent);
+                        }
+                        (arc_img, accent)
+                    })
+                };
+                if gen_ref.load(Ordering::Acquire) != job.gen_id {
+                    continue;
+                }
+                if tx
+                    .send(WhHdResult {
+                        gen_id: job.gen_id,
+                        item_idx: job.item_idx,
+                        decoded,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
+    (queue, res_rx)
+}
+
 fn spawn_wallhaven_loader(
     cfg: &AppConfig,
     query_override: Option<String>,
@@ -1685,10 +1875,11 @@ fn run_picker_loop(
         let predecoded_new_slot: Arc<Mutex<Option<PredecodedTransition>>> = Arc::new(Mutex::new(None));
         let predecode_gen = Arc::new(AtomicU64::new(0));
 
-        // 3. Source channel + center-priority windowed streaming thumbnail workers.
+        // 3. Source channel + center-priority windowed streaming thumbnail workers + Wallhaven HD upgrader.
         let source_gen = Arc::new(AtomicU64::new(1));
         let (src_tx, src_rx) = mpsc::channel::<SourceMsg>();
         let (thumb_queue, thumb_res_rx) = spawn_local_thumb_workers(source_gen.clone());
+        let (wh_hd_queue, wh_hd_rx) = spawn_wallhaven_hd_workers(source_gen.clone());
 
         let start_source_load = |cfg: &AppConfig,
                                  query_override: Option<String>,
@@ -2188,6 +2379,7 @@ fn run_picker_loop(
                                 accent: DEFAULT_ACCENT,
                                 srv: None,
                                 thumb_state: ThumbState::Unloaded,
+                                hd_state: HdState::Idle,
                                 hover_spring: Spring1D::new(0.0, OMEGA_HOVER),
                             });
                         }
@@ -2245,6 +2437,7 @@ fn run_picker_loop(
                                 accent: DEFAULT_ACCENT,
                                 srv: None,
                                 thumb_state: ThumbState::Queued,
+                                hd_state: HdState::Idle,
                                 hover_spring: Spring1D::new(0.0, OMEGA_HOVER),
                             });
                         }
@@ -2258,20 +2451,23 @@ fn run_picker_loop(
                     }
                     SourceMsg::WallhavenThumb { gen_id, index, img, accent } if gen_id == active_gen => {
                         if let Some(item) = all_items.get_mut(index) {
-                            if let Some(srv) = create_texture_srv(&dev, &img) {
-                                item.img_w = img.width;
-                                item.img_h = img.height;
-                                item.accent = accent;
-                                item.srv = Some(srv);
-                                item.thumb_state = ThumbState::Loaded;
-                                if active_mood != ColorMood::All
-                                    && classify_color_mood(accent) == active_mood
-                                {
-                                    rebuild_filter(&all_items, cfg, favorites_only, active_mood, &search_query, &mut filtered_indices);
+                            // Never downgrade an item that already received its crisp 1280px HD preview!
+                            if item.hd_state != HdState::Loaded {
+                                if let Some(srv) = create_texture_srv(&dev, &img) {
+                                    item.img_w = img.width;
+                                    item.img_h = img.height;
+                                    item.accent = accent;
+                                    item.srv = Some(srv);
+                                    item.thumb_state = ThumbState::Loaded;
+                                    if active_mood != ColorMood::All
+                                        && classify_color_mood(accent) == active_mood
+                                    {
+                                        rebuild_filter(&all_items, cfg, favorites_only, active_mood, &search_query, &mut filtered_indices);
+                                    }
+                                    bg_dirty = true;
+                                } else {
+                                    item.thumb_state = ThumbState::Failed;
                                 }
-                                bg_dirty = true;
-                            } else {
-                                item.thumb_state = ThumbState::Failed;
                             }
                         }
                     }
@@ -2321,8 +2517,88 @@ fn run_picker_loop(
                 }
             }
 
+            // 3b. Hot-swap upgraded crisp 1280px HD Wallhaven wheel previews (1 GPU upload/frame budget).
+            if upload_start.elapsed() < Duration::from_micros(1500) {
+                if let Ok(res) = wh_hd_rx.try_recv() {
+                    if res.gen_id == active_gen {
+                        if let Some(item) = all_items.get_mut(res.item_idx) {
+                            if let Some((img, accent)) = res.decoded {
+                                if let Some(srv) = create_texture_srv(&dev, &img) {
+                                    item.img_w = img.width;
+                                    item.img_h = img.height;
+                                    item.accent = accent;
+                                    item.srv = Some(srv);
+                                    item.thumb_state = ThumbState::Loaded;
+                                    item.hd_state = HdState::Loaded;
+                                    if active_mood != ColorMood::All
+                                        && classify_color_mood(accent) == active_mood
+                                    {
+                                        rebuild_filter(&all_items, cfg, favorites_only, active_mood, &search_query, &mut filtered_indices);
+                                    }
+                                    bg_dirty = true;
+                                } else {
+                                    item.hd_state = HdState::Failed;
+                                }
+                            } else {
+                                item.hd_state = HdState::Failed;
+                            }
+                        }
+                    }
+                }
+            }
+
             // 4. Center-priority windowed on-demand local thumbnail scheduling + O(1)-cadence VRAM eviction.
             let mut thumbs_pending = matches!(load_state, LoadState::Loading) || sharp_backdrop.is_none();
+            if cfg.source_mode == SourceMode::Wallhaven && !filtered_indices.is_empty() {
+                let count = filtered_indices.len();
+                let center = wrap_mod(scroll_spring.target.round() as i32, count);
+                wh_hd_queue.update_center(center, count);
+                let center_item_idx = filtered_indices[center];
+                let settled_ms = if last_focus_idx == Some(center_item_idx) {
+                    focus_changed_at.elapsed().as_millis()
+                } else {
+                    0
+                };
+                let hd_radius = 2usize.min(count / 2);
+                for step in 0..=hd_radius {
+                    let offsets: &[i32] = if step == 0 {
+                        &[0]
+                    } else {
+                        &[step as i32, -(step as i32)]
+                    };
+                    let min_settle_ms = if step == 0 { 40 } else { 90 };
+                    for &d in offsets {
+                        let fi = wrap_mod(center as i32 + d, count);
+                        let item_idx = filtered_indices[fi];
+                        let item = &mut all_items[item_idx];
+                        if item.thumb_state == ThumbState::Queued {
+                            thumbs_pending = true;
+                        }
+                        match item.hd_state {
+                            HdState::Idle => {
+                                if settled_ms >= min_settle_ms && !item.wh_full_url.is_empty() {
+                                    item.hd_state = HdState::Queued;
+                                    wh_hd_queue.push(WhHdJob {
+                                        gen_id: active_gen,
+                                        item_idx,
+                                        filter_pos: fi,
+                                        wh_id: item.wh_id.clone(),
+                                        full_url: item.wh_full_url.clone(),
+                                        download_folder: cfg.wallhaven_download_folder.clone(),
+                                    });
+                                    thumbs_pending = true;
+                                } else if settled_ms < min_settle_ms {
+                                    thumbs_pending = true;
+                                }
+                            }
+                            HdState::Queued => {
+                                thumbs_pending = true;
+                            }
+                            HdState::Loaded | HdState::Failed => {}
+                        }
+                    }
+                }
+            }
             if cfg.source_mode == SourceMode::Local && !filtered_indices.is_empty() {
                 let count = filtered_indices.len();
                 let center = wrap_mod(scroll_spring.target.round() as i32, count);
@@ -5094,6 +5370,7 @@ fn run_picker_loop(
         predecode_gen.fetch_add(1, Ordering::AcqRel);
         drop(predecode_tx);
         thumb_queue.close();
+        wh_hd_queue.close();
         drop(cfg_save_tx);
         let _ = ShowWindow(hwnd, SW_HIDE);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -6836,5 +7113,38 @@ mod tests {
     #[test]
     fn all_picker_styles_pass_no_overlap_layout_check() {
         self_test_picker_layout().expect("All 6 picker styles must stay inside non-overlapping stage bounds");
+    }
+
+    #[test]
+    fn wh_hd_queue_prioritizes_center_and_skips_far_cards() {
+        let gen_id = AtomicU64::new(3);
+        let q = WhHdQueue::new();
+        q.update_center(10, 24);
+        for &(idx, pos) in &[(1, 2), (2, 12), (3, 10), (4, 9), (5, 22)] {
+            q.push(WhHdJob {
+                gen_id: 3,
+                item_idx: idx,
+                filter_pos: pos,
+                wh_id: format!("id{idx}"),
+                full_url: "https://w.wallhaven.cc/full/aa/wallhaven-aa.jpg".into(),
+                download_folder: String::new(),
+            });
+        }
+        // Within distance <= 4 of center=10: pos 10 (d=0), pos 9 (d=1), pos 12 (d=2).
+        // pos 2 (d=8) and pos 22 (d=12) wait until user scrolls near them!
+        let j1 = q.pop_nearest(&gen_id).expect("center");
+        let j2 = q.pop_nearest(&gen_id).expect("neighbor 1");
+        let j3 = q.pop_nearest(&gen_id).expect("neighbor 2");
+        assert_eq!(j1.filter_pos, 10);
+        assert_eq!(j2.filter_pos, 9);
+        assert_eq!(j3.filter_pos, 12);
+
+        // Scroll to pos 2 -> pos 2 wakes up and pops immediately!
+        q.update_center(2, 24);
+        let j4 = q.pop_nearest(&gen_id).expect("scrolled-to card");
+        assert_eq!(j4.filter_pos, 2);
+
+        q.close();
+        assert!(q.pop_nearest(&gen_id).is_none());
     }
 }
