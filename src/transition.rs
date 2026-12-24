@@ -12,6 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{
@@ -57,6 +58,7 @@ const FIXED_FEATHER: f32 = 0.055;
 const FIXED_INTENSITY: f32 = 1.0;
 const FIXED_HOLD_MS: f32 = 420.0;
 static TRANSITION_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+static ACTIVE_EXPAND_HANDOFF: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
 /// Keep the D3D11 device warm for 5 minutes after the picker / transition finishes, then release it.
 pub const WARM_D3D_TTL: Duration = Duration::from_secs(300);
@@ -295,7 +297,585 @@ struct MonitorOverlay {
 pub struct PredecodedTransition {
     pub new_path: PathBuf,
     pub ready_path: PathBuf,
-    pub new_img: RgbaImage,
+    pub new_img: Arc<RgbaImage>,
+}
+
+pub struct ExpandHandoffRequest {
+    pub active_monitor: MonitorRect,
+    pub all_monitors: Vec<MonitorRect>,
+    pub target_monitor: i32,
+    pub new_path: PathBuf,
+    pub ready_path: PathBuf,
+    pub new_img: Arc<RgbaImage>,
+    pub predecoded_old: Option<Vec<(RECT, RgbaImage)>>,
+    pub reduce_motion: bool,
+}
+
+/// Joins any active background Expand desktop handoff (called before helper process exit
+/// so Explorer's WorkerW fade wait is never aborted prematurely).
+pub fn wait_pending_expand_handoff() {
+    let handle = ACTIVE_EXPAND_HANDOFF
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(h) = handle {
+        let _ = h.join();
+    }
+}
+
+/// Spawns the zero-flash desktop-layer handoff for the Picker's "Expand" transition:
+/// - Places a 100%-new `Progman` child overlay directly behind `SHELLDLL_DefView` on the active
+///   monitor and signals `desktop_ready` the instant DWM latches it (before the 500 ms soft return).
+/// - Smoothly crossfades any OTHER targeted monitors (`old -> new`) in parallel.
+/// - Commits Windows wallpaper via `IDesktopWallpaper` and holds until Explorer tears down its
+///   internal fade `WorkerW` so desktop icons and transparent taskbars never flash the old wallpaper.
+pub fn spawn_expand_desktop_handoff(req: ExpandHandoffRequest) -> Option<Arc<AtomicBool>> {
+    // Fast non-blocking rejection if another transition is already running.
+    if TRANSITION_IN_PROGRESS.load(Ordering::Acquire) {
+        return None;
+    }
+    let desktop_ready = Arc::new(AtomicBool::new(false));
+    let desktop_ready_bg = desktop_ready.clone();
+
+    // Cleanly reap any already-finished previous handoff handle.
+    let prev = ACTIVE_EXPAND_HANDOFF
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(h) = prev {
+        if h.is_finished() {
+            let _ = h.join();
+        } else {
+            let mut g = ACTIVE_EXPAND_HANDOFF.lock().unwrap_or_else(|e| e.into_inner());
+            *g = Some(h);
+        }
+    }
+
+    let handle = std::thread::spawn(move || {
+        // Acquire and release the Win32 mutex on this same worker thread (Win32 mutex thread ownership).
+        let Some(_guard) = TransitionGuard::try_acquire() else {
+            desktop_ready_bg.store(true, Ordering::Release);
+            return;
+        };
+        let _com = crate::win_util::ComGuard::new();
+        run_expand_desktop_handoff_inner(req, &desktop_ready_bg);
+        desktop_ready_bg.store(true, Ordering::Release);
+    });
+
+    let mut g = ACTIVE_EXPAND_HANDOFF.lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some(handle);
+    Some(desktop_ready)
+}
+
+fn run_expand_desktop_handoff_inner(req: ExpandHandoffRequest, desktop_ready: &Arc<AtomicBool>) {
+    let all_monitors = if req.all_monitors.is_empty() {
+        enum_monitors()
+    } else {
+        req.all_monitors.clone()
+    };
+    if all_monitors.is_empty() {
+        return;
+    }
+
+    let targets: Vec<MonitorRect> =
+        if req.target_monitor >= 0 && (req.target_monitor as usize) < all_monitors.len() {
+            vec![all_monitors[req.target_monitor as usize]]
+        } else {
+            all_monitors.clone()
+        };
+
+    let single_bounds = if targets.len() == 1 && all_monitors.len() > 1 {
+        Some(targets[0].bounds)
+    } else {
+        None
+    };
+
+    let new_path_str = req.new_path.to_string_lossy().into_owned();
+    AppConfig::update_on_disk(|disk| {
+        disk.last_wallpaper = new_path_str;
+    });
+
+    let max_w = targets
+        .iter()
+        .map(|m| m.width() as u32)
+        .max()
+        .unwrap_or(1920)
+        .clamp(1280, 3840);
+
+    let Some((dev, ctx, factory)) = create_d3d11_device() else {
+        set_windows_wallpaper(&req.ready_path, single_bounds);
+        desktop_ready.store(true, Ordering::Release);
+        return;
+    };
+    let Ok(shaders) = get_shader_bytecodes() else {
+        set_windows_wallpaper(&req.ready_path, single_bounds);
+        desktop_ready.store(true, Ordering::Release);
+        return;
+    };
+
+    unsafe {
+        let mut vs: Option<ID3D11VertexShader> = None;
+        let mut ps: Option<ID3D11PixelShader> = None;
+        if dev.CreateVertexShader(&shaders.trans_vs, None, Some(&mut vs)).is_err()
+            || dev.CreatePixelShader(&shaders.trans_ps, None, Some(&mut ps)).is_err()
+        {
+            set_windows_wallpaper(&req.ready_path, single_bounds);
+            desktop_ready.store(true, Ordering::Release);
+            return;
+        }
+        let (vs, ps) = (vs.unwrap(), ps.unwrap());
+
+        let samp_desc = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            ..Default::default()
+        };
+        let mut sampler: Option<ID3D11SamplerState> = None;
+        if dev.CreateSamplerState(&samp_desc, Some(&mut sampler)).is_err() {
+            set_windows_wallpaper(&req.ready_path, single_bounds);
+            desktop_ready.store(true, Ordering::Release);
+            return;
+        }
+        let sampler = sampler.unwrap();
+
+        let cb_desc = D3D11_BUFFER_DESC {
+            ByteWidth: std::mem::size_of::<TransitionCB>() as u32,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            ..Default::default()
+        };
+        let mut cb: Option<ID3D11Buffer> = None;
+        if dev.CreateBuffer(&cb_desc, None, Some(&mut cb)).is_err() {
+            set_windows_wallpaper(&req.ready_path, single_bounds);
+            desktop_ready.store(true, Ordering::Release);
+            return;
+        }
+        let cb = cb.unwrap();
+
+        let Some(new_srv) = create_texture_srv(&dev, &req.new_img) else {
+            set_windows_wallpaper(&req.ready_path, single_bounds);
+            desktop_ready.store(true, Ordering::Release);
+            return;
+        };
+
+        let cls_name = to_wide_null("WallFlowRustTransitionOverlay");
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let arrow = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(overlay_wndproc),
+            hInstance: hinst.into(),
+            hCursor: arrow,
+            lpszClassName: PCWSTR(cls_name.as_ptr()),
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+
+        let desktop_host = find_desktop_host();
+        let host_parent = desktop_host.map(|h| match h {
+            DesktopHost::ProgmanRaised { progman, .. } => progman,
+            DesktopHost::ClassicWorkerW { workerw } => workerw,
+        });
+        let initial_workerws = match desktop_host {
+            Some(DesktopHost::ProgmanRaised { progman, .. }) => progman_workerw_children(progman),
+            _ => Vec::new(),
+        };
+
+        let mut overlays: Vec<(MonitorOverlay, bool)> = Vec::with_capacity(targets.len());
+        for mon in &targets {
+            let is_active = mon.bounds.left == req.active_monitor.bounds.left
+                && mon.bounds.top == req.active_monitor.bounds.top;
+            let pre_old_ref = req.predecoded_old.as_ref().and_then(|list| {
+                list.iter()
+                    .find(|(r, _)| r.left == mon.bounds.left && r.top == mon.bounds.top)
+                    .map(|(_, img)| img)
+            });
+            let fallback_old = if !is_active && pre_old_ref.is_none() {
+                get_wallpaper_for_monitor(mon.bounds)
+                    .and_then(|p| decode_image_file_wic(&p, max_w))
+            } else {
+                None
+            };
+            let old_img_ref = pre_old_ref.or(fallback_old.as_ref());
+
+            let (hwnd, ow, oh, is_child) = if let Some(host) = host_parent {
+                let host_dpi = GetWindowDpiAwarenessContext(host);
+                let prev_dpi = if !host_dpi.0.is_null() {
+                    Some(SetThreadDpiAwarenessContext(host_dpi))
+                } else {
+                    None
+                };
+                let mut pt = POINT { x: mon.bounds.left, y: mon.bounds.top };
+                let _ = ScreenToClient(host, &mut pt);
+                let mw = mon.width() as u32;
+                let mh = mon.height() as u32;
+                let created = CreateWindowExW(
+                    WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+                    PCWSTR(cls_name.as_ptr()),
+                    PCWSTR::null(),
+                    WS_CHILD | WS_CLIPSIBLINGS | WS_DISABLED,
+                    pt.x,
+                    pt.y,
+                    mw as i32,
+                    mh as i32,
+                    host,
+                    None,
+                    hinst,
+                    None,
+                );
+                if let Some(pd) = prev_dpi {
+                    let _ = SetThreadDpiAwarenessContext(pd);
+                }
+                if let Ok(h) = created {
+                    (h, mw, mh, true)
+                } else {
+                    let safe = mon.safe_overlay_bounds();
+                    let sw = (safe.right - safe.left).max(1) as u32;
+                    let sh = (safe.bottom - safe.top).max(1) as u32;
+                    let Ok(h) = CreateWindowExW(
+                        WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+                        PCWSTR(cls_name.as_ptr()),
+                        PCWSTR::null(),
+                        WS_POPUP,
+                        safe.left,
+                        safe.top,
+                        sw as i32,
+                        sh as i32,
+                        None,
+                        None,
+                        hinst,
+                        None,
+                    ) else {
+                        continue;
+                    };
+                    (h, sw, sh, false)
+                }
+            } else {
+                let safe = mon.safe_overlay_bounds();
+                let sw = (safe.right - safe.left).max(1) as u32;
+                let sh = (safe.bottom - safe.top).max(1) as u32;
+                let Ok(h) = CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+                    PCWSTR(cls_name.as_ptr()),
+                    PCWSTR::null(),
+                    WS_POPUP,
+                    safe.left,
+                    safe.top,
+                    sw as i32,
+                    sh as i32,
+                    None,
+                    None,
+                    hinst,
+                    None,
+                ) else {
+                    continue;
+                };
+                (h, sw, sh, false)
+            };
+
+            let new_uv = uv_scale_uniform_to_fill(ow, oh, req.new_img.width, req.new_img.height);
+            let (old_srv, old_uv) = if is_active {
+                (new_srv.clone(), new_uv)
+            } else if let Some(oi) = old_img_ref {
+                if let Some(srv) = create_texture_srv(&dev, oi) {
+                    (srv, uv_scale_uniform_to_fill(ow, oh, oi.width, oi.height))
+                } else {
+                    (new_srv.clone(), new_uv)
+                }
+            } else {
+                (new_srv.clone(), new_uv)
+            };
+
+            let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: ow,
+                Height: oh,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                ..Default::default()
+            };
+            let Ok(swap) = factory.CreateSwapChainForHwnd(&dev, hwnd, &sc_desc, None, None) else {
+                let _ = DestroyWindow(hwnd);
+                continue;
+            };
+            let Ok(back) = swap.GetBuffer::<ID3D11Texture2D>(0) else {
+                let _ = DestroyWindow(hwnd);
+                continue;
+            };
+            let mut rtv: Option<ID3D11RenderTargetView> = None;
+            if dev.CreateRenderTargetView(&back, None, Some(&mut rtv)).is_err() || rtv.is_none() {
+                let _ = DestroyWindow(hwnd);
+                continue;
+            }
+
+            overlays.push((
+                MonitorOverlay {
+                    width: ow,
+                    height: oh,
+                    hwnd,
+                    is_workerw_child: is_child,
+                    swap,
+                    rtv: rtv.unwrap(),
+                    old_srv,
+                    old_uv_scale: old_uv,
+                    new_uv_scale: new_uv,
+                    origin: [0.5, 0.5],
+                },
+                is_active,
+            ));
+        }
+
+        if overlays.is_empty() {
+            set_windows_wallpaper(&req.ready_path, single_bounds);
+            desktop_ready.store(true, Ordering::Release);
+            return;
+        }
+
+        let draw_overlay = |ov: &MonitorOverlay, progress: f32, vsync: bool| -> bool {
+            ctx.OMSetBlendState(None, None, 0xFFFFFFFF);
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx.VSSetShader(&vs, None);
+            ctx.PSSetShader(&ps, None);
+            ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
+            ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
+
+            let vp = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: ov.width as f32,
+                Height: ov.height as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            ctx.RSSetViewports(Some(&[vp]));
+            ctx.OMSetRenderTargets(Some(&[Some(ov.rtv.clone())]), None);
+
+            let data = TransitionCB {
+                progress,
+                mode: 7.0, // Pure smooth crossfade (exact crop match at 1.0)
+                aspect: ov.width as f32 / ov.height.max(1) as f32,
+                feather: FIXED_FEATHER,
+                origin: ov.origin,
+                old_uv_scale: ov.old_uv_scale,
+                new_uv_scale: ov.new_uv_scale,
+                intensity: FIXED_INTENSITY,
+                pad0: 0.0,
+            };
+            ctx.UpdateSubresource(&cb, 0, None, &data as *const _ as *const _, 0, 0);
+            ctx.PSSetShaderResources(0, Some(&[Some(ov.old_srv.clone()), Some(new_srv.clone())]));
+            ctx.Draw(3, 0);
+            let hr = ov.swap.Present(if vsync { 1 } else { 0 }, DXGI_PRESENT(0));
+            !(hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
+        };
+
+        let pin_behind_defview = |force: bool| {
+            if let Some(DesktopHost::ProgmanRaised { defview, .. }) = desktop_host {
+                let first_after = GetWindow(defview, GW_HWNDNEXT).unwrap_or_default();
+                let already_front = overlays.iter().any(|(ov, _)| ov.hwnd == first_after);
+                if force || !already_front {
+                    let mut after = defview;
+                    for (ov, _) in &overlays {
+                        if ov.is_workerw_child {
+                            let _ = SetWindowPos(
+                                ov.hwnd,
+                                after,
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                            );
+                            after = ov.hwnd;
+                        }
+                    }
+                }
+            }
+        };
+
+        // Present initial desktop-layer frames BEFORE showing:
+        // Active monitor -> 100% NEW (ready underneath the expanding topmost card!)
+        // Other monitors -> 100% OLD (ready to crossfade smoothly!)
+        for (ov, is_active) in &overlays {
+            let _ = draw_overlay(ov, if *is_active { 1.0 } else { 0.0 }, false);
+        }
+        for (ov, _) in &overlays {
+            let _ = ShowWindow(ov.hwnd, SW_SHOWNOACTIVATE);
+            if !ov.is_workerw_child {
+                let _ = SetWindowPos(
+                    ov.hwnd,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+        }
+        pin_behind_defview(true);
+        let _ = DwmFlush();
+        // Desktop layer on active monitor is now 100% new behind SHELLDLL_DefView -> signal Picker!
+        desktop_ready.store(true, Ordering::Release);
+
+        // Commit real Windows wallpaper IN PARALLEL while secondary monitors crossfade.
+        let trans_path = transcoded_wallpaper_path();
+        let before_mod = fs::metadata(&trans_path).and_then(|m| m.modified()).ok();
+        let set_done = Arc::new(AtomicBool::new(false));
+        let set_done_bg = set_done.clone();
+        let ready_bg = req.ready_path.clone();
+        let all_are_desktop_children = overlays.iter().all(|(o, _)| o.is_workerw_child);
+
+        if all_are_desktop_children {
+            std::thread::spawn(move || {
+                let _com = crate::win_util::ComGuard::new();
+                set_windows_wallpaper(&ready_bg, single_bounds);
+                set_done_bg.store(true, Ordering::Release);
+            });
+        }
+
+        let mut saw_explorer_fade = false;
+        let check_fade_activity = |saw: &mut bool| {
+            if let Some(DesktopHost::ProgmanRaised { progman, .. }) = desktop_host {
+                let cur = progman_workerw_children(progman);
+                if cur.len() >= 2 || (cur.len() == 1 && !initial_workerws.contains(&cur[0])) {
+                    *saw = true;
+                }
+            }
+        };
+
+        // Smooth crossfade on any secondary monitors while active monitor holds steady at 100% new.
+        let has_secondary = overlays.iter().any(|(_, is_active)| !*is_active);
+        let mut msg = MSG::default();
+        if has_secondary {
+            let dur = if req.reduce_motion {
+                REDUCE_MOTION_DURATION_SECS
+            } else {
+                0.320
+            };
+            let start = Instant::now();
+            loop {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                pin_behind_defview(false);
+                check_fade_activity(&mut saw_explorer_fade);
+                let raw_t = (start.elapsed().as_secs_f32() / dur).clamp(0.0, 1.0);
+                let eased = ease_out_cubic(raw_t);
+                let mut vsync_used = false;
+                let mut ok = true;
+                for (ov, is_active) in &overlays {
+                    if !*is_active {
+                        if !draw_overlay(ov, eased, !vsync_used) {
+                            ok = false;
+                            break;
+                        }
+                        vsync_used = true;
+                    }
+                }
+                if !ok || raw_t >= 1.0 {
+                    break;
+                }
+            }
+            for (ov, is_active) in &overlays {
+                if !*is_active {
+                    let _ = draw_overlay(ov, 1.0, false);
+                }
+            }
+        }
+
+        if !all_are_desktop_children {
+            set_windows_wallpaper(&req.ready_path, single_bounds);
+            set_done.store(true, Ordering::Release);
+        }
+
+        // Event-driven Explorer fade handoff (zero flash on desktop or transparent taskbar!)
+        if let Some(DesktopHost::ProgmanRaised { progman, .. }) = desktop_host {
+            let anim_on = client_area_animations_enabled();
+            let wait_start = Instant::now();
+            let mut set_done_at: Option<Instant> = None;
+            let mut single_new_since: Option<Instant> = None;
+
+            while wait_start.elapsed() < Duration::from_millis(3200) {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                pin_behind_defview(false);
+                if set_done_at.is_none() && set_done.load(Ordering::Acquire) {
+                    set_done_at = Some(Instant::now());
+                }
+                let cur_wws = progman_workerw_children(progman);
+                let is_multi = cur_wws.len() >= 2;
+                let is_single_new =
+                    cur_wws.len() == 1 && !initial_workerws.contains(&cur_wws[0]);
+                if is_multi || is_single_new {
+                    saw_explorer_fade = true;
+                }
+
+                if let Some(done_t) = set_done_at {
+                    if saw_explorer_fade {
+                        if is_single_new {
+                            let since = *single_new_since.get_or_insert_with(Instant::now);
+                            if since.elapsed() >= Duration::from_millis(120) {
+                                break;
+                            }
+                        } else {
+                            single_new_since = None;
+                        }
+                    } else if !anim_on {
+                        let trans_changed = fs::metadata(&trans_path)
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .map(|mt| Some(mt) != before_mod)
+                            .unwrap_or(false);
+                        if (trans_changed && done_t.elapsed() >= Duration::from_millis(120))
+                            || done_t.elapsed() >= Duration::from_millis(300)
+                        {
+                            break;
+                        }
+                    } else if done_t.elapsed() >= Duration::from_millis(750) {
+                        break;
+                    }
+                }
+                let _ = DwmFlush();
+            }
+            let _ = DwmFlush();
+            let _ = DwmFlush();
+        } else {
+            let wait_start = Instant::now();
+            while wait_start.elapsed() < Duration::from_millis(850) {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                if set_done.load(Ordering::Acquire) {
+                    let now_mod = fs::metadata(&trans_path).and_then(|m| m.modified()).ok();
+                    if now_mod.is_some() && now_mod != before_mod {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            std::thread::sleep(Duration::from_millis(360));
+        }
+
+        for (ov, _) in overlays {
+            let _ = DestroyWindow(ov.hwnd);
+        }
+        drop(new_srv);
+        drop(cb);
+        drop(sampler);
+        drop(ps);
+        drop(vs);
+        drop(ctx);
+        drop(factory);
+        drop(dev);
+    }
 }
 
 unsafe extern "system" fn overlay_wndproc(
@@ -432,16 +1012,16 @@ pub fn run_transition_fast(
     let cursor = cursor_pos();
 
     // Use pre-decoded image + JPEG cache if ready (0ms!), otherwise decode cleanly now
-    let (new_img, ready_path) = if let Some(pre) = predecoded_new {
+    let (new_img, ready_path): (Arc<RgbaImage>, PathBuf) = if let Some(pre) = predecoded_new {
         if pre.new_path.to_string_lossy().eq_ignore_ascii_case(&new_path.to_string_lossy()) {
             (pre.new_img, pre.ready_path)
         } else {
             let Some(img) = decode_image_file_wic(new_path, max_w) else { return; };
-            (img, prepare_wallpaper_for_windows(new_path))
+            (Arc::new(img), prepare_wallpaper_for_windows(new_path))
         }
     } else {
         let Some(img) = decode_image_file_wic(new_path, max_w) else { return; };
-        (img, prepare_wallpaper_for_windows(new_path))
+        (Arc::new(img), prepare_wallpaper_for_windows(new_path))
     };
 
     let new_path_str = new_path.to_string_lossy().into_owned();

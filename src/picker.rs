@@ -1,13 +1,15 @@
-use crate::config::{AppConfig, BackdropMode, CardEdges, PickerStyle, SourceMode};
+use crate::config::{AppConfig, BackdropMode, CardEdges, PickerStyle, SourceMode, TransitionKind};
 use crate::daemon::open_or_focus_settings;
 use crate::motion::{
-    ease_out_cubic, Spring1D, SpringColor, OMEGA_ACCENT, OMEGA_SCROLL,
+    ease_out_cubic, expand_bezier, project_momentum_target, Spring1D, SpringColor,
+    EXPAND_DURATION_SECS, MOMENTUM_DECAY_LAMBDA, OMEGA_ACCENT, OMEGA_CLOSE, OMEGA_HOVER,
+    OMEGA_MORPH, OMEGA_OPEN, OMEGA_SCROLL, REDUCE_MOTION_DURATION_SECS, SOFT_RETURN_DURATION_SECS,
 };
 use crate::shaders::get_shader_bytecodes;
 use crate::transition::{
     create_d3d11_device, create_texture_srv, park_warm_d3d11, release_warm_d3d11_now,
-    run_random_transition, run_transition_fast, take_or_create_d3d11, uv_scale_uniform_to_fill,
-    PredecodedTransition,
+    run_random_transition, run_transition_fast, spawn_expand_desktop_handoff,
+    take_or_create_d3d11, uv_scale_uniform_to_fill, ExpandHandoffRequest, PredecodedTransition,
 };
 use crate::wallhaven::{
     download_bytes, download_to_folder_with_progress, search_wallhaven, WallhavenEntry,
@@ -155,6 +157,7 @@ struct PickerItem {
     accent: [f32; 4],
     srv: Option<ID3D11ShaderResourceView>,
     thumb_state: ThumbState,
+    hover_spring: Spring1D,
 }
 
 enum SourceMsg {
@@ -230,6 +233,7 @@ struct CardPose {
     depth_dim: f32,
     z: i32,
     is_hero: bool,
+    hero_weight: f32,
 }
 
 impl CardPose {
@@ -250,6 +254,7 @@ impl CardPose {
             depth_dim: a.depth_dim * u + b.depth_dim * t,
             z: if t < 0.5 { a.z } else { b.z },
             is_hero: b.is_hero,
+            hero_weight: a.hero_weight * u + b.hero_weight * t,
         }
     }
 }
@@ -258,12 +263,37 @@ struct DrawnSlot {
     pose: CardPose,
     item_idx: usize,
     rel_step: i32,
+    offset: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExpandPhase {
+    Growing,
+    Reversing,
+    WaitDesktop,
+    SoftReturn,
+}
+
+struct ExpandState {
+    phase: ExpandPhase,
+    item_idx: Option<usize>,
+    path: PathBuf,
+    start_pose: CardPose,
+    started_at: Instant,
+    progress_t: f32,
+    reverse_spring: Spring1D,
+    wait_started: Option<Instant>,
+    soft_return_start: Option<Instant>,
+    full_srv: Option<(ID3D11ShaderResourceView, u32, u32)>,
+    full_img_arc: Option<Arc<RgbaImage>>,
+    ready_path: Option<PathBuf>,
+    handoff_spawned: bool,
+    desktop_ready: Option<Arc<AtomicBool>>,
+    side_snapshots: Vec<(usize, CardPose, f32)>,
 }
 
 const POOL_SIZE: usize = 11;
 const WH_SORTS: [&str; 4] = ["toplist", "hot", "views", "random"];
-const OPEN_DURATION_SECS: f32 = 0.160;
-const CLOSE_DURATION_SECS: f32 = 0.120;
 
 struct WaitableHandle(Option<HANDLE>);
 
@@ -1201,16 +1231,26 @@ fn run_picker_loop(
 
         let mut scroll_spring = Spring1D::new(0.0, OMEGA_SCROLL);
 
+        // Shared critically damped springs for Open, Dismiss, Style Morph, and Accent Color
+        let mut open_spring = Spring1D::new(if cfg.reduce_motion { 1.0 } else { 0.0 }, OMEGA_OPEN);
+        open_spring.set_target(1.0);
+        let mut dismiss_spring = Spring1D::new(1.0, OMEGA_CLOSE);
+        let mut reverse_open_on_close = false;
+
         let mut prev_style = cfg.picker_style;
-        let mut style_morph_start = Instant::now() - Duration::from_secs(2);
+        let mut style_morph_spring = Spring1D::new(1.0, OMEGA_MORPH);
 
         let mut accent_spring = SpringColor::new(DEFAULT_ACCENT, OMEGA_ACCENT);
+        let mut expand_state: Option<ExpandState> = None;
+
         let mut mouse_x = -1000.0f32;
         let mut mouse_y = -1000.0f32;
         let mut drag_active = false;
         let mut drag_moved = false;
         let mut drag_start_x = 0.0f32;
         let mut drag_last_x = 0.0f32;
+        let mut drag_last_time = Instant::now();
+        let mut drag_vel_ema = 0.0f32;
         let mut toast_text = String::new();
         let mut toast_until = Instant::now();
 
@@ -1232,6 +1272,10 @@ fn run_picker_loop(
         let mut pending_close: Option<PendingClose> = None;
         let mut running = true;
         let mut msg = MSG::default();
+
+        let active_mon_idx = all_monitors
+            .iter()
+            .position(|m| m.bounds.left == mon.bounds.left && m.bounds.top == mon.bounds.top);
 
         // Unpack verified non-overlapping responsive layout rects.
         let cx = layout.cx;
@@ -1335,7 +1379,7 @@ fn run_picker_loop(
                                 *guard = Some(PredecodedTransition {
                                     new_path: path,
                                     ready_path,
-                                    new_img: img,
+                                    new_img: Arc::new(img),
                                 });
                             }
                         }
@@ -1434,14 +1478,47 @@ fn run_picker_loop(
                         DownloadMsg::Done(local_path) => {
                             download_status = None;
                             finished = true;
-                            request_close(
-                                PendingClose::ApplyLocal(local_path),
-                                &mut closing_since,
-                                &mut close_start_alpha,
-                                cur_vis_alpha,
-                                &mut pending_close,
-                                &mut last_predecoded_path,
-                            );
+                            let expand_here = cfg.transition == TransitionKind::Expand
+                                && (cfg.target_monitor < 0 || Some(cfg.target_monitor as usize) == active_mon_idx);
+                            if expand_here {
+                                start_predecode(local_path.clone(), &mut last_predecoded_path, &predecode_gen, &predecoded_new_slot);
+                                let hero_slot = drawn_slots.iter().find(|s| s.rel_step == 0);
+                                let start_pose = hero_slot.map(|s| s.pose).unwrap_or_else(|| {
+                                    compute_style_pose(cfg.picker_style, cfg.card_edges, 0.0, cx, cy, wf, stage_avail_h, dpi, radius_card)
+                                });
+                                let item_idx = hero_slot.map(|s| s.item_idx);
+                                let side_snapshots: Vec<(usize, CardPose, f32)> = drawn_slots
+                                    .iter()
+                                    .filter(|s| Some(s.item_idx) != item_idx)
+                                    .map(|s| (s.item_idx, s.pose, s.offset))
+                                    .collect();
+                                expand_state = Some(ExpandState {
+                                    phase: if cfg.reduce_motion { ExpandPhase::WaitDesktop } else { ExpandPhase::Growing },
+                                    item_idx,
+                                    path: local_path,
+                                    start_pose,
+                                    started_at: Instant::now(),
+                                    progress_t: if cfg.reduce_motion { 1.0 } else { 0.0 },
+                                    reverse_spring: Spring1D::new(0.0, OMEGA_OPEN),
+                                    wait_started: if cfg.reduce_motion { Some(Instant::now()) } else { None },
+                                    soft_return_start: None,
+                                    full_srv: None,
+                                    full_img_arc: None,
+                                    ready_path: None,
+                                    handoff_spawned: false,
+                                    desktop_ready: None,
+                                    side_snapshots,
+                                });
+                            } else {
+                                request_close(
+                                    PendingClose::ApplyLocal(local_path),
+                                    &mut closing_since,
+                                    &mut close_start_alpha,
+                                    cur_vis_alpha,
+                                    &mut pending_close,
+                                    &mut last_predecoded_path,
+                                );
+                            }
                         }
                         DownloadMsg::Failed(err) => {
                             download_status = None;
@@ -1480,6 +1557,7 @@ fn run_picker_loop(
                                 accent: DEFAULT_ACCENT,
                                 srv: None,
                                 thumb_state: ThumbState::Unloaded,
+                                hover_spring: Spring1D::new(0.0, OMEGA_HOVER),
                             });
                         }
                         rebuild_filter(&all_items, cfg, favorites_only, &search_query, &mut filtered_indices);
@@ -1520,6 +1598,7 @@ fn run_picker_loop(
                                 accent: DEFAULT_ACCENT,
                                 srv: None,
                                 thumb_state: ThumbState::Queued,
+                                hover_spring: Spring1D::new(0.0, OMEGA_HOVER),
                             });
                         }
                         rebuild_filter(&all_items, cfg, favorites_only, &search_query, &mut filtered_indices);
@@ -1648,8 +1727,9 @@ fn run_picker_loop(
                 }
             }
 
-            // Helper closure for switching source cleanly.
+            // Helper closure for switching source or triggering local wallpaper apply cleanly.
             let mut switch_source_to: Option<SourceMode> = None;
+            let mut trigger_apply_local: Option<(PathBuf, Option<usize>)> = None;
 
             let events: Vec<PickerEvent> = {
                 let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -1659,8 +1739,68 @@ fn run_picker_loop(
                 if closing_since.is_some() {
                     continue;
                 }
+                // Mid-flight interruptibility during Expand (before desktop handoff commits at ~220 ms)
+                if let Some(ref mut exp) = expand_state {
+                    let can_cancel = exp.phase == ExpandPhase::Growing && !exp.handoff_spawned;
+                    match ev {
+                        PickerEvent::KeyDown(vk, _) if can_cancel => match vk {
+                            0x1B => {
+                                let cur_b = expand_bezier(exp.progress_t);
+                                exp.phase = ExpandPhase::Reversing;
+                                exp.reverse_spring = Spring1D::new(cur_b, OMEGA_OPEN);
+                                exp.reverse_spring.set_target(0.0);
+                            }
+                            0x27 | 0x28 | 0x44 => {
+                                let cur_b = expand_bezier(exp.progress_t);
+                                exp.phase = ExpandPhase::Reversing;
+                                exp.reverse_spring = Spring1D::new(cur_b, OMEGA_OPEN);
+                                exp.reverse_spring.set_target(0.0);
+                                if !filtered_indices.is_empty() {
+                                    scroll_spring.set_target(scroll_spring.target.round() + 1.0);
+                                }
+                            }
+                            0x25 | 0x26 | 0x41 => {
+                                let cur_b = expand_bezier(exp.progress_t);
+                                exp.phase = ExpandPhase::Reversing;
+                                exp.reverse_spring = Spring1D::new(cur_b, OMEGA_OPEN);
+                                exp.reverse_spring.set_target(0.0);
+                                if !filtered_indices.is_empty() {
+                                    scroll_spring.set_target(scroll_spring.target.round() - 1.0);
+                                }
+                            }
+                            _ => {}
+                        },
+                        PickerEvent::Wheel(delta) if can_cancel => {
+                            let cur_b = expand_bezier(exp.progress_t);
+                            exp.phase = ExpandPhase::Reversing;
+                            exp.reverse_spring = Spring1D::new(cur_b, OMEGA_OPEN);
+                            exp.reverse_spring.set_target(0.0);
+                            if !filtered_indices.is_empty() {
+                                let notches = -(delta as f32 / 120.0);
+                                scroll_spring.set_target((scroll_spring.target + notches).round());
+                            }
+                        }
+                        PickerEvent::MouseDown(_, _) if can_cancel => {
+                            let cur_b = expand_bezier(exp.progress_t);
+                            exp.phase = ExpandPhase::Reversing;
+                            exp.reverse_spring = Spring1D::new(cur_b, OMEGA_OPEN);
+                            exp.reverse_spring.set_target(0.0);
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
                 match ev {
                     PickerEvent::LostFocus | PickerEvent::CloseRequested => {
+                        if !cfg.reduce_motion && open_spring.pos < 0.85 {
+                            reverse_open_on_close = true;
+                            open_spring.omega = OMEGA_CLOSE;
+                            open_spring.set_target(0.0);
+                        } else {
+                            dismiss_spring.pos = cur_vis_alpha.clamp(0.05, 1.0);
+                            dismiss_spring.vel = 0.0;
+                            dismiss_spring.set_target(0.0);
+                        }
                         request_close(
                             PendingClose::Dismiss,
                             &mut closing_since,
@@ -1679,10 +1819,14 @@ fn run_picker_loop(
                                 drag_moved = true;
                             }
                             if drag_moved {
+                                let move_dt = drag_last_time.elapsed().as_secs_f32().clamp(0.002, 0.08);
+                                drag_last_time = Instant::now();
                                 let delta_idx = -dx / (175.0 * dpi);
-                                scroll_spring.target += delta_idx;
                                 scroll_spring.pos += delta_idx;
-                                scroll_spring.vel = (delta_idx * 38.0).clamp(-14.0, 14.0);
+                                scroll_spring.target = scroll_spring.pos;
+                                let inst_vel = (delta_idx / move_dt).clamp(-26.0, 26.0);
+                                drag_vel_ema = drag_vel_ema * 0.55 + inst_vel * 0.45;
+                                scroll_spring.vel = drag_vel_ema;
                             }
                             drag_last_x = mx;
                         }
@@ -1698,6 +1842,8 @@ fn run_picker_loop(
                             drag_moved = false;
                             drag_start_x = mx;
                             drag_last_x = mx;
+                            drag_last_time = Instant::now();
+                            drag_vel_ema = 0.0;
                         }
                     }
                     PickerEvent::MouseUp(mx, my) => {
@@ -1705,7 +1851,16 @@ fn run_picker_loop(
                         drag_active = false;
                         drag_moved = false;
                         if was_drag {
-                            scroll_spring.set_target((scroll_spring.pos + scroll_spring.vel / OMEGA_SCROLL).round());
+                            if drag_last_time.elapsed().as_millis() > 90 || cfg.reduce_motion {
+                                drag_vel_ema = 0.0;
+                            }
+                            let proj = if drag_vel_ema.abs() > 0.75 {
+                                project_momentum_target(scroll_spring.pos, drag_vel_ema, MOMENTUM_DECAY_LAMBDA).round()
+                            } else {
+                                scroll_spring.pos.round()
+                            };
+                            scroll_spring.vel = drag_vel_ema.clamp(-24.0, 24.0);
+                            scroll_spring.set_target(proj);
                         } else if rect_contains(search_rect, mx, my) {
                             is_searching = true;
                         } else if rect_contains(seg_local_rect, mx, my) {
@@ -1722,6 +1877,9 @@ fn run_picker_loop(
                             if rect_contains(btn_r, mx, my) {
                                 match act {
                                     StateAction::OpenSettings => {
+                                        dismiss_spring.pos = cur_vis_alpha.clamp(0.05, 1.0);
+                                        dismiss_spring.vel = 0.0;
+                                        dismiss_spring.set_target(0.0);
                                         request_close(
                                             PendingClose::OpenSettings,
                                             &mut closing_since,
@@ -1753,6 +1911,15 @@ fn run_picker_loop(
                                     }
                                 }
                             } else if download_rx.is_none() {
+                                if !cfg.reduce_motion && open_spring.pos < 0.85 {
+                                    reverse_open_on_close = true;
+                                    open_spring.omega = OMEGA_CLOSE;
+                                    open_spring.set_target(0.0);
+                                } else {
+                                    dismiss_spring.pos = cur_vis_alpha.clamp(0.05, 1.0);
+                                    dismiss_spring.vel = 0.0;
+                                    dismiss_spring.set_target(0.0);
+                                }
                                 request_close(
                                     PendingClose::Dismiss,
                                     &mut closing_since,
@@ -1777,14 +1944,7 @@ fn run_picker_loop(
                                             &mut download_status,
                                         );
                                     } else {
-                                        request_close(
-                                            PendingClose::ApplyLocal(it.full_path.clone()),
-                                            &mut closing_since,
-                                            &mut close_start_alpha,
-                                            cur_vis_alpha,
-                                            &mut pending_close,
-                                            &mut last_predecoded_path,
-                                        );
+                                        trigger_apply_local = Some((it.full_path.clone(), Some(ds.item_idx)));
                                     }
                                 }
                             } else {
@@ -1794,6 +1954,15 @@ fn run_picker_loop(
                         } else if is_searching {
                             is_searching = false;
                         } else if download_rx.is_none() {
+                            if !cfg.reduce_motion && open_spring.pos < 0.85 {
+                                reverse_open_on_close = true;
+                                open_spring.omega = OMEGA_CLOSE;
+                                open_spring.set_target(0.0);
+                            } else {
+                                dismiss_spring.pos = cur_vis_alpha.clamp(0.05, 1.0);
+                                dismiss_spring.vel = 0.0;
+                                dismiss_spring.set_target(0.0);
+                            }
                             request_close(
                                 PendingClose::Dismiss,
                                 &mut closing_since,
@@ -1808,7 +1977,8 @@ fn run_picker_loop(
                         drag_active = false;
                         if download_rx.is_none() {
                             if let Some(slot_i) = hit_test_slot(&drawn_slots, mx, my) {
-                                let it = &all_items[drawn_slots[slot_i].item_idx];
+                                let ds = &drawn_slots[slot_i];
+                                let it = &all_items[ds.item_idx];
                                 if it.is_online {
                                     begin_online_download(
                                         it.wh_id.clone(),
@@ -1818,14 +1988,7 @@ fn run_picker_loop(
                                         &mut download_status,
                                     );
                                 } else {
-                                    request_close(
-                                        PendingClose::ApplyLocal(it.full_path.clone()),
-                                        &mut closing_since,
-                                        &mut close_start_alpha,
-                                        cur_vis_alpha,
-                                        &mut pending_close,
-                                        &mut last_predecoded_path,
-                                    );
+                                    trigger_apply_local = Some((it.full_path.clone(), Some(ds.item_idx)));
                                 }
                             }
                         }
@@ -1834,6 +1997,9 @@ fn run_picker_loop(
                         if !filtered_indices.is_empty() {
                             let notches = -(delta as f32 / 120.0);
                             scroll_spring.set_target((scroll_spring.target + notches).round());
+                            if !cfg.reduce_motion {
+                                scroll_spring.vel = (scroll_spring.vel + notches * 4.2).clamp(-20.0, 20.0);
+                            }
                         }
                     }
                     PickerEvent::KeyDown(vk, shift) => match vk {
@@ -1843,6 +2009,15 @@ fn run_picker_loop(
                                 search_query.clear();
                                 rebuild_filter(&all_items, cfg, favorites_only, "", &mut filtered_indices);
                             } else {
+                                if !cfg.reduce_motion && open_spring.pos < 0.85 {
+                                    reverse_open_on_close = true;
+                                    open_spring.omega = OMEGA_CLOSE;
+                                    open_spring.set_target(0.0);
+                                } else {
+                                    dismiss_spring.pos = cur_vis_alpha.clamp(0.05, 1.0);
+                                    dismiss_spring.vel = 0.0;
+                                    dismiss_spring.set_target(0.0);
+                                }
                                 request_close(
                                     PendingClose::Dismiss,
                                     &mut closing_since,
@@ -1871,7 +2046,8 @@ fn run_picker_loop(
                                 toast_until = Instant::now() + Duration::from_millis(1400);
                             } else if !filtered_indices.is_empty() && download_rx.is_none() {
                                 let ci = wrap_mod(scroll_spring.target.round() as i32, filtered_indices.len());
-                                let it = &all_items[filtered_indices[ci]];
+                                let item_idx = filtered_indices[ci];
+                                let it = &all_items[item_idx];
                                 if it.is_online {
                                     begin_online_download(
                                         it.wh_id.clone(),
@@ -1881,14 +2057,7 @@ fn run_picker_loop(
                                         &mut download_status,
                                     );
                                 } else {
-                                    request_close(
-                                        PendingClose::ApplyLocal(it.full_path.clone()),
-                                        &mut closing_since,
-                                        &mut close_start_alpha,
-                                        cur_vis_alpha,
-                                        &mut pending_close,
-                                        &mut last_predecoded_path,
-                                    );
+                                    trigger_apply_local = Some((it.full_path.clone(), Some(item_idx)));
                                 }
                             }
                         }
@@ -1929,7 +2098,13 @@ fn run_picker_loop(
                                 } else {
                                     cfg.picker_style.next()
                                 };
-                                style_morph_start = Instant::now();
+                                if cfg.reduce_motion {
+                                    style_morph_spring.snap(1.0);
+                                } else {
+                                    style_morph_spring.pos = 0.0;
+                                    style_morph_spring.vel = 0.0;
+                                    style_morph_spring.set_target(1.0);
+                                }
                                 cfg.save_diff(baseline_cfg);
                                 toast_text = format!("Style · {}", cfg.picker_style.name());
                                 toast_until = Instant::now() + Duration::from_millis(1200);
@@ -2038,6 +2213,9 @@ fn run_picker_loop(
                                     load_state = LoadState::Loading;
                                     active_gen = start_source_load(cfg, None, &source_gen, &src_tx);
                                 } else {
+                                    dismiss_spring.pos = cur_vis_alpha.clamp(0.05, 1.0);
+                                    dismiss_spring.vel = 0.0;
+                                    dismiss_spring.set_target(0.0);
                                     request_close(
                                         PendingClose::Random,
                                         &mut closing_since,
@@ -2056,6 +2234,9 @@ fn run_picker_loop(
                                 toast_until = Instant::now() + Duration::from_millis(1200);
                             }
                             0x43 => {
+                                dismiss_spring.pos = cur_vis_alpha.clamp(0.05, 1.0);
+                                dismiss_spring.vel = 0.0;
+                                dismiss_spring.set_target(0.0);
                                 request_close(
                                     PendingClose::OpenSettings,
                                     &mut closing_since,
@@ -2113,6 +2294,74 @@ fn run_picker_loop(
                 }
             }
 
+            if let Some((apply_path, clicked_item_idx)) = trigger_apply_local {
+                let expand_here = cfg.transition == TransitionKind::Expand
+                    && (cfg.target_monitor < 0 || Some(cfg.target_monitor as usize) == active_mon_idx);
+                if expand_here {
+                    start_predecode(apply_path.clone(), &mut last_predecoded_path, &predecode_gen, &predecoded_new_slot);
+                    let chosen_slot = clicked_item_idx
+                        .and_then(|idx| drawn_slots.iter().find(|s| s.item_idx == idx))
+                        .or_else(|| drawn_slots.iter().find(|s| s.rel_step == 0));
+                    let start_pose = chosen_slot.map(|s| s.pose).unwrap_or_else(|| {
+                        compute_style_pose(cfg.picker_style, cfg.card_edges, 0.0, cx, cy, wf, stage_avail_h, dpi, radius_card)
+                    });
+                    let chosen_idx = chosen_slot.map(|s| s.item_idx).or(clicked_item_idx);
+                    let side_snapshots: Vec<(usize, CardPose, f32)> = drawn_slots
+                        .iter()
+                        .filter(|s| Some(s.item_idx) != chosen_idx)
+                        .map(|s| (s.item_idx, s.pose, s.offset))
+                        .collect();
+
+                    // Grab predecoded full-res image IMMEDIATELY if ready (0ms disk I/O on UI thread!)
+                    let mut full_srv = None;
+                    let mut full_img_arc = None;
+                    let mut ready_path = None;
+                    if let Ok(mut guard) = predecoded_new_slot.lock() {
+                        if guard.as_ref().is_some_and(|p| {
+                            p.new_path.to_string_lossy().eq_ignore_ascii_case(&apply_path.to_string_lossy())
+                        }) {
+                            if let Some(pre) = guard.take() {
+                                if let Some(srv) = create_texture_srv(&dev, &pre.new_img) {
+                                    full_srv = Some((srv, pre.new_img.width, pre.new_img.height));
+                                }
+                                full_img_arc = Some(pre.new_img);
+                                ready_path = Some(pre.ready_path);
+                            }
+                        }
+                    }
+
+                    expand_state = Some(ExpandState {
+                        phase: if cfg.reduce_motion { ExpandPhase::WaitDesktop } else { ExpandPhase::Growing },
+                        item_idx: chosen_idx,
+                        path: apply_path,
+                        start_pose,
+                        started_at: Instant::now(),
+                        progress_t: if cfg.reduce_motion { 1.0 } else { 0.0 },
+                        reverse_spring: Spring1D::new(0.0, OMEGA_OPEN),
+                        wait_started: if cfg.reduce_motion { Some(Instant::now()) } else { None },
+                        soft_return_start: None,
+                        full_srv,
+                        full_img_arc,
+                        ready_path,
+                        handoff_spawned: false,
+                        desktop_ready: None,
+                        side_snapshots,
+                    });
+                } else {
+                    dismiss_spring.pos = cur_vis_alpha.clamp(0.05, 1.0);
+                    dismiss_spring.vel = 0.0;
+                    dismiss_spring.set_target(0.0);
+                    request_close(
+                        PendingClose::ApplyLocal(apply_path),
+                        &mut closing_since,
+                        &mut close_start_alpha,
+                        cur_vis_alpha,
+                        &mut pending_close,
+                        &mut last_predecoded_path,
+                    );
+                }
+            }
+
             if let Some(new_source) = switch_source_to {
                 cfg.source_mode = new_source;
                 cfg.save_diff(baseline_cfg);
@@ -2135,32 +2384,61 @@ fn run_picker_loop(
             let dt = (now - last_frame).as_secs_f32().clamp(0.00025, 0.05);
             last_frame = now;
 
-            // Open in 160 ms ease-out; close in 120 ms ease-out.
-            let open_ease = if let Some(cs) = closing_since {
-                let ct = (cs.elapsed().as_secs_f32() / CLOSE_DURATION_SECS).clamp(0.0, 1.0);
-                let close_ease = ease_out_cubic(ct);
-                if ct >= 1.0 {
-                    running = false;
+            // Step shared motion springs for Open, Dismiss, Scroll, Style Morph, and Accent Color.
+            let (p_open, dismiss_alpha) = if let Some(cs) = closing_since {
+                if cfg.reduce_motion {
+                    let ct = (cs.elapsed().as_secs_f32() / REDUCE_MOTION_DURATION_SECS).clamp(0.0, 1.0);
+                    if ct >= 1.0 {
+                        running = false;
+                    }
+                    (1.0, close_start_alpha * (1.0 - ease_out_cubic(ct)))
+                } else if reverse_open_on_close {
+                    open_spring.step(dt);
+                    let po = open_spring.pos.clamp(0.0, 1.0);
+                    if po <= 0.008 || cs.elapsed().as_secs_f32() > 0.35 {
+                        running = false;
+                    }
+                    (po, 1.0)
+                } else {
+                    open_spring.step(dt);
+                    dismiss_spring.step(dt);
+                    let da = dismiss_spring.pos.clamp(0.0, 1.0);
+                    if da <= 0.008 || cs.elapsed().as_secs_f32() > 0.30 {
+                        running = false;
+                    }
+                    (open_spring.pos.clamp(0.0, 1.0), da)
                 }
-                close_start_alpha * (1.0 - close_ease)
+            } else if cfg.reduce_motion {
+                let ot = (open_time.elapsed().as_secs_f32() / REDUCE_MOTION_DURATION_SECS).clamp(0.0, 1.0);
+                (1.0, ease_out_cubic(ot))
             } else {
-                let ot = (open_time.elapsed().as_secs_f32() / OPEN_DURATION_SECS).clamp(0.0, 1.0);
-                ease_out_cubic(ot)
+                open_spring.step(dt);
+                (open_spring.pos.clamp(0.0, 1.0), 1.0)
             };
+            let open_ease = ease_out_cubic(p_open) * dismiss_alpha;
             cur_vis_alpha = open_ease;
 
-            if !drag_active {
+            if !drag_active && expand_state.is_none() {
                 scroll_spring.step(dt);
             }
             let smooth_index = scroll_spring.pos;
 
-            let morph_raw = (style_morph_start.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
-            let morph_t = 1.0 - (1.0 - morph_raw).powi(3);
+            style_morph_spring.step(dt);
+            let morph_t = style_morph_spring.pos.clamp(0.0, 1.0);
 
+            // Continuous accent color interpolation across fractional scroll position.
             let count = filtered_indices.len();
             let target_accent = if count > 0 && cfg.dynamic_accent {
-                let ci = wrap_mod(scroll_spring.target.round() as i32, count);
-                all_items[filtered_indices[ci]].accent
+                let lo_i = smooth_index.floor() as i32;
+                let frac = (smooth_index - lo_i as f32).clamp(0.0, 1.0);
+                let c0 = all_items[filtered_indices[wrap_mod(lo_i, count)]].accent;
+                let c1 = all_items[filtered_indices[wrap_mod(lo_i + 1, count)]].accent;
+                [
+                    c0[0] + (c1[0] - c0[0]) * frac,
+                    c0[1] + (c1[1] - c0[1]) * frac,
+                    c0[2] + (c1[2] - c0[2]) * frac,
+                    1.0,
+                ]
             } else {
                 DEFAULT_ACCENT
             };
@@ -2168,8 +2446,124 @@ fn run_picker_loop(
             accent_spring.step(dt);
             let cur_accent = accent_spring.rgba();
 
+            // Advance Expand state machine if active (zero disk I/O on UI thread).
+            let mut expand_finished_reversing = false;
+            if let Some(ref mut exp) = expand_state {
+                // Poll predecode slot non-blockingly if full-res image wasn't ready at 0 ms.
+                if exp.full_img_arc.is_none() {
+                    if let Ok(mut guard) = predecoded_new_slot.lock() {
+                        if guard.as_ref().is_some_and(|p| {
+                            p.new_path.to_string_lossy().eq_ignore_ascii_case(&exp.path.to_string_lossy())
+                        }) {
+                            if let Some(pre) = guard.take() {
+                                if let Some(srv) = create_texture_srv(&dev, &pre.new_img) {
+                                    exp.full_srv = Some((srv, pre.new_img.width, pre.new_img.height));
+                                }
+                                exp.full_img_arc = Some(pre.new_img);
+                                exp.ready_path = Some(pre.ready_path);
+                            }
+                        }
+                    }
+                }
+
+                match exp.phase {
+                    ExpandPhase::Growing => {
+                        exp.progress_t = (exp.started_at.elapsed().as_secs_f32() / EXPAND_DURATION_SECS).clamp(0.0, 1.0);
+                        // Spawn Progman desktop-layer handoff at ~220 ms (past cancel window) so it
+                        // latches behind SHELLDLL_DefView ~240 ms BEFORE our 500 ms soft return!
+                        if !exp.handoff_spawned && exp.progress_t >= 0.44 {
+                            if let (Some(img_arc), Some(rpath)) = (exp.full_img_arc.clone(), exp.ready_path.clone()) {
+                                let pre_old = predecoded_old_slot.lock().ok().and_then(|mut g| g.take());
+                                exp.desktop_ready = spawn_expand_desktop_handoff(ExpandHandoffRequest {
+                                    active_monitor: mon,
+                                    all_monitors: all_monitors.to_vec(),
+                                    target_monitor: cfg.target_monitor,
+                                    new_path: exp.path.clone(),
+                                    ready_path: rpath,
+                                    new_img: img_arc,
+                                    predecoded_old: pre_old,
+                                    reduce_motion: cfg.reduce_motion,
+                                });
+                                exp.handoff_spawned = true;
+                            }
+                        }
+                        if exp.progress_t >= 1.0 {
+                            exp.phase = ExpandPhase::WaitDesktop;
+                            exp.wait_started = Some(Instant::now());
+                        }
+                    }
+                    ExpandPhase::Reversing => {
+                        exp.reverse_spring.step(dt);
+                        if exp.reverse_spring.pos <= 0.008 {
+                            expand_finished_reversing = true;
+                        }
+                    }
+                    ExpandPhase::WaitDesktop => {
+                        if !exp.handoff_spawned {
+                            if let (Some(img_arc), Some(rpath)) = (exp.full_img_arc.clone(), exp.ready_path.clone()) {
+                                let pre_old = predecoded_old_slot.lock().ok().and_then(|mut g| g.take());
+                                exp.desktop_ready = spawn_expand_desktop_handoff(ExpandHandoffRequest {
+                                    active_monitor: mon,
+                                    all_monitors: all_monitors.to_vec(),
+                                    target_monitor: cfg.target_monitor,
+                                    new_path: exp.path.clone(),
+                                    ready_path: rpath,
+                                    new_img: img_arc,
+                                    predecoded_old: pre_old,
+                                    reduce_motion: cfg.reduce_motion,
+                                });
+                                exp.handoff_spawned = true;
+                            }
+                        }
+                        let ready = exp.handoff_spawned
+                            && exp.desktop_ready.as_ref().map(|f| f.load(Ordering::Acquire)).unwrap_or(true);
+                        let timed_out = exp.wait_started.is_some_and(|w| w.elapsed() >= Duration::from_millis(1200));
+                        if ready || timed_out {
+                            exp.phase = ExpandPhase::SoftReturn;
+                            exp.soft_return_start = Some(Instant::now());
+                        }
+                    }
+                    ExpandPhase::SoftReturn => {
+                        let sr_dur = if cfg.reduce_motion {
+                            REDUCE_MOTION_DURATION_SECS
+                        } else {
+                            SOFT_RETURN_DURATION_SECS
+                        };
+                        let st = exp
+                            .soft_return_start
+                            .map(|s| (s.elapsed().as_secs_f32() / sr_dur).clamp(0.0, 1.0))
+                            .unwrap_or(1.0);
+                        if st >= 1.0 {
+                            running = false;
+                        }
+                    }
+                }
+            }
+            if expand_finished_reversing {
+                expand_state = None;
+            }
+
+            // Build carousel poses (with Open shrink + outward stagger, continuous poses, and smooth hover lift).
             drawn_slots.clear();
-            if count > 0 {
+            let full_open_pose = CardPose {
+                x: wf * 0.5,
+                y: hf * 0.5,
+                w: wf,
+                h: hf,
+                scale: 1.0,
+                rot: 0.0,
+                skew_x: 0.0,
+                tilt_y: 0.0,
+                corner_rad: 0.0,
+                border_px: 0.0,
+                opacity: 1.0,
+                depth_dim: 1.0,
+                z: 260,
+                is_hero: true,
+                hero_weight: 1.0,
+            };
+
+            if count > 0 && expand_state.is_none() {
                 let vis_count = visible_slot_count(cfg.picker_style, count).max(
                     if morph_t < 0.99 {
                         visible_slot_count(prev_style, count)
@@ -2179,6 +2573,44 @@ fn run_picker_loop(
                 );
                 let base_anchor = (smooth_index + 0.5).floor() as i32;
                 let frac = smooth_index - base_anchor as f32;
+
+                // Pre-determine hovered side card cleanly for smooth spring lift
+                let mut hovered_item: Option<(usize, i32)> = None;
+                if !drag_active && closing_since.is_none() && !cfg.reduce_motion {
+                    for s in 0..vis_count {
+                        let rel = slot_to_rel_step(s);
+                        if count < vis_count && rel.unsigned_abs() as usize > count / 2 {
+                            continue;
+                        }
+                        let f_idx = wrap_mod(base_anchor + rel, count);
+                        let item_idx = filtered_indices[f_idx];
+                        let offset = rel as f32 - frac;
+                        let p = compute_style_pose(
+                            cfg.picker_style,
+                            cfg.card_edges,
+                            offset,
+                            cx,
+                            cy,
+                            wf,
+                            stage_avail_h,
+                            dpi,
+                            radius_card,
+                        );
+                        if !p.is_hero {
+                            let hw = p.w * p.scale * 0.5;
+                            let hh = p.h * p.scale * 0.5;
+                            let dx = mouse_x - p.x - (mouse_y - p.y) * p.skew_x;
+                            let dy = mouse_y - p.y;
+                            if dx.abs() <= hw
+                                && dy.abs() <= hh
+                                && hovered_item.map(|(_, z)| p.z >= z).unwrap_or(true)
+                            {
+                                hovered_item = Some((item_idx, p.z));
+                            }
+                        }
+                    }
+                }
+                let hovered_idx = hovered_item.map(|(idx, _)| idx);
 
                 for s in 0..vis_count {
                     let rel = slot_to_rel_step(s);
@@ -2217,19 +2649,40 @@ fn run_picker_loop(
                         cur_pose
                     };
 
-                    if !pose.is_hero {
-                        let hw = pose.w * pose.scale * 0.5;
-                        let hh = pose.h * pose.scale * 0.5;
-                        let dx = mouse_x - pose.x - (mouse_y - pose.y) * pose.skew_x;
-                        let dy = mouse_y - pose.y;
-                        if dx.abs() <= hw && dy.abs() <= hh {
-                            pose.scale *= 1.03;
-                            pose.depth_dim = (pose.depth_dim + 0.14).min(1.0);
-                            pose.opacity = (pose.opacity + 0.12).min(1.0);
+                    // Signature Moment 1 (OPEN): current wallpaper shrinks from full screen into
+                    // the center card while side cards glide out from behind it with short stagger.
+                    if !cfg.reduce_motion && p_open < 0.999 {
+                        if rel == 0 {
+                            pose = CardPose::lerp(full_open_pose, pose, p_open);
+                            let entry_a = ease_out_cubic((p_open / 0.18).min(1.0));
+                            pose.opacity *= entry_a;
+                            pose.z = 260;
+                        } else {
+                            let k = rel.unsigned_abs() as f32;
+                            let stagger = ((k - 1.0) * 0.055).min(0.28);
+                            let side_p = ((p_open - stagger) / (1.0 - stagger)).clamp(0.0, 1.0);
+                            let side_ease = ease_out_cubic(side_p);
+                            pose.x = cx + (pose.x - cx) * (0.28 + 0.72 * side_ease);
+                            pose.scale *= 0.84 + 0.16 * side_ease;
+                            pose.opacity *= side_ease;
+                            pose.z = pose.z.min(210);
                         }
                     }
 
-                    drawn_slots.push(DrawnSlot { pose, item_idx, rel_step: rel });
+                    // Quiet hover lift driven by shared critically damped spring (no pop!)
+                    let target_h = if hovered_idx == Some(item_idx) && !pose.is_hero { 1.0 } else { 0.0 };
+                    let h_sp = &mut all_items[item_idx].hover_spring;
+                    h_sp.set_target(target_h);
+                    h_sp.step(dt);
+                    let h_lift = if cfg.reduce_motion { 0.0 } else { h_sp.pos.clamp(0.0, 1.0) };
+                    if h_lift > 0.001 {
+                        pose.scale *= 1.0 + 0.028 * h_lift;
+                        pose.y -= (2.5 * ui_s).min(3.0) * h_lift;
+                        pose.depth_dim = (pose.depth_dim + 0.14 * h_lift).min(1.0);
+                        pose.opacity = (pose.opacity + 0.12 * h_lift).min(1.0);
+                    }
+
+                    drawn_slots.push(DrawnSlot { pose, item_idx, rel_step: rel, offset });
                 }
             }
 
@@ -2256,71 +2709,33 @@ fn run_picker_loop(
             ctx.VSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
             ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
 
-            // Backdrop Pass:
-            // - Transparent (default): very subtle dim over live open apps.
-            // - Blurred: full-monitor cached blurred wallpaper matching Windows' exact wallpaper position.
-            // - Wallpaper: full-monitor sharp undimmed wallpaper matching Windows' exact wallpaper position.
-            match cfg.backdrop_mode {
-                BackdropMode::Transparent => {
-                    let bg_cb = CardCB {
-                        viewport_size: [wf, hf],
-                        center_px: [wf * 0.5, hf * 0.5],
-                        half_size_px: [wf * 0.5, hf * 0.5],
-                        uv_scale: [1.0, 1.0],
-                        rotation_rad: 0.0,
-                        skew_x: 0.0,
-                        tilt_y: 0.0,
-                        corner_rad_px: 0.0,
-                        opacity: 0.28 * open_ease,
-                        border_px: 0.0,
-                        depth_dim: 1.0,
-                        shadow_strength: 0.0,
-                        border_color: [0.0; 4],
-                        pass_mode: 1.0,
-                        backdrop_dim: 0.0,
-                        uv_offset: [0.0, 0.0],
-                        wp_pos_mode: 0.0,
-                        pad_extra: [0.0; 3],
-                    };
-                    ctx.UpdateSubresource(&cb, 0, None, &bg_cb as *const _ as *const _, 0, 0);
-                    ctx.PSSetShaderResources(0, Some(&[Some(dummy_srv.clone())]));
-                    ctx.Draw(4, 0);
+            // Compute unified backdrop & chrome visibility alphas across Open, Dismiss, and Expand.
+            let (backdrop_alpha, chrome_alpha) = if let Some(ref exp) = expand_state {
+                match exp.phase {
+                    ExpandPhase::Growing => {
+                        let bg_a = 1.0 - ease_out_cubic((exp.progress_t / 0.64).clamp(0.0, 1.0));
+                        let ch_a = 1.0 - ease_out_cubic((exp.progress_t / 0.36).clamp(0.0, 1.0));
+                        (bg_a, ch_a)
+                    }
+                    ExpandPhase::Reversing => {
+                        let rb = exp.reverse_spring.pos.clamp(0.0, 1.0);
+                        (1.0 - ease_out_cubic(rb * 0.85), 1.0 - ease_out_cubic((rb * 1.4).min(1.0)))
+                    }
+                    ExpandPhase::WaitDesktop | ExpandPhase::SoftReturn => (0.0, 0.0),
                 }
-                BackdropMode::Blurred => {
-                    if let Some((ref blur_srv, bw, bh, ow, oh)) = blurred_backdrop {
-                        let (uv_sc, uv_off, pos_mode) = backdrop_uv_for_windows_position(
-                            wp_position,
-                            mon,
-                            all_monitors,
-                            bw,
-                            bh,
-                            ow,
-                            oh,
-                        );
-                        let bg_cb = CardCB {
-                            viewport_size: [wf, hf],
-                            center_px: [wf * 0.5, hf * 0.5],
-                            half_size_px: [wf * 0.5, hf * 0.5],
-                            uv_scale: uv_sc,
-                            rotation_rad: 0.0,
-                            skew_x: 0.0,
-                            tilt_y: 0.0,
-                            corner_rad_px: 0.0,
-                            opacity: open_ease,
-                            border_px: 0.0,
-                            depth_dim: 1.0,
-                            shadow_strength: 0.0,
-                            border_color: [0.0; 4],
-                            pass_mode: 2.0,
-                            backdrop_dim: 0.38,
-                            uv_offset: uv_off,
-                            wp_pos_mode: pos_mode,
-                            pad_extra: [0.0; 3],
-                        };
-                        ctx.UpdateSubresource(&cb, 0, None, &bg_cb as *const _ as *const _, 0, 0);
-                        ctx.PSSetShaderResources(0, Some(&[Some(blur_srv.clone())]));
-                        ctx.Draw(4, 0);
-                    } else {
+            } else {
+                let ch_open = if cfg.reduce_motion {
+                    1.0
+                } else {
+                    ease_out_cubic(((p_open - 0.14) / 0.86).clamp(0.0, 1.0))
+                };
+                (open_ease, ch_open * dismiss_alpha)
+            };
+
+            // Backdrop Pass (skipped cleanly once Expand reaches WaitDesktop / SoftReturn!)
+            if backdrop_alpha > 0.002 {
+                match cfg.backdrop_mode {
+                    BackdropMode::Transparent => {
                         let bg_cb = CardCB {
                             viewport_size: [wf, hf],
                             center_px: [wf * 0.5, hf * 0.5],
@@ -2330,7 +2745,7 @@ fn run_picker_loop(
                             skew_x: 0.0,
                             tilt_y: 0.0,
                             corner_rad_px: 0.0,
-                            opacity: 0.38 * open_ease,
+                            opacity: 0.28 * backdrop_alpha,
                             border_px: 0.0,
                             depth_dim: 1.0,
                             shadow_strength: 0.0,
@@ -2345,114 +2760,379 @@ fn run_picker_loop(
                         ctx.PSSetShaderResources(0, Some(&[Some(dummy_srv.clone())]));
                         ctx.Draw(4, 0);
                     }
-                }
-                BackdropMode::Wallpaper => {
-                    if let Some((ref sharp_srv, sw, sh, ow, oh)) = sharp_backdrop {
-                        let (uv_sc, uv_off, pos_mode) = backdrop_uv_for_windows_position(
-                            wp_position,
-                            mon,
-                            all_monitors,
-                            sw,
-                            sh,
-                            ow,
-                            oh,
-                        );
-                        let bg_cb = CardCB {
-                            viewport_size: [wf, hf],
-                            center_px: [wf * 0.5, hf * 0.5],
-                            half_size_px: [wf * 0.5, hf * 0.5],
-                            uv_scale: uv_sc,
-                            rotation_rad: 0.0,
-                            skew_x: 0.0,
-                            tilt_y: 0.0,
-                            corner_rad_px: 0.0,
-                            opacity: open_ease,
-                            border_px: 0.0,
-                            depth_dim: 1.0,
-                            shadow_strength: 0.0,
-                            border_color: [0.0; 4],
-                            pass_mode: 2.0,
-                            backdrop_dim: 0.0,
-                            uv_offset: uv_off,
-                            wp_pos_mode: pos_mode,
-                            pad_extra: [0.0; 3],
-                        };
-                        ctx.UpdateSubresource(&cb, 0, None, &bg_cb as *const _ as *const _, 0, 0);
-                        ctx.PSSetShaderResources(0, Some(&[Some(sharp_srv.clone())]));
-                        ctx.Draw(4, 0);
+                    BackdropMode::Blurred => {
+                        if let Some((ref blur_srv, bw, bh, ow, oh)) = blurred_backdrop {
+                            let (uv_sc, uv_off, pos_mode) = backdrop_uv_for_windows_position(
+                                wp_position,
+                                mon,
+                                all_monitors,
+                                bw,
+                                bh,
+                                ow,
+                                oh,
+                            );
+                            let bg_cb = CardCB {
+                                viewport_size: [wf, hf],
+                                center_px: [wf * 0.5, hf * 0.5],
+                                half_size_px: [wf * 0.5, hf * 0.5],
+                                uv_scale: uv_sc,
+                                rotation_rad: 0.0,
+                                skew_x: 0.0,
+                                tilt_y: 0.0,
+                                corner_rad_px: 0.0,
+                                opacity: backdrop_alpha,
+                                border_px: 0.0,
+                                depth_dim: 1.0,
+                                shadow_strength: 0.0,
+                                border_color: [0.0; 4],
+                                pass_mode: 2.0,
+                                backdrop_dim: 0.38,
+                                uv_offset: uv_off,
+                                wp_pos_mode: pos_mode,
+                                pad_extra: [0.0; 3],
+                            };
+                            ctx.UpdateSubresource(&cb, 0, None, &bg_cb as *const _ as *const _, 0, 0);
+                            ctx.PSSetShaderResources(0, Some(&[Some(blur_srv.clone())]));
+                            ctx.Draw(4, 0);
+                        } else {
+                            let bg_cb = CardCB {
+                                viewport_size: [wf, hf],
+                                center_px: [wf * 0.5, hf * 0.5],
+                                half_size_px: [wf * 0.5, hf * 0.5],
+                                uv_scale: [1.0, 1.0],
+                                rotation_rad: 0.0,
+                                skew_x: 0.0,
+                                tilt_y: 0.0,
+                                corner_rad_px: 0.0,
+                                opacity: 0.38 * backdrop_alpha,
+                                border_px: 0.0,
+                                depth_dim: 1.0,
+                                shadow_strength: 0.0,
+                                border_color: [0.0; 4],
+                                pass_mode: 1.0,
+                                backdrop_dim: 0.0,
+                                uv_offset: [0.0, 0.0],
+                                wp_pos_mode: 0.0,
+                                pad_extra: [0.0; 3],
+                            };
+                            ctx.UpdateSubresource(&cb, 0, None, &bg_cb as *const _ as *const _, 0, 0);
+                            ctx.PSSetShaderResources(0, Some(&[Some(dummy_srv.clone())]));
+                            ctx.Draw(4, 0);
+                        }
+                    }
+                    BackdropMode::Wallpaper => {
+                        if let Some((ref sharp_srv, sw, sh, ow, oh)) = sharp_backdrop {
+                            let (uv_sc, uv_off, pos_mode) = backdrop_uv_for_windows_position(
+                                wp_position,
+                                mon,
+                                all_monitors,
+                                sw,
+                                sh,
+                                ow,
+                                oh,
+                            );
+                            let bg_cb = CardCB {
+                                viewport_size: [wf, hf],
+                                center_px: [wf * 0.5, hf * 0.5],
+                                half_size_px: [wf * 0.5, hf * 0.5],
+                                uv_scale: uv_sc,
+                                rotation_rad: 0.0,
+                                skew_x: 0.0,
+                                tilt_y: 0.0,
+                                corner_rad_px: 0.0,
+                                opacity: backdrop_alpha,
+                                border_px: 0.0,
+                                depth_dim: 1.0,
+                                shadow_strength: 0.0,
+                                border_color: [0.0; 4],
+                                pass_mode: 2.0,
+                                backdrop_dim: 0.0,
+                                uv_offset: uv_off,
+                                wp_pos_mode: pos_mode,
+                                pad_extra: [0.0; 3],
+                            };
+                            ctx.UpdateSubresource(&cb, 0, None, &bg_cb as *const _ as *const _, 0, 0);
+                            ctx.PSSetShaderResources(0, Some(&[Some(sharp_srv.clone())]));
+                            ctx.Draw(4, 0);
+                        }
                     }
                 }
             }
 
-            // Card Pass: center-cropped (UniformToFill, never stretched).
+            // Card Pass: either Signature Moment 3 (Expand) or Carousel (Open / Scroll / Hover).
             let is_clean_edges = cfg.card_edges == CardEdges::Clean;
-            for ds in &drawn_slots {
-                let it = &all_items[ds.item_idx];
-                let p = ds.pose;
-                let final_scale = p.scale * (0.95 + 0.05 * open_ease);
-                let half_w = (p.w * final_scale * 0.5).max(8.0);
-                let half_h = (p.h * final_scale * 0.5).max(8.0);
+            if let Some(ref exp) = expand_state {
+                // 3a. Side cards drift outward and fade smoothly (still ~45% visible at 150 ms, gone by 280 ms).
+                let (b, side_t) = match exp.phase {
+                    ExpandPhase::Growing => {
+                        (expand_bezier(exp.progress_t), (exp.progress_t / 0.56).clamp(0.0, 1.0))
+                    }
+                    ExpandPhase::Reversing => {
+                        let rb = exp.reverse_spring.pos.clamp(0.0, 1.0);
+                        (rb, (rb * 1.4).clamp(0.0, 1.0))
+                    }
+                    ExpandPhase::WaitDesktop | ExpandPhase::SoftReturn => (1.0, 1.0),
+                };
+                let side_smooth = side_t * side_t * (3.0 - 2.0 * side_t);
+                let side_alpha = 1.0 - side_smooth;
+                if side_alpha > 0.005 {
+                    for &(item_idx, sp, off) in &exp.side_snapshots {
+                        if let Some(it) = all_items.get(item_idx) {
+                            let drift_dir = if sp.x < exp.start_pose.x { -1.0 } else { 1.0 };
+                            let dist_w = 0.75 + 0.25 * off.abs().min(4.0);
+                            let drift_x = drift_dir * (110.0 * dpi * dist_w) * ease_out_cubic(side_t);
+                            let sc = sp.scale * (1.0 - 0.08 * side_smooth);
+                            let hw = (sp.w * sc * 0.5).max(8.0);
+                            let hh = (sp.h * sc * 0.5).max(8.0);
+                            let (tex_srv, uv_sc) = if let Some(ref srv) = it.srv {
+                                (srv.clone(), uv_scale_uniform_to_fill((hw * 2.0) as u32, (hh * 2.0) as u32, it.img_w, it.img_h))
+                            } else {
+                                (placeholder_srv.clone(), [1.0, 1.0])
+                            };
+                            let slack_x = ((1.0 - uv_sc[0]) * 0.5).max(0.0);
+                            let parallax_x = (-off * 0.042).clamp(-slack_x * 0.82, slack_x * 0.82) * side_alpha;
+                            let card_cb = CardCB {
+                                viewport_size: [wf, hf],
+                                center_px: [sp.x + drift_x, sp.y],
+                                half_size_px: [hw, hh],
+                                uv_scale: uv_sc,
+                                rotation_rad: sp.rot.to_radians(),
+                                skew_x: sp.skew_x,
+                                tilt_y: sp.tilt_y,
+                                corner_rad_px: sp.corner_rad,
+                                opacity: sp.opacity * side_alpha,
+                                border_px: sp.border_px * side_alpha,
+                                depth_dim: sp.depth_dim,
+                                shadow_strength: (if is_clean_edges { 0.09 } else { 0.22 }) * side_alpha,
+                                border_color: [RGB_BORDER.0, RGB_BORDER.1, RGB_BORDER.2, 0.45],
+                                pass_mode: 0.0,
+                                backdrop_dim: 0.0,
+                                uv_offset: [parallax_x, 0.0],
+                                wp_pos_mode: 0.0,
+                                pad_extra: [0.0; 3],
+                            };
+                            ctx.UpdateSubresource(&cb, 0, None, &card_cb as *const _ as *const _, 0, 0);
+                            ctx.PSSetShaderResources(0, Some(&[Some(tex_srv)]));
+                            ctx.Draw(4, 0);
+                        }
+                    }
+                }
 
-                let (tex_srv, uv_sc) = if let Some(ref srv) = it.srv {
-                    let uv = uv_scale_uniform_to_fill(
-                        (half_w * 2.0) as u32,
-                        (half_h * 2.0) as u32,
-                        it.img_w,
-                        it.img_h,
+                // 3b. Expanding selected card: grows from exact start rect -> full monitor bounds,
+                // smoothly morphing aspect ratio via UniformToFill center-cropping (never stretched!),
+                // then fades 1.0 -> 0.0 during SoftReturn over the pixel-identical Progman desktop layer.
+                let start_w = exp.start_pose.w * exp.start_pose.scale;
+                let start_h = exp.start_pose.h * exp.start_pose.scale;
+                let cur_w = start_w + (wf - start_w) * b;
+                let cur_h = start_h + (hf - start_h) * b;
+                let cur_x = exp.start_pose.x + (wf * 0.5 - exp.start_pose.x) * b;
+                let cur_y = exp.start_pose.y + (hf * 0.5 - exp.start_pose.y) * b;
+                let cur_rad = exp.start_pose.corner_rad * (1.0 - b);
+                let cur_skew = exp.start_pose.skew_x * (1.0 - b);
+                let cur_border = exp.start_pose.border_px * (1.0 - (b * 2.5).min(1.0));
+                let start_shadow = if is_clean_edges { 0.18 } else { 0.38 };
+                let cur_shadow = start_shadow * (1.0 - ease_out_cubic(((b - 0.65) / 0.35).clamp(0.0, 1.0)));
+
+                let hero_opacity = if exp.phase == ExpandPhase::SoftReturn {
+                    let sr_dur = if cfg.reduce_motion {
+                        REDUCE_MOTION_DURATION_SECS
+                    } else {
+                        SOFT_RETURN_DURATION_SECS
+                    };
+                    let st = exp
+                        .soft_return_start
+                        .map(|s| (s.elapsed().as_secs_f32() / sr_dur).clamp(0.0, 1.0))
+                        .unwrap_or(1.0);
+                    1.0 - ease_out_cubic(st)
+                } else {
+                    1.0
+                };
+
+                if hero_opacity > 0.002 {
+                    let (tex_srv, tex_w, tex_h) = if let Some((ref srv, tw, th)) = exp.full_srv {
+                        (srv.clone(), tw, th)
+                    } else if let Some(it) = exp.item_idx.and_then(|i| all_items.get(i)) {
+                        if let Some(ref srv) = it.srv {
+                            (srv.clone(), it.img_w, it.img_h)
+                        } else {
+                            (placeholder_srv.clone(), 1, 1)
+                        }
+                    } else {
+                        (placeholder_srv.clone(), 1, 1)
+                    };
+                    let uv_sc = uv_scale_uniform_to_fill(
+                        cur_w.round().max(1.0) as u32,
+                        cur_h.round().max(1.0) as u32,
+                        tex_w,
+                        tex_h,
                     );
-                    (srv.clone(), uv)
-                } else {
-                    (placeholder_srv.clone(), [1.0, 1.0])
-                };
+                    let card_cb = CardCB {
+                        viewport_size: [wf, hf],
+                        center_px: [cur_x, cur_y],
+                        half_size_px: [cur_w * 0.5, cur_h * 0.5],
+                        uv_scale: uv_sc,
+                        rotation_rad: 0.0,
+                        skew_x: cur_skew,
+                        tilt_y: 0.0,
+                        corner_rad_px: cur_rad,
+                        opacity: hero_opacity,
+                        border_px: cur_border,
+                        depth_dim: 1.0,
+                        shadow_strength: cur_shadow,
+                        border_color: [cur_accent[0], cur_accent[1], cur_accent[2], 0.78],
+                        pass_mode: 0.0,
+                        backdrop_dim: 0.0,
+                        uv_offset: [0.0, 0.0],
+                        wp_pos_mode: 0.0,
+                        pad_extra: [0.0; 3],
+                    };
+                    ctx.UpdateSubresource(&cb, 0, None, &card_cb as *const _ as *const _, 0, 0);
+                    ctx.PSSetShaderResources(0, Some(&[Some(tex_srv)]));
+                    ctx.Draw(4, 0);
+                }
+            } else {
+                // During the first few ms while local directory scan finishes, shrink the live
+                // current wallpaper into the hero card pose so Open never flashes blank.
+                if drawn_slots.is_empty()
+                    && matches!(load_state, LoadState::Loading)
+                    && !cfg.reduce_motion
+                    && p_open < 0.99
+                {
+                    if let Some((ref sharp_srv, sw, sh, _, _)) = sharp_backdrop {
+                        let hero_pose = compute_style_pose(
+                            cfg.picker_style,
+                            cfg.card_edges,
+                            0.0,
+                            cx,
+                            cy,
+                            wf,
+                            stage_avail_h,
+                            dpi,
+                            radius_card,
+                        );
+                        let p = CardPose::lerp(full_open_pose, hero_pose, p_open);
+                        let entry_a = ease_out_cubic((p_open / 0.18).min(1.0)) * dismiss_alpha;
+                        let hw = (p.w * p.scale * 0.5).max(8.0);
+                        let hh = (p.h * p.scale * 0.5).max(8.0);
+                        let uv_sc = uv_scale_uniform_to_fill((hw * 2.0) as u32, (hh * 2.0) as u32, sw, sh);
+                        let card_cb = CardCB {
+                            viewport_size: [wf, hf],
+                            center_px: [p.x, p.y],
+                            half_size_px: [hw, hh],
+                            uv_scale: uv_sc,
+                            rotation_rad: 0.0,
+                            skew_x: p.skew_x,
+                            tilt_y: 0.0,
+                            corner_rad_px: p.corner_rad,
+                            opacity: entry_a,
+                            border_px: p.border_px,
+                            depth_dim: 1.0,
+                            shadow_strength: if is_clean_edges { 0.18 } else { 0.38 },
+                            border_color: [cur_accent[0], cur_accent[1], cur_accent[2], 0.78],
+                            pass_mode: 0.0,
+                            backdrop_dim: 0.0,
+                            uv_offset: [0.0, 0.0],
+                            wp_pos_mode: 0.0,
+                            pad_extra: [0.0; 3],
+                        };
+                        ctx.UpdateSubresource(&cb, 0, None, &card_cb as *const _ as *const _, 0, 0);
+                        ctx.PSSetShaderResources(0, Some(&[Some(sharp_srv.clone())]));
+                        ctx.Draw(4, 0);
+                    }
+                }
 
-                let border_col = if p.border_px <= 0.05 {
-                    [0.0; 4]
-                } else if p.is_hero {
-                    [cur_accent[0], cur_accent[1], cur_accent[2], 0.78]
+                // Normal Carousel Card Pass: center-cropped + subtle internal parallax + continuous shadow/border.
+                let dismiss_scale = if closing_since.is_some() && !reverse_open_on_close && !cfg.reduce_motion {
+                    0.95 + 0.05 * dismiss_alpha
                 } else {
-                    [RGB_BORDER.0, RGB_BORDER.1, RGB_BORDER.2, 0.45]
+                    1.0
                 };
+                for ds in &drawn_slots {
+                    let it = &all_items[ds.item_idx];
+                    let p = ds.pose;
+                    let final_scale = p.scale * dismiss_scale;
+                    let half_w = (p.w * final_scale * 0.5).max(8.0);
+                    let half_h = (p.h * final_scale * 0.5).max(8.0);
 
-                let shadow_strength = if is_clean_edges {
-                    if p.is_hero { 0.18 } else { 0.09 }
-                } else if p.is_hero {
-                    0.38
-                } else {
-                    0.22
-                };
+                    let (tex_srv, uv_sc) = if let Some(ref srv) = it.srv {
+                        let uv = uv_scale_uniform_to_fill(
+                            (half_w * 2.0) as u32,
+                            (half_h * 2.0) as u32,
+                            it.img_w,
+                            it.img_h,
+                        );
+                        (srv.clone(), uv)
+                    } else if ds.rel_step == 0 && p_open < 0.99 {
+                        if let Some((ref sharp_srv, sw, sh, _, _)) = sharp_backdrop {
+                            let uv = uv_scale_uniform_to_fill((half_w * 2.0) as u32, (half_h * 2.0) as u32, sw, sh);
+                            (sharp_srv.clone(), uv)
+                        } else {
+                            (placeholder_srv.clone(), [1.0, 1.0])
+                        }
+                    } else {
+                        (placeholder_srv.clone(), [1.0, 1.0])
+                    };
 
-                let card_cb = CardCB {
-                    viewport_size: [wf, hf],
-                    center_px: [p.x, p.y],
-                    half_size_px: [half_w, half_h],
-                    uv_scale: uv_sc,
-                    rotation_rad: p.rot.to_radians(),
-                    skew_x: p.skew_x,
-                    tilt_y: p.tilt_y,
-                    corner_rad_px: p.corner_rad,
-                    opacity: p.opacity * open_ease,
-                    border_px: p.border_px,
-                    depth_dim: p.depth_dim,
-                    shadow_strength,
-                    border_color: border_col,
-                    pass_mode: 0.0,
-                    backdrop_dim: 0.0,
-                    uv_offset: [0.0, 0.0],
-                    wp_pos_mode: 0.0,
-                    pad_extra: [0.0; 3],
-                };
-                ctx.UpdateSubresource(&cb, 0, None, &card_cb as *const _ as *const _, 0, 0);
-                ctx.PSSetShaderResources(0, Some(&[Some(tex_srv)]));
-                ctx.Draw(4, 0);
+                    // Subtle internal parallax inside cropped cards (zero when centered or reduce_motion).
+                    let slack_x = ((1.0 - uv_sc[0]) * 0.5).max(0.0);
+                    let parallax_x = if !cfg.reduce_motion {
+                        (-ds.offset * 0.042).clamp(-slack_x * 0.82, slack_x * 0.82) * p_open
+                    } else {
+                        0.0
+                    };
+
+                    let hw_blend = p.hero_weight;
+                    let border_col = if p.border_px <= 0.05 {
+                        [0.0; 4]
+                    } else {
+                        let br = RGB_BORDER.0 + (cur_accent[0] - RGB_BORDER.0) * hw_blend;
+                        let bg = RGB_BORDER.1 + (cur_accent[1] - RGB_BORDER.1) * hw_blend;
+                        let bb = RGB_BORDER.2 + (cur_accent[2] - RGB_BORDER.2) * hw_blend;
+                        let ba = 0.45 + (0.78 - 0.45) * hw_blend;
+                        [br, bg, bb, ba]
+                    };
+
+                    let shadow_strength = if is_clean_edges {
+                        0.09 + (0.18 - 0.09) * hw_blend
+                    } else {
+                        0.22 + (0.38 - 0.22) * hw_blend
+                    };
+
+                    let card_cb = CardCB {
+                        viewport_size: [wf, hf],
+                        center_px: [p.x, p.y],
+                        half_size_px: [half_w, half_h],
+                        uv_scale: uv_sc,
+                        rotation_rad: p.rot.to_radians(),
+                        skew_x: p.skew_x,
+                        tilt_y: p.tilt_y,
+                        corner_rad_px: p.corner_rad,
+                        opacity: p.opacity * dismiss_alpha,
+                        border_px: p.border_px,
+                        depth_dim: p.depth_dim,
+                        shadow_strength,
+                        border_color: border_col,
+                        pass_mode: 0.0,
+                        backdrop_dim: 0.0,
+                        uv_offset: [parallax_x, 0.0],
+                        wp_pos_mode: 0.0,
+                        pad_extra: [0.0; 3],
+                    };
+                    ctx.UpdateSubresource(&cb, 0, None, &card_cb as *const _ as *const _, 0, 0);
+                    ctx.PSSetShaderResources(0, Some(&[Some(tex_srv)]));
+                    ctx.Draw(4, 0);
+                }
             }
 
             ctx.OMSetRenderTargets(None, None);
             ctx.Flush();
 
-            // Direct2D / DirectWrite crisp chrome pass (exact palette, DPI scaled, soft text shadows)
+            // Direct2D / DirectWrite crisp chrome pass (skipped completely once Expand fades chrome out).
+            if chrome_alpha > 0.01 {
             let is_dimmed_backdrop = cfg.backdrop_mode == BackdropMode::Blurred;
             let surface_alpha = if is_dimmed_backdrop { 0.84 } else { 0.90 };
             let shadow_strength = if is_dimmed_backdrop { 0.42 } else { 0.64 };
+            let open_ease = chrome_alpha;
             brush_surface.SetColor(&D2D1_COLOR_F { r: RGB_SURFACE.0, g: RGB_SURFACE.1, b: RGB_SURFACE.2, a: surface_alpha * open_ease });
             brush_border.SetColor(&D2D1_COLOR_F { r: RGB_BORDER.0, g: RGB_BORDER.1, b: RGB_BORDER.2, a: 0.94 * open_ease });
             brush_text.SetColor(&D2D1_COLOR_F { r: RGB_TEXT.0, g: RGB_TEXT.1, b: RGB_TEXT.2, a: 0.98 * open_ease });
@@ -2916,6 +3596,7 @@ fn run_picker_loop(
             }
 
             let _ = d2d_rt.EndDraw(None, None);
+            } // end if chrome_alpha > 0.01
             let hr = swap.Present(1, DXGI_PRESENT(0));
             if hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET {
                 device_lost = true;
@@ -2934,6 +3615,7 @@ fn run_picker_loop(
 
         // Drop every texture, brush, format, swapchain, D2D RT, DComp, and shader resource BEFORE
         // parking the clean D3D11 device warm for 5 minutes (ensures zero leaked swapchain VRAM).
+        drop(expand_state);
         drop(sharp_backdrop);
         drop(blurred_backdrop);
         drop(all_items);
@@ -3771,6 +4453,8 @@ fn compute_style_pose(
     let abs_off = offset.abs();
     let focus = (-(offset * offset) * 2.4).exp();
     let is_hero = abs_off < 0.48;
+    let hw_raw = (1.0 - abs_off / 0.85).clamp(0.0, 1.0);
+    let hero_weight = hw_raw * hw_raw * (3.0 - 2.0 * hw_raw);
     let is_clean = edges == CardEdges::Clean;
     // Strict vertical cap so cards NEVER touch the search box or bottom metadata at any DPI/resolution.
     let max_card_h = (stage_avail_h * 0.90).max(48.0);
@@ -3810,7 +4494,7 @@ fn compute_style_pose(
                 skew_x: if is_clean { 0.0 } else { -0.15 },
                 tilt_y: 0.0,
                 corner_rad: if is_clean { 0.0 } else { radius_card },
-                border_px: if is_clean { 0.0 } else if is_hero { 1.8 * dpi } else { 0.0 },
+                border_px: if is_clean { 0.0 } else { 1.8 * dpi * hero_weight },
                 opacity: op,
                 depth_dim: if is_clean {
                     (0.46 + 0.54 * (-abs_off * 0.28).exp()).clamp(0.36, 1.0)
@@ -3819,6 +4503,7 @@ fn compute_style_pose(
                 },
                 z: 220 - (abs_off * 30.0) as i32,
                 is_hero,
+                hero_weight,
             }
         }
         // Cards: centered 16:9 hero with two smaller fading cards each side.
@@ -3842,11 +4527,12 @@ fn compute_style_pose(
                 skew_x: 0.0,
                 tilt_y: 0.0,
                 corner_rad: if is_clean { 0.0 } else { radius_card },
-                border_px: if is_clean { 0.0 } else if is_hero { 1.8 * dpi } else { 0.8 * dpi },
+                border_px: if is_clean { 0.0 } else { (0.8 + 1.0 * hero_weight) * dpi },
                 opacity: op,
                 depth_dim: (0.52 + 0.48 * focus).clamp(0.45, 1.0),
                 z: 220 - (abs_off * 30.0) as i32,
                 is_hero,
+                hero_weight,
             }
         }
         // Orbit: upright cards arranged on a subtle arc, clean without any neon glass frame.
@@ -3872,11 +4558,12 @@ fn compute_style_pose(
                 skew_x: 0.0,
                 tilt_y: 0.0,
                 corner_rad: if is_clean { 0.0 } else { radius_card },
-                border_px: if is_clean { 0.0 } else if is_hero { 1.8 * dpi } else { 0.0 },
+                border_px: if is_clean { 0.0 } else { 1.8 * dpi * hero_weight },
                 opacity: op,
                 depth_dim: (0.46 + 0.54 * cos_t.powf(1.25)).clamp(0.42, 1.0),
                 z: 200 - (abs_off * 40.0) as i32,
                 is_hero,
+                hero_weight,
             }
         }
     }

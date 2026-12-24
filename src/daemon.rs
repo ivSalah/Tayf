@@ -229,6 +229,7 @@ pub fn run_gpu_helper(initial_action: Option<&str>) {
         }
 
         picker::release_cached_picker_factories();
+        transition::wait_pending_expand_handoff();
         transition::release_warm_d3d11_now();
         let _ = CloseHandle(e_shutdown);
         let _ = CloseHandle(e_random);
