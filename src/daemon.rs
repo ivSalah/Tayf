@@ -196,8 +196,8 @@ pub fn run_gpu_helper(initial_action: Option<&str>) {
                 picker::run_picker();
             }
             Some("random") => {
-                let mut cfg = AppConfig::load();
-                transition::run_random_transition(&mut cfg);
+                let cfg = AppConfig::load();
+                transition::spawn_random_transition_async(cfg);
             }
             _ => {}
         }
@@ -217,7 +217,7 @@ pub fn run_gpu_helper(initial_action: Option<&str>) {
                     }
                 } else if res.0 == WAIT_OBJECT_0.0 + 1 {
                     cfg = AppConfig::load();
-                    transition::run_random_transition(&mut cfg);
+                    transition::spawn_random_transition_async(cfg.clone());
                     if !cfg.instant_mode {
                         break;
                     }

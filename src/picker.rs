@@ -9,7 +9,7 @@ use crate::motion::{
 use crate::shaders::get_shader_bytecodes;
 use crate::transition::{
     create_d3d11_device, create_texture_srv, park_warm_d3d11, release_warm_d3d11_now,
-    run_random_transition, run_transition_fast, spawn_expand_desktop_handoff,
+    spawn_expand_desktop_handoff, spawn_random_transition_async, spawn_transition_fast_async,
     take_or_create_d3d11, uv_scale_uniform_to_fill, ExpandHandoffRequest, PredecodedTransition,
 };
 use crate::wallhaven::{
@@ -18,9 +18,9 @@ use crate::wallhaven::{
 use crate::win_util::{
     blur_wallpaper_for_backdrop, current_memory_mb, decode_image_bytes_wic, decode_image_file_wic,
     enum_monitors, extract_vibrant_accent, get_desktop_wallpaper_position,
-    get_wallpaper_for_monitor, init_dpi_and_com, list_local_wallpapers,
-    monitor_at_cursor, prepare_wallpaper_for_windows, to_wide_null, window_dpi_scale, ComGuard,
-    DesktopWallpaperPosition, MonitorRect, RgbaImage, WicDecoderSession, DEFAULT_ACCENT,
+    get_wallpaper_for_monitor, init_dpi_and_com, list_local_wallpapers, monitor_at_cursor,
+    to_wide_null, window_dpi_scale, ComGuard, DesktopWallpaperPosition, MonitorRect, RgbaImage,
+    WicDecoderSession, DEFAULT_ACCENT,
 };
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -527,7 +527,6 @@ struct ExpandState {
     soft_return_start: Option<Instant>,
     full_srv: Option<(ID3D11ShaderResourceView, u32, u32)>,
     full_img_arc: Option<Arc<RgbaImage>>,
-    ready_path: Option<PathBuf>,
     handoff_spawned: bool,
     reveal_new: Arc<AtomicBool>,
     desktop_ready: Option<Arc<AtomicBool>>,
@@ -1004,7 +1003,13 @@ unsafe extern "system" fn picker_wndproc(
                 let x = (lparam.0 & 0xFFFF) as i16 as f32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
                 if let Ok(mut q) = evs.queue.lock() {
-                    q.push(PickerEvent::MouseMove(x, y));
+                    // Coalesce consecutive MouseMove events (prevents 1000 Hz gaming mouse queue storms)
+                    if let Some(PickerEvent::MouseMove(lx, ly)) = q.last_mut() {
+                        *lx = x;
+                        *ly = y;
+                    } else {
+                        q.push(PickerEvent::MouseMove(x, y));
+                    }
                 }
                 return LRESULT(0);
             }
@@ -1067,20 +1072,45 @@ pub fn run_picker() {
     match action {
         PickerExitAction::None => {}
         PickerExitAction::ApplyLocal { path, target_monitor_override, d3d, predecoded_new, predecoded_old } => {
-            let saved_mon = cfg.target_monitor;
+            // Park warm D3D device and dispatch transition asynchronously so `--gpu-helper`
+            // stays 100% responsive to rapid `Alt+W` / `Alt+Shift+W` presses!
+            park_warm_d3d11(d3d.0, d3d.1, d3d.2);
             if let Some(ov) = target_monitor_override {
                 cfg.target_monitor = ov;
             }
-            run_transition_fast(&mut cfg, &path, Some(d3d), predecoded_new, predecoded_old);
-            cfg.target_monitor = saved_mon;
+            spawn_transition_fast_async(cfg, path, predecoded_new, predecoded_old);
         }
         PickerExitAction::Random => {
-            run_random_transition(&mut cfg);
+            spawn_random_transition_async(cfg);
         }
         PickerExitAction::OpenSettings => {
             open_or_focus_settings();
         }
     }
+}
+
+/// Returns local wallpapers in `folder` using the warm mtime-validated directory cache.
+pub fn list_local_wallpapers_cached(folder: &str) -> Vec<PathBuf> {
+    let p = std::path::Path::new(folder);
+    if folder.trim().is_empty() || !p.exists() {
+        return Vec::new();
+    }
+    let dir_mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    if let Ok(guard) = warm_dir_cache().lock() {
+        if let Some((ref cached_dir, cached_mtime, ref cached_paths)) = *guard {
+            if cached_dir.eq_ignore_ascii_case(folder)
+                && cached_mtime.is_some()
+                && cached_mtime == dir_mtime
+            {
+                return cached_paths.clone();
+            }
+        }
+    }
+    let paths = list_local_wallpapers(folder);
+    if let Ok(mut guard) = warm_dir_cache().lock() {
+        *guard = Some((folder.to_string(), dir_mtime, paths.clone()));
+    }
+    paths
 }
 
 fn spawn_local_scan(folder: String, gen_id: u64, tx: Sender<SourceMsg>) {
@@ -1094,25 +1124,7 @@ fn spawn_local_scan(folder: String, gen_id: u64, tx: Sender<SourceMsg>) {
             });
             return;
         }
-        let dir_mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
-        if let Ok(guard) = warm_dir_cache().lock() {
-            if let Some((ref cached_dir, cached_mtime, ref cached_paths)) = *guard {
-                if cached_dir.eq_ignore_ascii_case(&folder)
-                    && cached_mtime.is_some()
-                    && cached_mtime == dir_mtime
-                {
-                    let _ = tx.send(SourceMsg::LocalPaths {
-                        gen_id,
-                        paths: cached_paths.clone(),
-                    });
-                    return;
-                }
-            }
-        }
-        let paths = list_local_wallpapers(&folder);
-        if let Ok(mut guard) = warm_dir_cache().lock() {
-            *guard = Some((folder, dir_mtime, paths.clone()));
-        }
+        let paths = list_local_wallpapers_cached(&folder);
         let _ = tx.send(SourceMsg::LocalPaths { gen_id, paths });
     });
 }
@@ -1554,11 +1566,15 @@ fn run_picker_loop(
         SetCursor(arrow);
 
         // Spawn background workers AFTER Frame 0 is already presented on screen (0ms UI delay!).
-        // 1. Sequential background config saver (guarantees ZERO disk I/O on the 180 Hz UI thread!).
+        // 1. Coalescing background config saver (guarantees ZERO disk I/O on the UI thread and
+        //    collapses rapid S/T/B/V bursts into ONE atomic disk write instead of N sequential flushes!).
         let (cfg_save_tx, cfg_save_rx) = mpsc::channel::<(AppConfig, AppConfig)>();
-        let cfg_save_handle = std::thread::spawn(move || {
-            while let Ok((mut snapshot, mut base)) = cfg_save_rx.recv() {
-                snapshot.save_diff(&mut base);
+        std::thread::spawn(move || {
+            while let Ok((mut latest, mut base)) = cfg_save_rx.recv() {
+                while let Ok((newer, _)) = cfg_save_rx.try_recv() {
+                    latest = newer;
+                }
+                latest.save_diff(&mut base);
             }
         });
         let queue_cfg_save = |cur: &AppConfig, base: &mut AppConfig| {
@@ -1576,6 +1592,11 @@ fn run_picker_loop(
             let slot = predecoded_old_slot.clone();
             let mon_rects: Vec<RECT> = all_monitors.iter().map(|m| m.bounds).collect();
             let active_bounds = mon.bounds;
+            let backdrop_decode_w = if cfg.backdrop_mode == BackdropMode::Wallpaper {
+                max_mon_w
+            } else {
+                max_mon_w.min(1600)
+            };
             std::thread::spawn(move || {
                 let _com = ComGuard::new();
                 let wic = WicDecoderSession::new();
@@ -1595,10 +1616,15 @@ fn run_picker_loop(
                 }
                 for r in ordered_rects {
                     if let Some(p) = get_wallpaper_for_monitor(r) {
-                        let img_opt = if let Some(ref session) = wic {
-                            session.decode_file(&p, max_mon_w)
+                        let decode_w = if active_idx_for_blur.is_none() {
+                            backdrop_decode_w
                         } else {
-                            decode_image_file_wic(&p, max_mon_w)
+                            max_mon_w.min(1600)
+                        };
+                        let img_opt = if let Some(ref session) = wic {
+                            session.decode_file(&p, decode_w)
+                        } else {
+                            decode_image_file_wic(&p, decode_w)
                         };
                         if let Some(img) = img_opt {
                             let arc_img = Arc::new(img);
@@ -1859,15 +1885,10 @@ fn run_picker_loop(
                         decode_image_file_wic(&path, max_mon_w)
                     };
                     if let Some(img) = img_opt {
-                        if gen_ref.load(Ordering::Acquire) != gen_id {
-                            continue;
-                        }
-                        let ready_path = prepare_wallpaper_for_windows(&path);
                         if gen_ref.load(Ordering::Acquire) == gen_id {
                             if let Ok(mut guard) = slot_c.lock() {
                                 *guard = Some(PredecodedTransition {
                                     new_path: path,
-                                    ready_path,
                                     new_img: Arc::new(img),
                                 });
                             }
@@ -1899,6 +1920,7 @@ fn run_picker_loop(
         let mut last_evict_center: Option<usize> = None;
         let mut frames_rendered: u32 = 0;
         let mut was_idle_sleeping = false;
+        let mut last_active_at = Instant::now();
 
         let request_close = |action: PendingClose,
                                  closing_since: &mut Option<Instant>,
@@ -1922,6 +1944,10 @@ fn run_picker_loop(
             // When settled and idle, skip redundant 180 Hz GPU redraws and wake immediately on input!
             let woke_from_idle = if was_idle_sleeping {
                 let _ = MsgWaitForMultipleObjects(None, false, 35, QS_ALLINPUT);
+                if let Some(fw) = frame_waitable.0 {
+                    // Drain any already-signaled waitable handle without blocking so DWM stays synced
+                    let _ = WaitForSingleObject(fw, 0);
+                }
                 was_idle_sleeping = false;
                 true
             } else {
@@ -2028,7 +2054,6 @@ fn run_picker_loop(
                                     soft_return_start: None,
                                     full_srv: None,
                                     full_img_arc: None,
-                                    ready_path: None,
                                     handoff_spawned: false,
                                     reveal_new: Arc::new(AtomicBool::new(cfg.reduce_motion)),
                                     desktop_ready: None,
@@ -2181,8 +2206,12 @@ fn run_picker_loop(
                 }
             }
 
-            // 3. Stream decoded local thumbnails smoothly (1 GPU upload per frame = 180/sec at 180 Hz -> 0 dropped frames!).
-            if let Ok(res) = thumb_res_rx.try_recv() {
+            // 3. Stream decoded local thumbnails smoothly (up to 2 GPU uploads within 1.5 ms budget ->
+            //    2x faster card pop-in on rapid scrolling while preserving 0 dropped frames at 180 Hz!).
+            let upload_start = Instant::now();
+            let mut uploaded_this_frame = 0usize;
+            while uploaded_this_frame < 2 && upload_start.elapsed() < Duration::from_micros(1500) {
+                let Ok(res) = thumb_res_rx.try_recv() else { break; };
                 if res.gen_id == active_gen {
                     if let Some(item) = all_items.get_mut(res.item_idx) {
                         if let Some((img, accent)) = res.decoded {
@@ -2202,6 +2231,7 @@ fn run_picker_loop(
                                     rebuild_filter(&all_items, cfg, favorites_only, active_mood, &search_query, &mut filtered_indices);
                                 }
                                 bg_dirty = true;
+                                uploaded_this_frame += 1;
                             } else {
                                 item.thumb_state = ThumbState::Failed;
                             }
@@ -2213,6 +2243,7 @@ fn run_picker_loop(
             }
 
             // 4. Center-priority windowed on-demand local thumbnail scheduling + O(1)-cadence VRAM eviction.
+            let mut thumbs_pending = matches!(load_state, LoadState::Loading) || sharp_backdrop.is_none();
             if cfg.source_mode == SourceMode::Local && !filtered_indices.is_empty() {
                 let count = filtered_indices.len();
                 let center = wrap_mod(scroll_spring.target.round() as i32, count);
@@ -2228,23 +2259,26 @@ fn run_picker_loop(
                     for &d in offsets {
                         let fi = wrap_mod(center as i32 + d, count);
                         let item_idx = filtered_indices[fi];
-                        if all_items[item_idx].thumb_state == ThumbState::Unloaded {
-                            all_items[item_idx].thumb_state = ThumbState::Queued;
-                            thumb_queue.push(LocalThumbJob {
-                                gen_id: active_gen,
-                                item_idx,
-                                filter_pos: fi,
-                                path: all_items[item_idx].full_path.clone(),
-                                max_w: 960,
-                            });
-                            queued_this_frame += 1;
-                            if queued_this_frame >= 8 {
-                                break;
+                        match all_items[item_idx].thumb_state {
+                            ThumbState::Unloaded => {
+                                thumbs_pending = true;
+                                if queued_this_frame < 8 {
+                                    all_items[item_idx].thumb_state = ThumbState::Queued;
+                                    thumb_queue.push(LocalThumbJob {
+                                        gen_id: active_gen,
+                                        item_idx,
+                                        filter_pos: fi,
+                                        path: all_items[item_idx].full_path.clone(),
+                                        max_w: 640,
+                                    });
+                                    queued_this_frame += 1;
+                                }
                             }
+                            ThumbState::Queued => {
+                                thumbs_pending = true;
+                            }
+                            ThumbState::Loaded | ThumbState::Failed => {}
                         }
-                    }
-                    if queued_this_frame >= 8 {
-                        break;
                     }
                 }
 
@@ -2992,33 +3026,21 @@ fn run_picker_loop(
                                         let pre_match = predecoded_new_slot.lock().ok().and_then(|g| {
                                             g.as_ref().and_then(|p| {
                                                 if p.new_path.to_string_lossy().eq_ignore_ascii_case(&throw_path.to_string_lossy()) {
-                                                    Some((p.new_img.clone(), p.ready_path.clone()))
+                                                    Some(p.new_img.clone())
                                                 } else {
                                                     None
                                                 }
                                             })
                                         });
-                                        let all_m = all_monitors.to_vec();
-                                        let rm = cfg.reduce_motion;
-                                        std::thread::spawn(move || {
-                                            let _com = ComGuard::new();
-                                            let (img_arc, rpath) = if let Some(hit) = pre_match {
-                                                hit
-                                            } else {
-                                                let Some(img) = decode_image_file_wic(&throw_path, max_mon_w) else { return; };
-                                                (Arc::new(img), prepare_wallpaper_for_windows(&throw_path))
-                                            };
-                                            let _ = spawn_expand_desktop_handoff(ExpandHandoffRequest {
-                                                active_monitor: mon,
-                                                all_monitors: all_m,
-                                                target_monitor: target_idx as i32,
-                                                new_path: throw_path,
-                                                ready_path: rpath,
-                                                new_img: img_arc,
-                                                predecoded_old: None,
-                                                reduce_motion: rm,
-                                                reveal_new: Arc::new(AtomicBool::new(true)),
-                                            });
+                                        let _ = spawn_expand_desktop_handoff(ExpandHandoffRequest {
+                                            active_monitor: mon,
+                                            all_monitors: all_monitors.to_vec(),
+                                            target_monitor: target_idx as i32,
+                                            new_path: throw_path,
+                                            new_img: pre_match,
+                                            predecoded_old: None,
+                                            reduce_motion: cfg.reduce_motion,
+                                            reveal_new: Arc::new(AtomicBool::new(true)),
                                         });
                                         toast_text = format!("Sent to Monitor {}", target_idx + 1);
                                         toast_until = Instant::now() + Duration::from_millis(1200);
@@ -3116,7 +3138,6 @@ fn run_picker_loop(
                     // Grab predecoded full-res image IMMEDIATELY if ready (0ms disk I/O on UI thread!)
                     let mut full_srv = None;
                     let mut full_img_arc = None;
-                    let mut ready_path = None;
                     if let Ok(mut guard) = predecoded_new_slot.lock() {
                         if guard.as_ref().is_some_and(|p| {
                             p.new_path.to_string_lossy().eq_ignore_ascii_case(&apply_path.to_string_lossy())
@@ -3126,7 +3147,6 @@ fn run_picker_loop(
                                     full_srv = Some((srv, pre.new_img.width, pre.new_img.height));
                                 }
                                 full_img_arc = Some(pre.new_img);
-                                ready_path = Some(pre.ready_path);
                             }
                         }
                     }
@@ -3144,7 +3164,6 @@ fn run_picker_loop(
                         soft_return_start: None,
                         full_srv,
                         full_img_arc,
-                        ready_path,
                         handoff_spawned: false,
                         reveal_new: Arc::new(AtomicBool::new(cfg.reduce_motion)),
                         desktop_ready: None,
@@ -3235,6 +3254,7 @@ fn run_picker_loop(
                 .iter()
                 .any(|s| all_items.get(s.item_idx).is_some_and(|it| !it.hover_spring.is_settled()));
             let scene_active = bg_dirty
+                || thumbs_pending
                 || had_events
                 || drag_active
                 || surprise_spinning
@@ -3253,7 +3273,9 @@ fn run_picker_loop(
                 || !hero_tilt_y.is_settled()
                 || !hero_sheen.is_settled()
                 || any_hover_active;
-            if !scene_active && perf_log_path.is_none() {
+            if scene_active {
+                last_active_at = now;
+            } else if perf_log_path.is_none() && last_active_at.elapsed() >= Duration::from_millis(180) {
                 was_idle_sleeping = true;
                 continue;
             }
@@ -3336,7 +3358,6 @@ fn run_picker_loop(
                                     exp.full_srv = Some((srv, pre.new_img.width, pre.new_img.height));
                                 }
                                 exp.full_img_arc = Some(pre.new_img);
-                                exp.ready_path = Some(pre.ready_path);
                             }
                         }
                     }
@@ -3345,24 +3366,21 @@ fn run_picker_loop(
                 match exp.phase {
                     ExpandPhase::Growing => {
                         exp.progress_t = (exp.started_at.elapsed().as_secs_f32() / EXPAND_DURATION_SECS).clamp(0.0, 1.0);
-                        // Spawn Progman desktop-layer handoff at ~220 ms (past cancel window) so it
-                        // latches behind SHELLDLL_DefView ~240 ms BEFORE our 500 ms soft return!
+                        // Spawn Progman desktop-layer handoff at ~220 ms (past cancel window) even if
+                        // predecode hasn't finished yet (background handoff decodes off UI thread!).
                         if !exp.handoff_spawned && exp.progress_t >= 0.44 {
-                            if let (Some(img_arc), Some(rpath)) = (exp.full_img_arc.clone(), exp.ready_path.clone()) {
-                                let pre_old = predecoded_old_slot.lock().ok().and_then(|mut g| g.take());
-                                exp.desktop_ready = spawn_expand_desktop_handoff(ExpandHandoffRequest {
-                                    active_monitor: mon,
-                                    all_monitors: all_monitors.to_vec(),
-                                    target_monitor: exp.target_monitor_override.unwrap_or(cfg.target_monitor),
-                                    new_path: exp.path.clone(),
-                                    ready_path: rpath,
-                                    new_img: img_arc,
-                                    predecoded_old: pre_old,
-                                    reduce_motion: cfg.reduce_motion,
-                                    reveal_new: exp.reveal_new.clone(),
-                                });
-                                exp.handoff_spawned = true;
-                            }
+                            let pre_old = predecoded_old_slot.lock().ok().and_then(|mut g| g.take());
+                            exp.desktop_ready = spawn_expand_desktop_handoff(ExpandHandoffRequest {
+                                active_monitor: mon,
+                                all_monitors: all_monitors.to_vec(),
+                                target_monitor: exp.target_monitor_override.unwrap_or(cfg.target_monitor),
+                                new_path: exp.path.clone(),
+                                new_img: exp.full_img_arc.clone(),
+                                predecoded_old: pre_old,
+                                reduce_motion: cfg.reduce_motion,
+                                reveal_new: exp.reveal_new.clone(),
+                            });
+                            exp.handoff_spawned = true;
                         }
                         // Signal the desktop-layer handoff to flip 0 -> 1 right as the growing card
                         // reaches full monitor bounds (~490 ms) so 350 ms margins stay 100% OLD!
@@ -3384,21 +3402,18 @@ fn run_picker_loop(
                     ExpandPhase::WaitDesktop => {
                         exp.reveal_new.store(true, Ordering::Release);
                         if !exp.handoff_spawned {
-                            if let (Some(img_arc), Some(rpath)) = (exp.full_img_arc.clone(), exp.ready_path.clone()) {
-                                let pre_old = predecoded_old_slot.lock().ok().and_then(|mut g| g.take());
-                                exp.desktop_ready = spawn_expand_desktop_handoff(ExpandHandoffRequest {
-                                    active_monitor: mon,
-                                    all_monitors: all_monitors.to_vec(),
-                                    target_monitor: exp.target_monitor_override.unwrap_or(cfg.target_monitor),
-                                    new_path: exp.path.clone(),
-                                    ready_path: rpath,
-                                    new_img: img_arc,
-                                    predecoded_old: pre_old,
-                                    reduce_motion: cfg.reduce_motion,
-                                    reveal_new: exp.reveal_new.clone(),
-                                });
-                                exp.handoff_spawned = true;
-                            }
+                            let pre_old = predecoded_old_slot.lock().ok().and_then(|mut g| g.take());
+                            exp.desktop_ready = spawn_expand_desktop_handoff(ExpandHandoffRequest {
+                                active_monitor: mon,
+                                all_monitors: all_monitors.to_vec(),
+                                target_monitor: exp.target_monitor_override.unwrap_or(cfg.target_monitor),
+                                new_path: exp.path.clone(),
+                                new_img: exp.full_img_arc.clone(),
+                                predecoded_old: pre_old,
+                                reduce_motion: cfg.reduce_motion,
+                                reveal_new: exp.reveal_new.clone(),
+                            });
+                            exp.handoff_spawned = true;
                         }
                         let ready = exp.handoff_spawned
                             && exp.desktop_ready.as_ref().map(|f| f.load(Ordering::Acquire)).unwrap_or(true);
@@ -4769,12 +4784,13 @@ fn run_picker_loop(
         }
 
         // Cancel background workers cleanly before releasing picker resources.
+        // Drop `cfg_save_tx` without blocking UI exit on disk `sync_all()`; the detached saver
+        // finishes its single coalesced write safely under `ConfigLockGuard`.
         source_gen.fetch_add(1, Ordering::AcqRel);
         predecode_gen.fetch_add(1, Ordering::AcqRel);
         drop(predecode_tx);
         thumb_queue.close();
         drop(cfg_save_tx);
-        let _ = cfg_save_handle.join();
         let _ = ShowWindow(hwnd, SW_HIDE);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = DestroyWindow(hwnd);
@@ -6360,5 +6376,12 @@ mod tests {
     fn motion_physics_and_accent_math_pass_unit_tests() {
         crate::motion::self_test_motion().expect("motion self-test");
         crate::win_util::self_test_accent_color_conversion().expect("accent math self-test");
+    }
+
+    #[test]
+    fn transition_cancel_generation_increments_monotonically() {
+        let g1 = crate::transition::cancel_active_transition();
+        let g2 = crate::transition::cancel_active_transition();
+        assert!(g2 > g1);
     }
 }

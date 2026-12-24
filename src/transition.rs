@@ -3,15 +3,15 @@ use crate::motion::{ease_out_cubic, expand_bezier, REDUCE_MOTION_DURATION_SECS};
 use crate::shaders::get_shader_bytecodes;
 use crate::win_util::{
     client_area_animations_enabled, cursor_pos, decode_image_file_wic, enum_monitors,
-    find_desktop_host, get_wallpaper_for_monitor, list_local_wallpapers,
-    prepare_wallpaper_for_windows, progman_workerw_children, set_windows_wallpaper, to_wide_null,
-    transcoded_wallpaper_path, DesktopHost, MonitorRect, RgbaImage,
+    find_desktop_host, get_wallpaper_for_monitor, prepare_wallpaper_for_windows,
+    progman_workerw_children, set_windows_wallpaper, to_wide_null, transcoded_wallpaper_path,
+    DesktopHost, MonitorRect, RgbaImage,
 };
 use rand::Rng;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::core::{Interface, PCWSTR};
@@ -58,7 +58,71 @@ const FIXED_FEATHER: f32 = 0.055;
 const FIXED_INTENSITY: f32 = 1.0;
 const FIXED_HOLD_MS: f32 = 420.0;
 static TRANSITION_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+static TRANSITION_CANCEL_GEN: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_EXPAND_HANDOFF: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+
+/// Signals any in-flight transition or 3.2 s Explorer fade-wait to abort cleanly within ~5 ms
+/// so rapid wallpaper switching or `Alt+W` never stalls behind an older transition.
+pub fn cancel_active_transition() -> u64 {
+    TRANSITION_CANCEL_GEN.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+struct WallpaperCommitJob {
+    raw_path: PathBuf,
+    single_bounds: Option<RECT>,
+    done: Arc<AtomicBool>,
+}
+
+struct WallpaperCommitSlot {
+    pending: Mutex<Option<WallpaperCommitJob>>,
+    cv: Condvar,
+}
+
+static WALLPAPER_COMMIT_WORKER: OnceLock<Arc<WallpaperCommitSlot>> = OnceLock::new();
+
+/// Routes all `IDesktopWallpaper::SetWallpaper` commits through ONE coalescing background worker.
+/// Rapid wallpaper switches overwrite any queued older wallpaper instead of flooding Explorer
+/// with concurrent overlapping COM calls (which causes multi-second Explorer/DWM freezes).
+fn queue_windows_wallpaper_commit(
+    raw_path: PathBuf,
+    single_bounds: Option<RECT>,
+) -> Arc<AtomicBool> {
+    let slot = WALLPAPER_COMMIT_WORKER.get_or_init(|| {
+        let s = Arc::new(WallpaperCommitSlot {
+            pending: Mutex::new(None),
+            cv: Condvar::new(),
+        });
+        let s_bg = s.clone();
+        std::thread::spawn(move || {
+            let _com = crate::win_util::ComGuard::new();
+            loop {
+                let job = {
+                    let mut guard = s_bg.pending.lock().unwrap_or_else(|e| e.into_inner());
+                    while guard.is_none() {
+                        guard = s_bg.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                    guard.take().unwrap()
+                };
+                let ready = prepare_wallpaper_for_windows(&job.raw_path);
+                set_windows_wallpaper(&ready, job.single_bounds);
+                job.done.store(true, Ordering::Release);
+            }
+        });
+        s
+    });
+
+    let done = Arc::new(AtomicBool::new(false));
+    let mut guard = slot.pending.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(superseded) = guard.replace(WallpaperCommitJob {
+        raw_path,
+        single_bounds,
+        done: done.clone(),
+    }) {
+        superseded.done.store(true, Ordering::Release);
+    }
+    slot.cv.notify_one();
+    done
+}
 
 /// Keep the D3D11 device warm for 5 minutes after the picker / transition finishes, then release it.
 pub const WARM_D3D_TTL: Duration = Duration::from_secs(300);
@@ -227,6 +291,22 @@ impl TransitionGuard {
             }
         }
     }
+
+    /// Cancels any older in-flight transition / Explorer-fade wait and waits briefly (<= 220 ms)
+    /// for it to drop its overlay before acquiring the guard for the new transition.
+    pub fn acquire_preempting() -> Option<(Self, u64)> {
+        let my_gen = cancel_active_transition();
+        let deadline = Instant::now() + Duration::from_millis(220);
+        loop {
+            if let Some(g) = Self::try_acquire() {
+                return Some((g, my_gen));
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
 }
 
 impl Drop for TransitionGuard {
@@ -305,7 +385,6 @@ struct MonitorOverlay {
 
 pub struct PredecodedTransition {
     pub new_path: PathBuf,
-    pub ready_path: PathBuf,
     pub new_img: Arc<RgbaImage>,
 }
 
@@ -314,8 +393,7 @@ pub struct ExpandHandoffRequest {
     pub all_monitors: Vec<MonitorRect>,
     pub target_monitor: i32,
     pub new_path: PathBuf,
-    pub ready_path: PathBuf,
-    pub new_img: Arc<RgbaImage>,
+    pub new_img: Option<Arc<RgbaImage>>,
     pub predecoded_old: Option<Vec<(RECT, Arc<RgbaImage>)>>,
     pub reduce_motion: bool,
     /// Signaled by the Picker once the expanding card reaches full monitor bounds (~490 ms)
@@ -324,7 +402,19 @@ pub struct ExpandHandoffRequest {
     pub reveal_new: Arc<AtomicBool>,
 }
 
-/// Joins any active background Expand desktop handoff (called before helper process exit
+fn store_active_transition_handle(handle: JoinHandle<()>) {
+    let prev = ACTIVE_EXPAND_HANDOFF
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(handle);
+    if let Some(h) = prev {
+        if h.is_finished() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Joins any active background transition/handoff (called before helper process exit
 /// so Explorer's WorkerW fade wait is never aborted prematurely).
 pub fn wait_pending_expand_handoff() {
     let handle = ACTIVE_EXPAND_HANDOFF
@@ -336,51 +426,58 @@ pub fn wait_pending_expand_handoff() {
     }
 }
 
-/// Spawns the zero-flash desktop-layer handoff for the Picker's "Expand" transition:
-/// - Places a 100%-new `Progman` child overlay directly behind `SHELLDLL_DefView` on the active
-///   monitor and signals `desktop_ready` the instant DWM latches it (before the 500 ms soft return).
-/// - Smoothly crossfades any OTHER targeted monitors (`old -> new`) in parallel.
-/// - Commits Windows wallpaper via `IDesktopWallpaper` and holds until Explorer tears down its
-///   internal fade `WorkerW` so desktop icons and transparent taskbars never flash the old wallpaper.
+/// Spawns the zero-flash desktop-layer handoff for the Picker's "Expand" transition.
+/// Preempts any older lingering Explorer fade-wait so rapid switching never stalls or drops picks.
 pub fn spawn_expand_desktop_handoff(req: ExpandHandoffRequest) -> Option<Arc<AtomicBool>> {
-    // Fast non-blocking rejection if another transition is already running.
-    if TRANSITION_IN_PROGRESS.load(Ordering::Acquire) {
-        return None;
-    }
     let desktop_ready = Arc::new(AtomicBool::new(false));
     let desktop_ready_bg = desktop_ready.clone();
 
-    // Cleanly reap any already-finished previous handoff handle.
-    let prev = ACTIVE_EXPAND_HANDOFF
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
-    if let Some(h) = prev {
-        if h.is_finished() {
-            let _ = h.join();
-        } else {
-            let mut g = ACTIVE_EXPAND_HANDOFF.lock().unwrap_or_else(|e| e.into_inner());
-            *g = Some(h);
-        }
-    }
-
     let handle = std::thread::spawn(move || {
-        // Acquire and release the Win32 mutex on this same worker thread (Win32 mutex thread ownership).
-        let Some(_guard) = TransitionGuard::try_acquire() else {
+        // Preempt any older lingering transition and acquire the Win32 mutex on this worker thread.
+        let Some((_guard, my_gen)) = TransitionGuard::acquire_preempting() else {
             desktop_ready_bg.store(true, Ordering::Release);
             return;
         };
         let _com = crate::win_util::ComGuard::new();
-        run_expand_desktop_handoff_inner(req, &desktop_ready_bg);
+        run_expand_desktop_handoff_inner(req, &desktop_ready_bg, my_gen);
         desktop_ready_bg.store(true, Ordering::Release);
     });
 
-    let mut g = ACTIVE_EXPAND_HANDOFF.lock().unwrap_or_else(|e| e.into_inner());
-    *g = Some(handle);
+    store_active_transition_handle(handle);
     Some(desktop_ready)
 }
 
-fn run_expand_desktop_handoff_inner(req: ExpandHandoffRequest, desktop_ready: &Arc<AtomicBool>) {
+/// Runs `run_transition_fast` asynchronously off the `--gpu-helper` event loop so `Alt+W` and
+/// rapid switches never block behind a 1–3.2 s animation or Explorer fade-wait.
+pub fn spawn_transition_fast_async(
+    mut cfg: AppConfig,
+    new_path: PathBuf,
+    predecoded_new: Option<PredecodedTransition>,
+    predecoded_old: Option<Vec<(RECT, Arc<RgbaImage>)>>,
+) {
+    let handle = std::thread::spawn(move || {
+        let _com = crate::win_util::ComGuard::new();
+        run_transition_fast(&mut cfg, &new_path, None, predecoded_new, predecoded_old);
+    });
+    store_active_transition_handle(handle);
+}
+
+/// Picks a random local wallpaper (using the warm directory cache) and runs the transition
+/// asynchronously, preempting any lingering older transition cleanly.
+pub fn spawn_random_transition_async(mut cfg: AppConfig) {
+    let handle = std::thread::spawn(move || {
+        let _com = crate::win_util::ComGuard::new();
+        run_random_transition(&mut cfg);
+    });
+    store_active_transition_handle(handle);
+}
+
+fn run_expand_desktop_handoff_inner(
+    req: ExpandHandoffRequest,
+    desktop_ready: &Arc<AtomicBool>,
+    my_gen: u64,
+) {
+    let is_canceled = || TRANSITION_CANCEL_GEN.load(Ordering::Acquire) != my_gen;
     let all_monitors = if req.all_monitors.is_empty() {
         enum_monitors()
     } else {
@@ -403,6 +500,25 @@ fn run_expand_desktop_handoff_inner(req: ExpandHandoffRequest, desktop_ready: &A
         None
     };
 
+    let max_w = targets
+        .iter()
+        .map(|m| m.width() as u32)
+        .max()
+        .unwrap_or(1920)
+        .clamp(1280, 3840);
+
+    let new_img = match req.new_img {
+        Some(img) => img,
+        None => match decode_image_file_wic(&req.new_path, max_w) {
+            Some(img) => Arc::new(img),
+            None => {
+                let _ = queue_windows_wallpaper_commit(req.new_path, single_bounds);
+                desktop_ready.store(true, Ordering::Release);
+                return;
+            }
+        },
+    };
+
     let new_path_str = req.new_path.to_string_lossy().into_owned();
     AppConfig::update_on_disk(|disk| {
         if !disk.last_wallpaper.is_empty() && !disk.last_wallpaper.eq_ignore_ascii_case(&new_path_str) {
@@ -411,22 +527,15 @@ fn run_expand_desktop_handoff_inner(req: ExpandHandoffRequest, desktop_ready: &A
         disk.last_wallpaper = new_path_str;
     });
     // Accent sync (opt-in) runs when this handoff returns, after the animation has finished.
-    let _accent_sync = AccentSyncOnExit(crate::win_util::extract_vibrant_accent(&req.new_img));
-
-    let max_w = targets
-        .iter()
-        .map(|m| m.width() as u32)
-        .max()
-        .unwrap_or(1920)
-        .clamp(1280, 3840);
+    let _accent_sync = AccentSyncOnExit(crate::win_util::extract_vibrant_accent(&new_img));
 
     let Some((dev, ctx, factory)) = create_d3d11_device() else {
-        set_windows_wallpaper(&req.ready_path, single_bounds);
+        let _ = queue_windows_wallpaper_commit(req.new_path, single_bounds);
         desktop_ready.store(true, Ordering::Release);
         return;
     };
     let Ok(shaders) = get_shader_bytecodes() else {
-        set_windows_wallpaper(&req.ready_path, single_bounds);
+        let _ = queue_windows_wallpaper_commit(req.new_path, single_bounds);
         desktop_ready.store(true, Ordering::Release);
         return;
     };
@@ -437,7 +546,7 @@ fn run_expand_desktop_handoff_inner(req: ExpandHandoffRequest, desktop_ready: &A
         if dev.CreateVertexShader(&shaders.trans_vs, None, Some(&mut vs)).is_err()
             || dev.CreatePixelShader(&shaders.trans_ps, None, Some(&mut ps)).is_err()
         {
-            set_windows_wallpaper(&req.ready_path, single_bounds);
+            let _ = queue_windows_wallpaper_commit(req.new_path, single_bounds);
             desktop_ready.store(true, Ordering::Release);
             return;
         }
@@ -452,7 +561,7 @@ fn run_expand_desktop_handoff_inner(req: ExpandHandoffRequest, desktop_ready: &A
         };
         let mut sampler: Option<ID3D11SamplerState> = None;
         if dev.CreateSamplerState(&samp_desc, Some(&mut sampler)).is_err() {
-            set_windows_wallpaper(&req.ready_path, single_bounds);
+            let _ = queue_windows_wallpaper_commit(req.new_path, single_bounds);
             desktop_ready.store(true, Ordering::Release);
             return;
         }
@@ -466,14 +575,14 @@ fn run_expand_desktop_handoff_inner(req: ExpandHandoffRequest, desktop_ready: &A
         };
         let mut cb: Option<ID3D11Buffer> = None;
         if dev.CreateBuffer(&cb_desc, None, Some(&mut cb)).is_err() {
-            set_windows_wallpaper(&req.ready_path, single_bounds);
+            let _ = queue_windows_wallpaper_commit(req.new_path, single_bounds);
             desktop_ready.store(true, Ordering::Release);
             return;
         }
         let cb = cb.unwrap();
 
-        let Some(new_srv) = create_texture_srv(&dev, &req.new_img) else {
-            set_windows_wallpaper(&req.ready_path, single_bounds);
+        let Some(new_srv) = create_texture_srv(&dev, &new_img) else {
+            let _ = queue_windows_wallpaper_commit(req.new_path, single_bounds);
             desktop_ready.store(true, Ordering::Release);
             return;
         };
@@ -592,7 +701,7 @@ fn run_expand_desktop_handoff_inner(req: ExpandHandoffRequest, desktop_ready: &A
                 (h, sw, sh, false)
             };
 
-            let new_uv = uv_scale_uniform_to_fill(ow, oh, req.new_img.width, req.new_img.height);
+            let new_uv = uv_scale_uniform_to_fill(ow, oh, new_img.width, new_img.height);
             let (old_srv, old_uv) = if let Some(oi) = old_img_ref {
                 if let Some(srv) = create_texture_srv(&dev, oi) {
                     (srv, uv_scale_uniform_to_fill(ow, oh, oi.width, oi.height))
@@ -646,7 +755,7 @@ fn run_expand_desktop_handoff_inner(req: ExpandHandoffRequest, desktop_ready: &A
         }
 
         if overlays.is_empty() {
-            set_windows_wallpaper(&req.ready_path, single_bounds);
+            let _ = queue_windows_wallpaper_commit(req.new_path, single_bounds);
             desktop_ready.store(true, Ordering::Release);
             return;
         }
@@ -714,9 +823,9 @@ fn run_expand_desktop_handoff_inner(req: ExpandHandoffRequest, desktop_ready: &A
 
         // Free CPU pixel buffers immediately now that all textures are uploaded to VRAM.
         let reduce_motion = req.reduce_motion;
-        let ready_path_owned = req.ready_path;
+        let new_path_owned = req.new_path;
         let reveal_new = req.reveal_new;
-        drop(req.new_img);
+        drop(new_img);
         drop(req.predecoded_old);
 
         // Present initial desktop-layer frames BEFORE showing:
@@ -745,23 +854,15 @@ fn run_expand_desktop_handoff_inner(req: ExpandHandoffRequest, desktop_ready: &A
         pin_behind_defview(true);
         let _ = DwmFlush();
 
-        // Commit real Windows wallpaper IN PARALLEL behind our pinned desktop overlays!
-        // Because our Progman overlay holds 100% OLD until reveal_new, Explorer's crossfade
-        // happens completely invisibly behind us with ZERO premature bleed in the 350 ms margins!
+        // Commit real Windows wallpaper IN PARALLEL via our coalescing worker behind the overlay!
         let trans_path = transcoded_wallpaper_path();
         let before_mod = fs::metadata(&trans_path).and_then(|m| m.modified()).ok();
-        let set_done = Arc::new(AtomicBool::new(false));
-        let set_done_bg = set_done.clone();
-        let ready_bg = ready_path_owned.clone();
         let all_are_desktop_children = overlays.iter().all(|(o, _)| o.is_workerw_child);
-
-        if all_are_desktop_children {
-            std::thread::spawn(move || {
-                let _com = crate::win_util::ComGuard::new();
-                set_windows_wallpaper(&ready_bg, single_bounds);
-                set_done_bg.store(true, Ordering::Release);
-            });
-        }
+        let set_done = if all_are_desktop_children {
+            queue_windows_wallpaper_commit(new_path_owned.clone(), single_bounds)
+        } else {
+            Arc::new(AtomicBool::new(false))
+        };
 
         let mut saw_explorer_fade = false;
         let check_fade_activity = |saw: &mut bool| {
@@ -774,11 +875,12 @@ fn run_expand_desktop_handoff_inner(req: ExpandHandoffRequest, desktop_ready: &A
         };
 
         let mut msg = MSG::default();
-        // Wait cleanly for Picker's `reveal_new` signal (~490 ms, when expanding card covers 100%
-        // of the monitor) while keeping our desktop overlays pinned behind SHELLDLL_DefView.
         if !reveal_already {
             let wait_reveal = Instant::now();
-            while !reveal_new.load(Ordering::Acquire) && wait_reveal.elapsed() < Duration::from_millis(800) {
+            while !reveal_new.load(Ordering::Acquire)
+                && !is_canceled()
+                && wait_reveal.elapsed() < Duration::from_millis(800)
+            {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
@@ -787,21 +889,21 @@ fn run_expand_desktop_handoff_inner(req: ExpandHandoffRequest, desktop_ready: &A
                 check_fade_activity(&mut saw_explorer_fade);
                 let _ = DwmFlush();
             }
-            // Flip active monitor's desktop-layer swapchain from 0.0 -> 1.0 in 1 single frame!
-            for (ov, is_active) in &overlays {
-                if *is_active {
-                    let _ = draw_overlay(ov, 1.0, false);
+            if !is_canceled() {
+                for (ov, is_active) in &overlays {
+                    if *is_active {
+                        let _ = draw_overlay(ov, 1.0, false);
+                    }
                 }
+                pin_behind_defview(false);
+                let _ = DwmFlush();
             }
-            pin_behind_defview(false);
-            let _ = DwmFlush();
         }
-        // Desktop layer on active monitor is now 100% NEW behind SHELLDLL_DefView -> signal Picker!
         desktop_ready.store(true, Ordering::Release);
 
         // Smooth crossfade on any secondary monitors while active monitor holds steady at 100% new.
         let has_secondary = overlays.iter().any(|(_, is_active)| !*is_active);
-        if has_secondary {
+        if has_secondary && !is_canceled() {
             let dur = if reduce_motion {
                 REDUCE_MOTION_DURATION_SECS
             } else {
@@ -809,6 +911,9 @@ fn run_expand_desktop_handoff_inner(req: ExpandHandoffRequest, desktop_ready: &A
             };
             let start = Instant::now();
             loop {
+                if is_canceled() {
+                    break;
+                }
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
@@ -832,26 +937,29 @@ fn run_expand_desktop_handoff_inner(req: ExpandHandoffRequest, desktop_ready: &A
                     break;
                 }
             }
-            for (ov, is_active) in &overlays {
-                if !*is_active {
-                    let _ = draw_overlay(ov, 1.0, false);
+            if !is_canceled() {
+                for (ov, is_active) in &overlays {
+                    if !*is_active {
+                        let _ = draw_overlay(ov, 1.0, false);
+                    }
                 }
             }
         }
 
-        if !all_are_desktop_children {
-            set_windows_wallpaper(&ready_path_owned, single_bounds);
-            set_done.store(true, Ordering::Release);
-        }
+        let set_done = if !all_are_desktop_children {
+            queue_windows_wallpaper_commit(new_path_owned, single_bounds)
+        } else {
+            set_done
+        };
 
-        // Event-driven Explorer fade handoff (zero flash on desktop or transparent taskbar!)
+        // Event-driven Explorer fade handoff (preemptible within ~5 ms on rapid switching!)
         if let Some(DesktopHost::ProgmanRaised { progman, .. }) = desktop_host {
             let anim_on = client_area_animations_enabled();
             let wait_start = Instant::now();
             let mut set_done_at: Option<Instant> = None;
             let mut single_new_since: Option<Instant> = None;
 
-            while wait_start.elapsed() < Duration::from_millis(3200) {
+            while !is_canceled() && wait_start.elapsed() < Duration::from_millis(3200) {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
@@ -899,7 +1007,7 @@ fn run_expand_desktop_handoff_inner(req: ExpandHandoffRequest, desktop_ready: &A
             let _ = DwmFlush();
         } else {
             let wait_start = Instant::now();
-            while wait_start.elapsed() < Duration::from_millis(850) {
+            while !is_canceled() && wait_start.elapsed() < Duration::from_millis(850) {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
@@ -912,7 +1020,9 @@ fn run_expand_desktop_handoff_inner(req: ExpandHandoffRequest, desktop_ready: &A
                 }
                 std::thread::sleep(Duration::from_millis(16));
             }
-            std::thread::sleep(Duration::from_millis(360));
+            if !is_canceled() {
+                std::thread::sleep(Duration::from_millis(360));
+            }
         }
 
         for (ov, _) in overlays {
@@ -990,7 +1100,7 @@ pub fn create_texture_srv(
 
 pub fn run_random_transition(cfg: &mut AppConfig) {
     let folder = resolve_auto_folder(cfg);
-    let files = list_local_wallpapers(&folder);
+    let files = crate::picker::list_local_wallpapers_cached(&folder);
     if files.is_empty() {
         return;
     }
@@ -1038,10 +1148,11 @@ pub fn run_transition_fast(
     predecoded_new: Option<PredecodedTransition>,
     predecoded_old: Option<Vec<(RECT, Arc<RgbaImage>)>>,
 ) {
-    // Only one transition may run at a time across threads and processes; ignore new requests.
-    let Some(_transition_guard) = TransitionGuard::try_acquire() else {
+    // Preempt any lingering older transition / Explorer fade-wait so rapid switching never stalls.
+    let Some((_transition_guard, my_gen)) = TransitionGuard::acquire_preempting() else {
         return;
     };
+    let is_canceled = || TRANSITION_CANCEL_GEN.load(Ordering::Acquire) != my_gen;
 
     if !new_path.exists() {
         return;
@@ -1062,17 +1173,18 @@ pub fn run_transition_fast(
     let max_w = targets.iter().map(|m| m.width() as u32).max().unwrap_or(1920).clamp(1280, 3840);
     let cursor = cursor_pos();
 
-    // Use pre-decoded image + JPEG cache if ready (0ms!), otherwise decode cleanly now
-    let (new_img, ready_path): (Arc<RgbaImage>, PathBuf) = if let Some(pre) = predecoded_new {
+    // Use pre-decoded image if ready (0ms!), otherwise decode cleanly now.
+    // Slow PNG/WebP -> JPEG prep runs inside the coalescing commit worker, never blocking Frame 0!
+    let new_img: Arc<RgbaImage> = if let Some(pre) = predecoded_new {
         if pre.new_path.to_string_lossy().eq_ignore_ascii_case(&new_path.to_string_lossy()) {
-            (pre.new_img, pre.ready_path)
+            pre.new_img
         } else {
             let Some(img) = decode_image_file_wic(new_path, max_w) else { return; };
-            (Arc::new(img), prepare_wallpaper_for_windows(new_path))
+            Arc::new(img)
         }
     } else {
         let Some(img) = decode_image_file_wic(new_path, max_w) else { return; };
-        (Arc::new(img), prepare_wallpaper_for_windows(new_path))
+        Arc::new(img)
     };
 
     let new_path_str = new_path.to_string_lossy().into_owned();
@@ -1105,7 +1217,7 @@ pub fn run_transition_fast(
             } else {
                 None
             };
-            set_windows_wallpaper(&ready_path, single);
+            let _ = queue_windows_wallpaper_commit(new_path.to_path_buf(), single);
             return;
         }
     };
@@ -1428,18 +1540,12 @@ pub fn run_transition_fast(
         };
         let trans_path = transcoded_wallpaper_path();
         let before_mod = fs::metadata(&trans_path).and_then(|m| m.modified()).ok();
-        let set_done = Arc::new(AtomicBool::new(false));
-        let set_done_bg = set_done.clone();
-        let ready_bg = ready_path.clone();
         let all_are_desktop_children = overlays.iter().all(|o| o.is_workerw_child);
-
-        if all_are_desktop_children {
-            std::thread::spawn(move || {
-                let _com = crate::win_util::ComGuard::new();
-                set_windows_wallpaper(&ready_bg, single_bounds);
-                set_done_bg.store(true, Ordering::Release);
-            });
-        }
+        let set_done = if all_are_desktop_children {
+            queue_windows_wallpaper_commit(new_path.to_path_buf(), single_bounds)
+        } else {
+            Arc::new(AtomicBool::new(false))
+        };
 
         // Track Explorer's crossfade WorkerW lifecycle even while our animation is running!
         let mut saw_explorer_fade = false;
@@ -1452,7 +1558,7 @@ pub fn run_transition_fast(
             }
         };
 
-        // Native 60Hz–240Hz VSync GPU Transition Loop
+        // Native 60Hz–240Hz VSync GPU Transition Loop (preemptible on rapid switch!)
         let dur = if cfg.reduce_motion {
             REDUCE_MOTION_DURATION_SECS
         } else if resolved == TransitionKind::Expand {
@@ -1464,6 +1570,9 @@ pub fn run_transition_fast(
         let mut msg = MSG::default();
         let mut device_lost = false;
         loop {
+            if is_canceled() {
+                break;
+            }
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -1487,26 +1596,26 @@ pub fn run_transition_fast(
                 break;
             }
         }
-        if !device_lost {
+        if !device_lost && !is_canceled() {
             pin_behind_defview(false);
             let _ = draw_all(1.0, true);
         }
 
-        if !all_are_desktop_children {
-            set_windows_wallpaper(&ready_path, single_bounds);
-            set_done.store(true, Ordering::Release);
-        }
+        let set_done = if !all_are_desktop_children {
+            queue_windows_wallpaper_commit(new_path.to_path_buf(), single_bounds)
+        } else {
+            set_done
+        };
 
         // Event-driven handoff: hold our final 100%-new frame behind SHELLDLL_DefView until
-        // Explorer finishes its crossfade WorkerW teardown (so neither the desktop nor the
-        // transparent taskbar ever sees the old wallpaper or a mid-fade blend).
+        // Explorer finishes its crossfade WorkerW teardown (immediately preemptible on rapid switch!).
         if let Some(DesktopHost::ProgmanRaised { progman, .. }) = desktop_host {
             let anim_on = client_area_animations_enabled();
             let wait_start = Instant::now();
             let mut set_done_at: Option<Instant> = None;
             let mut single_new_since: Option<Instant> = None;
 
-            while wait_start.elapsed() < Duration::from_millis(3200) {
+            while !is_canceled() && wait_start.elapsed() < Duration::from_millis(3200) {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
@@ -1563,7 +1672,7 @@ pub fn run_transition_fast(
         } else {
             // Classic Windows 10 / 11 23H2 fallback path
             let wait_start = Instant::now();
-            while wait_start.elapsed() < Duration::from_millis(850) {
+            while !is_canceled() && wait_start.elapsed() < Duration::from_millis(850) {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
@@ -1576,7 +1685,7 @@ pub fn run_transition_fast(
                 }
                 std::thread::sleep(Duration::from_millis(16));
             }
-            let file_mb = fs::metadata(&ready_path)
+            let file_mb = fs::metadata(new_path)
                 .map(|m| m.len() as f32 / (1024.0 * 1024.0))
                 .unwrap_or(1.0);
             let hold_ms = (FIXED_HOLD_MS + (file_mb * 28.0).min(380.0)).clamp(240.0, 900.0) as u64;
@@ -1860,7 +1969,7 @@ pub fn bench_click_to_first_frame(cfg: &AppConfig) -> Result<(f64, f64, String),
 
     // Pick a real read-only image from user's folder (or current wallpaper) for realistic WIC decode cost.
     let current_wp = get_wallpaper_for_monitor(mon.bounds);
-    let local_files = list_local_wallpapers(&cfg.wallpaper_folder);
+    let local_files = crate::win_util::list_local_wallpapers(&cfg.wallpaper_folder);
     let new_path = local_files
         .first()
         .cloned()
