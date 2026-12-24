@@ -308,19 +308,26 @@ impl TransitionGuard {
         }
     }
 
-    /// Cancels any older in-flight transition / Explorer-fade wait and waits briefly (<= 220 ms)
-    /// for it to drop its overlay before acquiring the guard for the new transition.
-    pub fn acquire_preempting() -> Option<(Self, u64)> {
-        let my_gen = cancel_active_transition();
-        let deadline = Instant::now() + Duration::from_millis(220);
+    /// Cancels any older in-flight transition / Explorer-fade wait and waits cleanly (up to 1200 ms)
+    /// for it to drop its overlay. If an even newer generation supersedes `my_gen` while waiting,
+    /// returns `None` immediately in <= 1 ms so stale rapid-switch threads never pile up!
+    pub fn acquire_preempting_for_gen(my_gen: u64) -> Option<Self> {
+        let deadline = Instant::now() + Duration::from_millis(1200);
         loop {
+            if TRANSITION_CANCEL_GEN.load(Ordering::Acquire) != my_gen {
+                return None;
+            }
             if let Some(g) = Self::try_acquire() {
-                return Some((g, my_gen));
+                if TRANSITION_CANCEL_GEN.load(Ordering::Acquire) != my_gen {
+                    drop(g);
+                    return None;
+                }
+                return Some(g);
             }
             if Instant::now() >= deadline {
                 return None;
             }
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 }
@@ -474,14 +481,43 @@ const _: () = {
     assert!(std::mem::offset_of!(TransitionCB, sub_rect_size_uv) == 88);
 };
 
-/// Drop guard: publishes live Theme IPC (`theme_state.json` + `Local\WallFlow.WallpaperChanged`)
-/// and syncs Windows accent (only if opted in) when a transition exits.
-struct AccentSyncOnExit([f32; 4], PathBuf);
+/// Drop guard: publishes live Theme IPC, saves `last_wallpaper` asynchronously, and syncs Windows
+/// accent (only if opted in) when the WINNING (non-canceled) transition completes — never stalling
+/// Frame 0 on disk `fsync` and never running for aborted intermediate rapid switches!
+struct AccentSyncOnExit {
+    accent: [f32; 4],
+    path: PathBuf,
+    my_gen: u64,
+    persist_last_wallpaper: bool,
+}
 
 impl Drop for AccentSyncOnExit {
     fn drop(&mut self) {
-        crate::win_util::emit_live_theme_ipc(&self.1, self.0);
-        crate::win_util::sync_windows_accent_if_enabled(self.0);
+        if TRANSITION_CANCEL_GEN.load(Ordering::Acquire) != self.my_gen {
+            return;
+        }
+        let accent = self.accent;
+        let path = self.path.clone();
+        let persist = self.persist_last_wallpaper;
+        let my_gen = self.my_gen;
+        std::thread::spawn(move || {
+            if TRANSITION_CANCEL_GEN.load(Ordering::Acquire) != my_gen {
+                return;
+            }
+            if persist {
+                let new_path_str = path.to_string_lossy().into_owned();
+                AppConfig::update_on_disk(|disk| {
+                    if !disk.last_wallpaper.is_empty()
+                        && !disk.last_wallpaper.eq_ignore_ascii_case(&new_path_str)
+                    {
+                        disk.previous_wallpaper = disk.last_wallpaper.clone();
+                    }
+                    disk.last_wallpaper = new_path_str;
+                });
+            }
+            crate::win_util::emit_live_theme_ipc(&path, accent);
+            crate::win_util::sync_windows_accent_if_enabled(accent);
+        });
     }
 }
 
@@ -545,15 +581,16 @@ pub fn wait_pending_expand_handoff() {
     }
 }
 
-/// Spawns the zero-flash desktop-layer handoff for the Picker's "Expand" transition.
-/// Preempts any older lingering Explorer fade-wait so rapid switching never stalls or drops picks.
+/// Spawns the zero-flash desktop-layer handoff for the Picker's transition.
+/// Preempts any older lingering Explorer fade-wait IMMEDIATELY on the caller thread so rapid
+/// switching cancels stale jobs before they even decode or allocate D3D11!
 pub fn spawn_expand_desktop_handoff(req: ExpandHandoffRequest) -> Option<Arc<AtomicBool>> {
+    let my_gen = cancel_active_transition();
     let desktop_ready = Arc::new(AtomicBool::new(false));
     let desktop_ready_bg = desktop_ready.clone();
 
     let handle = std::thread::spawn(move || {
-        // Preempt any older lingering transition and acquire the Win32 mutex on this worker thread.
-        let Some((_guard, my_gen)) = TransitionGuard::acquire_preempting() else {
+        let Some(_guard) = TransitionGuard::acquire_preempting_for_gen(my_gen) else {
             desktop_ready_bg.store(true, Ordering::Release);
             return;
         };
@@ -574,9 +611,13 @@ pub fn spawn_transition_fast_async(
     predecoded_new: Option<PredecodedTransition>,
     predecoded_old: Option<Vec<(RECT, Arc<RgbaImage>)>>,
 ) {
+    let my_gen = cancel_active_transition();
     let handle = std::thread::spawn(move || {
+        if TRANSITION_CANCEL_GEN.load(Ordering::Acquire) != my_gen {
+            return;
+        }
         let _com = crate::win_util::ComGuard::new();
-        run_transition_fast(&mut cfg, &new_path, None, predecoded_new, predecoded_old);
+        run_transition_fast_for_gen(&mut cfg, &new_path, None, predecoded_new, predecoded_old, my_gen);
     });
     store_active_transition_handle(handle);
 }
@@ -584,9 +625,28 @@ pub fn spawn_transition_fast_async(
 /// Picks a random local wallpaper (using the warm directory cache) and runs the transition
 /// asynchronously, preempting any lingering older transition cleanly.
 pub fn spawn_random_transition_async(mut cfg: AppConfig) {
+    let my_gen = cancel_active_transition();
     let handle = std::thread::spawn(move || {
+        if TRANSITION_CANCEL_GEN.load(Ordering::Acquire) != my_gen {
+            return;
+        }
         let _com = crate::win_util::ComGuard::new();
-        run_random_transition(&mut cfg);
+        let folder = resolve_auto_folder(&cfg);
+        let files = crate::picker::list_local_wallpapers_cached(&folder);
+        if files.is_empty() || TRANSITION_CANCEL_GEN.load(Ordering::Acquire) != my_gen {
+            return;
+        }
+        let candidates: Vec<&PathBuf> = if files.len() > 1 {
+            files
+                .iter()
+                .filter(|f| !f.to_string_lossy().eq_ignore_ascii_case(&cfg.last_wallpaper))
+                .collect()
+        } else {
+            files.iter().collect()
+        };
+        let mut rng = rand::thread_rng();
+        let pick = candidates[rng.gen_range(0..candidates.len())].clone();
+        run_transition_fast_for_gen(&mut cfg, &pick, None, None, None, my_gen);
     });
     store_active_transition_handle(handle);
 }
@@ -628,13 +688,16 @@ fn run_expand_desktop_handoff_inner(
 
     let is_we_live_reveal = req.we_live_reveal_ms.is_some();
     let we_live_reveal_ms = req.we_live_reveal_ms;
+    if is_canceled() {
+        return;
+    }
 
     let new_img = match req.new_img {
         Some(img) => img,
         None => match decode_image_file_wic(&req.new_path, max_w) {
             Some(img) => Arc::new(img),
             None => {
-                if !is_we_live_reveal {
+                if !is_we_live_reveal && !is_canceled() {
                     let _ = queue_windows_wallpaper_commit(req.new_path, single_bounds);
                 }
                 desktop_ready.store(true, Ordering::Release);
@@ -642,21 +705,17 @@ fn run_expand_desktop_handoff_inner(
             }
         },
     };
-
-    if !is_we_live_reveal {
-        let new_path_str = req.new_path.to_string_lossy().into_owned();
-        AppConfig::update_on_disk(|disk| {
-            if !disk.last_wallpaper.is_empty() && !disk.last_wallpaper.eq_ignore_ascii_case(&new_path_str) {
-                disk.previous_wallpaper = disk.last_wallpaper.clone();
-            }
-            disk.last_wallpaper = new_path_str;
-        });
+    if is_canceled() {
+        return;
     }
-    // Theme IPC + opt-in Accent sync run when this handoff returns, after the animation finishes.
-    let _accent_sync = AccentSyncOnExit(
-        crate::win_util::extract_vibrant_accent(&new_img),
-        req.new_path.clone(),
-    );
+
+    // Theme IPC, `last_wallpaper` save, and opt-in Accent sync run asynchronously on exit (0ms Frame 0 cost).
+    let _accent_sync = AccentSyncOnExit {
+        accent: crate::win_util::extract_vibrant_accent(&new_img),
+        path: req.new_path.clone(),
+        my_gen,
+        persist_last_wallpaper: !is_we_live_reveal,
+    };
 
     let Some((dev, ctx, factory)) = create_d3d11_device() else {
         if !is_we_live_reveal {
@@ -1031,6 +1090,9 @@ fn run_expand_desktop_handoff_inner(
         }
         pin_behind_defview(true);
         let _ = DwmFlush();
+        // Desktop-layer swapchain is now visibly running in lockstep behind icons & taskbar:
+        // signal `desktop_ready` IMMEDIATELY so Picker's WaitDesktop has 0 ms stall!
+        desktop_ready.store(true, Ordering::Release);
 
         // Commit real Windows wallpaper IN PARALLEL via our coalescing worker behind the overlay
         // (skipped in Wallpaper Engine live-reveal mode so WE renders uninterrupted underneath).
@@ -1172,8 +1234,10 @@ fn run_expand_desktop_handoff_inner(
                 }
                 let _ = DwmFlush();
             }
-            let _ = DwmFlush();
-            let _ = DwmFlush();
+            if !is_canceled() {
+                let _ = DwmFlush();
+                let _ = DwmFlush();
+            }
         } else {
             let wait_start = Instant::now();
             while !is_canceled() && wait_start.elapsed() < Duration::from_millis(850) {
@@ -1317,13 +1381,20 @@ pub fn run_transition_fast(
     predecoded_new: Option<PredecodedTransition>,
     predecoded_old: Option<Vec<(RECT, Arc<RgbaImage>)>>,
 ) {
-    // Preempt any lingering older transition / Explorer fade-wait so rapid switching never stalls.
-    let Some((_transition_guard, my_gen)) = TransitionGuard::acquire_preempting() else {
-        return;
-    };
-    let is_canceled = || TRANSITION_CANCEL_GEN.load(Ordering::Acquire) != my_gen;
+    let my_gen = cancel_active_transition();
+    run_transition_fast_for_gen(cfg, new_path, reused_d3d, predecoded_new, predecoded_old, my_gen);
+}
 
-    if !new_path.exists() {
+fn run_transition_fast_for_gen(
+    cfg: &mut AppConfig,
+    new_path: &Path,
+    reused_d3d: Option<(ID3D11Device, ID3D11DeviceContext, IDXGIFactory2)>,
+    predecoded_new: Option<PredecodedTransition>,
+    predecoded_old: Option<Vec<(RECT, Arc<RgbaImage>)>>,
+    my_gen: u64,
+) {
+    let is_canceled = || TRANSITION_CANCEL_GEN.load(Ordering::Acquire) != my_gen;
+    if is_canceled() || !new_path.exists() {
         return;
     }
 
@@ -1342,8 +1413,7 @@ pub fn run_transition_fast(
     let max_w = targets.iter().map(|m| m.width() as u32).max().unwrap_or(1920).clamp(1280, 3840);
     let cursor = cursor_pos();
 
-    // Use pre-decoded image if ready (0ms!), otherwise decode cleanly now.
-    // Slow PNG/WebP -> JPEG prep runs inside the coalescing commit worker, never blocking Frame 0!
+    // Decode BEFORE acquiring TransitionGuard so rapid switches preempt without blocking on 4K WIC decode!
     let new_img: Arc<RgbaImage> = if let Some(pre) = predecoded_new {
         if pre.new_path.to_string_lossy().eq_ignore_ascii_case(&new_path.to_string_lossy()) {
             pre.new_img
@@ -1355,23 +1425,28 @@ pub fn run_transition_fast(
         let Some(img) = decode_image_file_wic(new_path, max_w) else { return; };
         Arc::new(img)
     };
+    if is_canceled() {
+        return;
+    }
+
+    // Preempt any lingering older transition / Explorer fade-wait so rapid switching never stalls.
+    let Some(_transition_guard) = TransitionGuard::acquire_preempting_for_gen(my_gen) else {
+        return;
+    };
 
     let new_path_str = new_path.to_string_lossy().into_owned();
     if !cfg.last_wallpaper.is_empty() && !cfg.last_wallpaper.eq_ignore_ascii_case(&new_path_str) {
         cfg.previous_wallpaper = cfg.last_wallpaper.clone();
     }
-    cfg.last_wallpaper = new_path_str.clone();
-    AppConfig::update_on_disk(|disk| {
-        if !disk.last_wallpaper.is_empty() && !disk.last_wallpaper.eq_ignore_ascii_case(&new_path_str) {
-            disk.previous_wallpaper = disk.last_wallpaper.clone();
-        }
-        disk.last_wallpaper = new_path_str;
-    });
-    // Theme IPC + opt-in Accent sync run when this transition returns, after the animation finishes.
-    let _accent_sync = AccentSyncOnExit(
-        crate::win_util::extract_vibrant_accent(&new_img),
-        new_path.to_path_buf(),
-    );
+    cfg.last_wallpaper = new_path_str;
+
+    // Theme IPC, `last_wallpaper` save, and opt-in Accent sync run asynchronously on exit (0ms Frame 0 cost).
+    let _accent_sync = AccentSyncOnExit {
+        accent: crate::win_util::extract_vibrant_accent(&new_img),
+        path: new_path.to_path_buf(),
+        my_gen,
+        persist_last_wallpaper: true,
+    };
 
     let mut rng = rand::thread_rng();
     let resolved = if cfg.transition == TransitionKind::Random {
@@ -1681,6 +1756,12 @@ pub fn run_transition_fast(
             }
         };
 
+        if is_canceled() {
+            for ov in overlays {
+                let _ = DestroyWindow(ov.hwnd);
+            }
+            return;
+        }
         // Present Frame 0 (100% old wallpaper) BEFORE showing -> zero flash!
         draw_all(0.0, false);
 
@@ -1836,8 +1917,10 @@ pub fn run_transition_fast(
 
                 let _ = DwmFlush();
             }
-            let _ = DwmFlush();
-            let _ = DwmFlush();
+            if !is_canceled() {
+                let _ = DwmFlush();
+                let _ = DwmFlush();
+            }
         } else {
             // Classic Windows 10 / 11 23H2 fallback path
             let wait_start = Instant::now();

@@ -329,7 +329,9 @@ float4 PSMain(VSOut inp) : SV_Target
         return finishPixel(cOld, cNew.rgb, p, k);
     }
 
-    // ---- UNIFIED CARD-ORIGIN TRANSITIONS (HasCard > 0.5): ALL 7 effects start from exact card! ----
+    // ---- UNIFIED CARD-ORIGIN & PICKER TRANSITIONS (HasCard > 0.5) ----
+    // Only Expand (6) and Zoom (4) scale/zoom the image; Circle, Ripple, Wave, Diagonal, and Burn
+    // reveal the new wallpaper in place at true 1:1 full-monitor scale with unmistakable geometry!
     if (HasCard > 0.5)
     {
         float2 curCenter = lerp(CardCenterUv, float2(0.5, 0.5), p);
@@ -338,9 +340,10 @@ float4 PSMain(VSOut inp) : SV_Target
         float curRot     = CardRotRad * (1.0 - p);
         float curRad     = CardRadUv * (1.0 - p);
         float4 cOld      = (AlphaMaskOnly > 0.5) ? float4(0.0, 0.0, 0.0, 0.0) : sampleOld(uv);
-        float maxDiag    = length(float2(Aspect, 1.0)) + f * 2.5 + 0.12;
+        float maxDiag    = length(float2(Aspect, 1.0)) + f * 2.5 + 0.14;
+        float waveEnv    = sin(p * 3.14159265);
 
-        if (mode == 6) // Expand (calm growth from exact card rect -> full monitor)
+        if (mode == 6) // Expand: calm card rect morph -> full monitor (aspect-cropped, never stretched)
         {
             float d = cardSdf(uv, curCenter, curHalf, curSkew, curRot, curRad);
             float aa = max(0.0014, f * 0.03);
@@ -349,94 +352,103 @@ float4 PSMain(VSOut inp) : SV_Target
             return finishPixel(cOld, cNew.rgb, m, k);
         }
 
-        // Initial card SDF (exact card shape at p=0)
-        float d0 = cardSdf(uv, CardCenterUv, CardHalfUv, CardSkewX * (1.0 - smoothstep(0.0, 0.45, p)), CardRotRad * (1.0 - smoothstep(0.0, 0.45, p)), CardRadUv * (1.0 - smoothstep(0.0, 0.55, p)));
-        float4 cNewCard = sampleCardCroppedNew(uv, curCenter, curHalf, curSkew, curRot, p);
-
-        if (mode == 0) // Circle: morphs smoothly from exact card perimeter into expanding circle
+        if (mode == 4) // Zoom: dramatic cinematic depth zoom punch from card center
         {
-            float radGrow = p * maxDiag;
-            float dCircle = length((uv - CardCenterUv) * float2(Aspect, 1.0)) - radGrow;
-            float dBlend = lerp(d0 - radGrow, dCircle, smoothstep(0.0, 0.40, p));
-            float edgeF = lerp(0.002, f * 0.85, smoothstep(0.0, 0.25, p));
-            float m = 1.0 - smoothstep(-edgeF, edgeF, dBlend);
-            return finishPixel(cOld, cNewCard.rgb, m, k);
-        }
-        if (mode == 1) // Ripple: liquid concentric waves erupting from the exact card perimeter
-        {
-            float radGrow = p * maxDiag;
-            float edge = d0 - radGrow;
-            float waveEnv = sin(p * 3.14159265);
-            float band = exp(-(edge * edge) * 180.0) * waveEnv;
-            float ring2 = exp(-((edge + 0.055) * (edge + 0.055)) * 280.0) * waveEnv * 0.45;
-            float2 delta = (uv - CardCenterUv) * float2(Aspect, 1.0);
-            float dist = length(delta);
-            float2 dir = dist > 0.0001 ? normalize(delta) : float2(0.0, 0.0);
-            float2 off = dir * (band + ring2) * 0.022 / float2(Aspect, 1.0);
-            float edgeF = lerp(0.002, f * 0.80, smoothstep(0.0, 0.20, p));
-            float m = 1.0 - smoothstep(-edgeF, edgeF, edge);
-            float4 cNewR = sampleCardCroppedNew(uv + off, curCenter, curHalf, curSkew, curRot, p);
-            float4 cOldR = (AlphaMaskOnly > 0.5) ? cOld : sampleOld(uv - off);
-            float3 litNew = cNewR.rgb + (band * 0.08 + ring2 * 0.04);
-            return finishPixel(cOldR, litNew, m, k);
-        }
-        if (mode == 2) // Wave: fluid sinusoidal wave sweeping outward from the card's edges
-        {
-            float waveEnv = sin(p * 3.14159265);
-            float wOffset = sin(uv.y * 10.5 + p * 9.0) * 0.048 * waveEnv;
-            float radGrow = p * (maxDiag + 0.08);
-            float edge = d0 - radGrow + wOffset;
-            float edgeF = lerp(0.002, f * 0.90, smoothstep(0.0, 0.22, p));
-            float m = 1.0 - smoothstep(-edgeF, edgeF, edge);
-            float sheen = exp(-pow(edge / max(f * 1.1, 0.015), 2.0)) * waveEnv * 0.06;
-            return finishPixel(cOld, cNewCard.rgb + sheen, m, k);
-        }
-        if (mode == 3) // Diagonal: angled sweep expanding outward from the card with specular sheen
-        {
-            float2 dRel = (uv - CardCenterUv) * float2(Aspect, 1.0);
-            float diagBias = (dRel.x * 0.72 + dRel.y * 0.34) * 0.36;
-            float radGrow = p * (maxDiag + 0.28);
-            float edge = d0 + diagBias * smoothstep(0.0, 0.35, p) - radGrow;
-            float edgeF = lerp(0.002, f * 0.85, smoothstep(0.0, 0.20, p));
-            float m = 1.0 - smoothstep(-edgeF, edgeF, edge);
-            float sheen = exp(-pow(edge / max(f * 1.3, 0.02), 2.0)) * sin(p * 3.14159265) * 0.08;
-            return finishPixel(cOld, cNewCard.rgb + sheen, m, k);
-        }
-        if (mode == 4) // Zoom: card expands smoothly with depth zoom on both new & old layers
-        {
-            float zNew = lerp(1.07, 1.0, p);
-            float zOld = lerp(1.0, 0.96, p);
-            float2 zUvNew = (uv - curCenter) / zNew + curCenter;
+            float zNew = lerp(1.22, 1.0, p);
+            float zOld = lerp(1.0, 0.88, p);
+            float2 zUvNew = (uv - CardCenterUv) / zNew + CardCenterUv;
             float2 zUvOld = (uv - 0.5) / zOld + 0.5;
             float d = cardSdf(uv, curCenter, curHalf, curSkew, curRot, curRad);
-            float edgeF = lerp(0.002, f * 0.40, smoothstep(0.0, 0.5, p));
+            float edgeF = lerp(0.004, f * 0.9, smoothstep(0.0, 0.35, p));
             float m = 1.0 - smoothstep(-edgeF, edgeF, d);
-            float4 cNewZ = sampleCardCroppedNew(zUvNew, curCenter, curHalf, curSkew, curRot, p);
+            float4 cNewZ = sampleNew(zUvNew);
             float4 cOldZ = (AlphaMaskOnly > 0.5) ? cOld : sampleOld(zUvOld);
             return finishPixel(cOldZ, cNewZ.rgb, m, k);
         }
-        // 5: Burn — ember ring ignites right along the exact card border and burns outward!
+
+        // True full-screen 1:1 new wallpaper (NO zoom!) for Circle, Ripple, Wave, Diagonal, and Burn.
+        float4 cNewFull = sampleNew(uv);
+        float2 deltaA = (uv - CardCenterUv) * float2(Aspect, 1.0);
+        float distC = length(deltaA);
+        float cardInitR = min(CardHalfUv.x * Aspect, CardHalfUv.y) * 0.55;
+
+        if (mode == 0) // Circle: pure razor-clean circular iris blooming outward from card center
         {
-            float n = fbm(uv * float2(Aspect * 4.8, 4.8));
-            float waveEnv = sin(p * 3.14159265);
-            float radGrow = p * (maxDiag + 0.30);
-            float field = d0 + (n - 0.5) * 0.36 * smoothstep(0.0, 0.25, p) - radGrow;
-            float edgeF = lerp(0.002, 0.045, smoothstep(0.0, 0.22, p));
-            float burned = 1.0 - smoothstep(-edgeF, edgeF, field);
-            float charEdge = exp(-pow(field / 0.046, 2.0)) * waveEnv;
-            float hotCore = exp(-pow((field + 0.014) / 0.019, 2.0)) * waveEnv;
+            float r = lerp(cardInitR, maxDiag, p);
+            float edge = distC - r;
+            float edgeF = lerp(0.004, f * 0.95, smoothstep(0.0, 0.25, p));
+            float m = 1.0 - smoothstep(-edgeF, edgeF, edge);
+            float rim = exp(-pow(edge / 0.012, 2.0)) * waveEnv * 0.14;
+            return finishPixel(cOld, cNewFull.rgb + rim, m, k);
+        }
+
+        if (mode == 1) // Ripple: 3 vivid liquid shockwave rings with real glass refraction from card center
+        {
+            float r = lerp(cardInitR, maxDiag + 0.12, p);
+            float edge = distC - r;
+            float ring1 = exp(-pow(edge / 0.036, 2.0)) * waveEnv;
+            float ring2 = exp(-pow((edge + 0.085) / 0.028, 2.0)) * waveEnv * 0.65;
+            float ring3 = exp(-pow((edge + 0.160) / 0.024, 2.0)) * waveEnv * 0.35;
+            float rippleSum = ring1 + ring2 + ring3;
+            float2 dir = distC > 0.0001 ? (deltaA / distC) : float2(0.0, 0.0);
+            float2 off = dir * rippleSum * 0.048 / float2(Aspect, 1.0);
+            float edgeF = lerp(0.006, f * 1.1, smoothstep(0.0, 0.20, p));
+            float m = 1.0 - smoothstep(-edgeF, edgeF, edge);
+            float4 cNewR = sampleNew(uv + off);
+            float4 cOldR = (AlphaMaskOnly > 0.5) ? cOld : sampleOld(uv - off);
+            float3 caustic = float3(0.85, 0.93, 1.0) * (ring1 * 0.20 + ring2 * 0.12 + ring3 * 0.06);
+            return finishPixel(cOldR, cNewR.rgb + caustic, m, k);
+        }
+
+        if (mode == 2) // Wave: sweeping S-curve liquid wave curtain rolling across the entire monitor
+        {
+            float amp = 0.115 * waveEnv;
+            float w = (sin(uv.y * 7.5 + p * 8.5) * 0.68 + sin(uv.y * 15.0 - p * 11.0) * 0.32) * amp;
+            float pad = f + 0.14;
+            float front = p * (1.0 + pad * 2.0) - pad + w;
+            float edge = uv.x - front;
+            float edgeF = max(0.012, f * 1.15);
+            float m = 1.0 - smoothstep(-edgeF, edgeF, edge);
+            float crest = exp(-pow(edge / 0.028, 2.0)) * waveEnv * 0.22;
+            float2 refractOff = float2(crest * 0.025, w * 0.06);
+            float4 cNewW = sampleNew(uv + refractOff);
+            return finishPixel(cOld, cNewW.rgb + float3(0.82, 0.92, 1.0) * crest, m, k);
+        }
+
+        if (mode == 3) // Diagonal: sharp 45-degree glass blade slicing cleanly across the screen
+        {
+            float proj = uv.x * 0.68 + uv.y * 0.32;
+            float pad = f + 0.04;
+            float front = p * (1.0 + pad * 2.0) - pad;
+            float edge = proj - front;
+            float edgeF = max(0.006, f * 0.75);
+            float m = 1.0 - smoothstep(-edgeF, edgeF, edge);
+            float blade = exp(-pow(edge / 0.018, 2.0)) * waveEnv * 0.28;
+            return finishPixel(cOld, cNewFull.rgb + float3(0.92, 0.96, 1.0) * blade, m, k);
+        }
+
+        // 5: Burn — jagged organic volcanic fire burning outward from card center with roaring embers!
+        {
+            float n = fbm(uv * float2(Aspect * 5.2, 5.2) + float2(p * 0.6, -p * 0.4));
+            float radial = distC / max(length(float2(Aspect, 1.0)), 0.001);
+            float field = lerp(radial, n, 0.46);
+            float threshold = p * 1.38 - 0.14;
+            float diff = field - threshold;
+            float burned = 1.0 - smoothstep(-0.045, 0.045, diff);
+            float charEdge = exp(-pow(diff / 0.052, 2.0)) * waveEnv;
+            float hotCore = exp(-pow((diff + 0.014) / 0.020, 2.0)) * waveEnv;
             float4 cOldB = cOld;
-            cOldB.rgb *= (1.0 - charEdge * 0.70);
-            float3 emberRgb = float3(1.0, 0.36, 0.05) * charEdge * 1.15 + float3(1.0, 0.92, 0.55) * hotCore * 1.05;
+            cOldB.rgb *= (1.0 - charEdge * 0.78);
+            float3 emberRgb = float3(1.0, 0.32, 0.04) * charEdge * 1.45 + float3(1.0, 0.94, 0.58) * hotCore * 1.35;
             if (AlphaMaskOnly > 0.5)
             {
-                float glowA = saturate(max(burned, (charEdge * 0.85 + hotCore * 0.95)));
-                float3 col = lerp(emberRgb, cNewCard.rgb + emberRgb * 0.65, burned);
+                float glowA = saturate(max(burned, charEdge * 0.92 + hotCore));
+                float3 col = lerp(emberRgb, cNewFull.rgb + emberRgb * 0.72, burned);
                 float a = saturate(glowA * k);
                 if (a <= 0.001) discard;
                 return float4(saturate(col) * a, a);
             }
-            float3 res = lerp(cOldB.rgb, cNewCard.rgb, burned) + emberRgb;
+            float3 res = lerp(cOldB.rgb, cNewFull.rgb, burned) + emberRgb;
             return float4(saturate(res), 1.0);
         }
     }

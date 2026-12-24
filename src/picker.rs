@@ -3,8 +3,7 @@ use crate::daemon::open_or_focus_settings;
 use crate::motion::{
     ease_out_cubic, expand_bezier, project_momentum_target, Spring1D, SpringColor,
     EXPAND_DURATION_SECS, MOMENTUM_DECAY_LAMBDA, OMEGA_ACCENT, OMEGA_CLOSE, OMEGA_HOVER,
-    OMEGA_MORPH, OMEGA_OPEN, OMEGA_PEEK, OMEGA_SCROLL, REDUCE_MOTION_DURATION_SECS,
-    SOFT_RETURN_DURATION_SECS, SURPRISE_OMEGA,
+    OMEGA_MORPH, OMEGA_OPEN, OMEGA_PEEK, OMEGA_SCROLL, REDUCE_MOTION_DURATION_SECS, SURPRISE_OMEGA,
 };
 use crate::shaders::get_shader_bytecodes;
 use crate::transition::{
@@ -1270,6 +1269,9 @@ pub fn run_picker() {
     if PICKER_ACTIVE.swap(true, Ordering::AcqRel) {
         return;
     }
+    // Preempt any lingering previous Explorer fade-wait overlay immediately so rapid
+    // Alt+W -> Pick -> Alt+W -> Pick cycles NEVER contend on TransitionGuard!
+    let _ = cancel_active_transition();
     init_dpi_and_com();
 
     let mut cfg = AppConfig::load();
@@ -2436,11 +2438,6 @@ fn run_picker_loop(
                                     compute_style_pose(cfg.picker_style, cfg.card_edges, 0.0, cx, cy, wf, stage_avail_h, dpi, radius_card)
                                 });
                                 let item_idx = hero_slot.map(|s| s.item_idx);
-                                let side_snapshots: Vec<(usize, CardPose, f32)> = drawn_slots
-                                    .iter()
-                                    .filter(|s| Some(s.item_idx) != item_idx)
-                                    .map(|s| (s.item_idx, s.pose, s.offset))
-                                    .collect();
                                 let resolved_tr = if cfg.transition == TransitionKind::Random {
                                     use rand::Rng;
                                     let mut rng = rand::thread_rng();
@@ -2448,6 +2445,12 @@ fn run_picker_loop(
                                 } else {
                                     cfg.transition
                                 };
+                                let keep_hero_in_sides = !matches!(resolved_tr, TransitionKind::Expand | TransitionKind::Zoom);
+                                let side_snapshots: Vec<(usize, CardPose, f32)> = drawn_slots
+                                    .iter()
+                                    .filter(|s| keep_hero_in_sides || Some(s.item_idx) != item_idx)
+                                    .map(|s| (s.item_idx, s.pose, s.offset))
+                                    .collect();
                                 let tr_dur = if cfg.reduce_motion {
                                     REDUCE_MOTION_DURATION_SECS
                                 } else if resolved_tr == TransitionKind::Expand {
@@ -2925,69 +2928,94 @@ fn run_picker_loop(
                     scroll_spring.omega = OMEGA_SCROLL;
                     scroll_spring.set_target(scroll_spring.pos.round());
                 }
-                // Mid-flight interruptibility during active card transition (before desktop commit window)
+                // 100% non-blocking mid-flight interruptibility during ANY phase of an active card
+                // transition (`Growing`, `WaitDesktop`, or `SoftReturn`): rapid switching NEVER locks out!
                 if let Some(ref mut exp) = expand_state {
-                    let can_cancel = exp.phase == ExpandPhase::Growing && exp.progress_t < 0.36;
+                    let smooth_rev = exp.phase == ExpandPhase::Growing && exp.progress_t < 0.48;
+                    let mut instant_abort_to_carousel = false;
                     match ev {
-                        PickerEvent::KeyDown(vk, _, _) if can_cancel => match vk {
+                        PickerEvent::CloseRequested => {
+                            // User pressed Alt+W while transitioning: cancel transition and immediately
+                            // restore the interactive carousel instead of freezing or closing!
+                            let _ = cancel_active_transition();
+                            instant_abort_to_carousel = true;
+                        }
+                        PickerEvent::KeyDown(vk, _, _) => match vk {
                             0x1B => {
-                                if exp.handoff_spawned {
-                                    let _ = cancel_active_transition();
+                                let _ = cancel_active_transition();
+                                if smooth_rev {
+                                    let cur_b = expand_bezier(exp.progress_t);
+                                    exp.phase = ExpandPhase::Reversing;
+                                    exp.reverse_spring = Spring1D::new(cur_b, OMEGA_OPEN);
+                                    exp.reverse_spring.set_target(0.0);
+                                } else {
+                                    instant_abort_to_carousel = true;
                                 }
-                                let cur_b = expand_bezier(exp.progress_t);
-                                exp.phase = ExpandPhase::Reversing;
-                                exp.reverse_spring = Spring1D::new(cur_b, OMEGA_OPEN);
-                                exp.reverse_spring.set_target(0.0);
                             }
                             0x27 | 0x28 | 0x44 => {
-                                if exp.handoff_spawned {
-                                    let _ = cancel_active_transition();
+                                let _ = cancel_active_transition();
+                                if smooth_rev {
+                                    let cur_b = expand_bezier(exp.progress_t);
+                                    exp.phase = ExpandPhase::Reversing;
+                                    exp.reverse_spring = Spring1D::new(cur_b, OMEGA_OPEN);
+                                    exp.reverse_spring.set_target(0.0);
+                                } else {
+                                    instant_abort_to_carousel = true;
                                 }
-                                let cur_b = expand_bezier(exp.progress_t);
-                                exp.phase = ExpandPhase::Reversing;
-                                exp.reverse_spring = Spring1D::new(cur_b, OMEGA_OPEN);
-                                exp.reverse_spring.set_target(0.0);
                                 if !filtered_indices.is_empty() {
                                     scroll_spring.set_target(scroll_spring.target.round() + 1.0);
                                 }
                             }
                             0x25 | 0x26 | 0x41 => {
-                                if exp.handoff_spawned {
-                                    let _ = cancel_active_transition();
+                                let _ = cancel_active_transition();
+                                if smooth_rev {
+                                    let cur_b = expand_bezier(exp.progress_t);
+                                    exp.phase = ExpandPhase::Reversing;
+                                    exp.reverse_spring = Spring1D::new(cur_b, OMEGA_OPEN);
+                                    exp.reverse_spring.set_target(0.0);
+                                } else {
+                                    instant_abort_to_carousel = true;
                                 }
-                                let cur_b = expand_bezier(exp.progress_t);
-                                exp.phase = ExpandPhase::Reversing;
-                                exp.reverse_spring = Spring1D::new(cur_b, OMEGA_OPEN);
-                                exp.reverse_spring.set_target(0.0);
                                 if !filtered_indices.is_empty() {
                                     scroll_spring.set_target(scroll_spring.target.round() - 1.0);
                                 }
                             }
                             _ => {}
                         },
-                        PickerEvent::Wheel(delta) if can_cancel => {
-                            if exp.handoff_spawned {
-                                let _ = cancel_active_transition();
+                        PickerEvent::Wheel(delta) => {
+                            let _ = cancel_active_transition();
+                            if smooth_rev {
+                                let cur_b = expand_bezier(exp.progress_t);
+                                exp.phase = ExpandPhase::Reversing;
+                                exp.reverse_spring = Spring1D::new(cur_b, OMEGA_OPEN);
+                                exp.reverse_spring.set_target(0.0);
+                            } else {
+                                instant_abort_to_carousel = true;
                             }
-                            let cur_b = expand_bezier(exp.progress_t);
-                            exp.phase = ExpandPhase::Reversing;
-                            exp.reverse_spring = Spring1D::new(cur_b, OMEGA_OPEN);
-                            exp.reverse_spring.set_target(0.0);
                             if !filtered_indices.is_empty() {
                                 let notches = -(delta as f32 / 120.0);
                                 scroll_spring.set_target((scroll_spring.target + notches).round());
                             }
                         }
-                        PickerEvent::MouseDown(_, _) if can_cancel => {
-                            if exp.handoff_spawned {
-                                let _ = cancel_active_transition();
+                        PickerEvent::MouseDown(_, _) => {
+                            let _ = cancel_active_transition();
+                            if smooth_rev {
+                                let cur_b = expand_bezier(exp.progress_t);
+                                exp.phase = ExpandPhase::Reversing;
+                                exp.reverse_spring = Spring1D::new(cur_b, OMEGA_OPEN);
+                                exp.reverse_spring.set_target(0.0);
+                            } else {
+                                instant_abort_to_carousel = true;
                             }
-                            let cur_b = expand_bezier(exp.progress_t);
-                            exp.phase = ExpandPhase::Reversing;
-                            exp.reverse_spring = Spring1D::new(cur_b, OMEGA_OPEN);
-                            exp.reverse_spring.set_target(0.0);
                         }
                         _ => {}
+                    }
+                    if instant_abort_to_carousel {
+                        expand_state = None;
+                        closing_since = None;
+                        open_spring.set_target(1.0);
+                        dismiss_spring.snap(1.0);
+                        bg_dirty = true;
                     }
                     continue;
                 }
@@ -3982,12 +4010,6 @@ fn run_picker_loop(
                         compute_style_pose(cfg.picker_style, cfg.card_edges, 0.0, cx, cy, wf, stage_avail_h, dpi, radius_card)
                     });
                     let chosen_idx = chosen_slot.map(|s| s.item_idx).or(clicked_item_idx);
-                    let side_snapshots: Vec<(usize, CardPose, f32)> = drawn_slots
-                        .iter()
-                        .filter(|s| Some(s.item_idx) != chosen_idx)
-                        .map(|s| (s.item_idx, s.pose, s.offset))
-                        .collect();
-
                     let resolved_tr = if cfg.transition == TransitionKind::Random {
                         use rand::Rng;
                         let mut rng = rand::thread_rng();
@@ -3995,6 +4017,12 @@ fn run_picker_loop(
                     } else {
                         cfg.transition
                     };
+                    let keep_hero_in_sides = !matches!(resolved_tr, TransitionKind::Expand | TransitionKind::Zoom);
+                    let side_snapshots: Vec<(usize, CardPose, f32)> = drawn_slots
+                        .iter()
+                        .filter(|s| keep_hero_in_sides || Some(s.item_idx) != chosen_idx)
+                        .map(|s| (s.item_idx, s.pose, s.offset))
+                        .collect();
                     let tr_dur = if cfg.reduce_motion {
                         REDUCE_MOTION_DURATION_SECS
                     } else if resolved_tr == TransitionKind::Expand {
@@ -4101,11 +4129,6 @@ fn run_picker_loop(
                             compute_style_pose(cfg.picker_style, cfg.card_edges, 0.0, cx, cy, wf, stage_avail_h, dpi, radius_card)
                         });
                         let chosen_idx = chosen_slot.map(|s| s.item_idx).or(clicked_item_idx);
-                        let side_snapshots: Vec<(usize, CardPose, f32)> = drawn_slots
-                            .iter()
-                            .filter(|s| Some(s.item_idx) != chosen_idx)
-                            .map(|s| (s.item_idx, s.pose, s.offset))
-                            .collect();
                         let resolved_tr = if cfg.transition == TransitionKind::Random {
                             use rand::Rng;
                             let mut rng = rand::thread_rng();
@@ -4113,6 +4136,12 @@ fn run_picker_loop(
                         } else {
                             cfg.transition
                         };
+                        let keep_hero_in_sides = !matches!(resolved_tr, TransitionKind::Expand | TransitionKind::Zoom);
+                        let side_snapshots: Vec<(usize, CardPose, f32)> = drawn_slots
+                            .iter()
+                            .filter(|s| keep_hero_in_sides || Some(s.item_idx) != chosen_idx)
+                            .map(|s| (s.item_idx, s.pose, s.offset))
+                            .collect();
                         let tr_dur = if cfg.reduce_motion {
                             REDUCE_MOTION_DURATION_SECS
                         } else if resolved_tr == TransitionKind::Expand {
@@ -4436,7 +4465,7 @@ fn run_picker_loop(
                         }
                         let ready = exp.handoff_spawned
                             && exp.desktop_ready.as_ref().map(|f| f.load(Ordering::Acquire)).unwrap_or(true);
-                        let timed_out = exp.wait_started.is_some_and(|w| w.elapsed() >= Duration::from_millis(1200));
+                        let timed_out = exp.wait_started.is_some_and(|w| w.elapsed() >= Duration::from_millis(450));
                         if ready || timed_out {
                             exp.phase = ExpandPhase::SoftReturn;
                             exp.soft_return_start = Some(Instant::now());
@@ -4446,7 +4475,7 @@ fn run_picker_loop(
                         let sr_dur = if cfg.reduce_motion {
                             REDUCE_MOTION_DURATION_SECS
                         } else {
-                            SOFT_RETURN_DURATION_SECS
+                            0.10
                         };
                         let st = exp
                             .soft_return_start
@@ -4876,7 +4905,7 @@ fn run_picker_loop(
                     let sr_dur = if cfg.reduce_motion {
                         REDUCE_MOTION_DURATION_SECS
                     } else {
-                        SOFT_RETURN_DURATION_SECS
+                        0.10
                     };
                     let st = exp
                         .soft_return_start
