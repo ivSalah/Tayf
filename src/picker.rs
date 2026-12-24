@@ -1,4 +1,4 @@
-use crate::config::{AppConfig, CardEdges, PickerStyle, SourceMode};
+use crate::config::{AppConfig, BackdropMode, CardEdges, PickerStyle, SourceMode};
 use crate::daemon::open_or_focus_settings;
 use crate::shaders::get_shader_bytecodes;
 use crate::transition::{
@@ -11,10 +11,10 @@ use crate::wallhaven::{
 };
 use crate::win_util::{
     blur_wallpaper_for_backdrop, current_memory_mb, decode_image_bytes_wic, decode_image_file_wic,
-    enum_monitors, extract_vibrant_accent, get_wallpaper_for_monitor, init_dpi_and_com,
-    list_local_wallpapers, load_or_build_cached_thumb, monitor_at_cursor,
-    prepare_wallpaper_for_windows, to_wide_null, window_dpi_scale, ComGuard, MonitorRect,
-    RgbaImage, DEFAULT_ACCENT,
+    enum_monitors, extract_vibrant_accent, get_desktop_wallpaper_position,
+    get_wallpaper_for_monitor, init_dpi_and_com, list_local_wallpapers, load_or_build_cached_thumb,
+    monitor_at_cursor, prepare_wallpaper_for_windows, to_wide_null, window_dpi_scale, ComGuard,
+    DesktopWallpaperPosition, MonitorRect, RgbaImage, DEFAULT_ACCENT,
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -29,8 +29,9 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
 use windows::Win32::Graphics::Direct3D11::{
@@ -62,7 +63,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW,
     LoadCursorW, PeekMessageW, RegisterClassW, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
@@ -100,13 +101,15 @@ struct CardCB {
 
     pass_mode: f32,
     backdrop_dim: f32,
-    pad0: f32,
-    pad1: f32,
+    uv_offset: [f32; 2],
+
+    wp_pos_mode: f32,
+    pad_extra: [f32; 3],
 }
 
 // Compile-time verification that Rust CardCB matches HLSL cbuffer CardCB field-by-field.
 const _: () = {
-    assert!(std::mem::size_of::<CardCB>() == 96);
+    assert!(std::mem::size_of::<CardCB>() == 112);
     assert!(std::mem::offset_of!(CardCB, viewport_size) == 0);
     assert!(std::mem::offset_of!(CardCB, center_px) == 8);
     assert!(std::mem::offset_of!(CardCB, half_size_px) == 16);
@@ -122,8 +125,9 @@ const _: () = {
     assert!(std::mem::offset_of!(CardCB, border_color) == 64);
     assert!(std::mem::offset_of!(CardCB, pass_mode) == 80);
     assert!(std::mem::offset_of!(CardCB, backdrop_dim) == 84);
-    assert!(std::mem::offset_of!(CardCB, pad0) == 88);
-    assert!(std::mem::offset_of!(CardCB, pad1) == 92);
+    assert!(std::mem::offset_of!(CardCB, uv_offset) == 88);
+    assert!(std::mem::offset_of!(CardCB, wp_pos_mode) == 96);
+    assert!(std::mem::offset_of!(CardCB, pad_extra) == 100);
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -201,6 +205,7 @@ enum StateAction {
     OpenSettings,
     Retry,
     ClearSearch,
+    ClearFavorites,
     SwitchSource,
 }
 
@@ -662,9 +667,17 @@ fn run_picker_loop(
     all_monitors: &[MonitorRect],
 ) -> PickerExitAction {
     let mon_count = all_monitors.len();
-    let area = mon.work;
+    // Cover the FULL monitor bounds so Blurred/Wallpaper backdrops match Windows' wallpaper
+    // positioning pixel-for-pixel (and Expand morphs seamlessly to 100% monitor bounds).
+    // Chrome layout stays strictly inside `mon.work` so nothing collides with the taskbar.
+    let area = mon.bounds;
     let w = (area.right - area.left).max(320) as u32;
     let h = (area.bottom - area.top).max(240) as u32;
+    let work_left = (mon.work.left - mon.bounds.left) as f32;
+    let work_top = (mon.work.top - mon.bounds.top) as f32;
+    let work_w = (mon.work.right - mon.work.left).max(320) as f32;
+    let work_h = (mon.work.bottom - mon.work.top).max(240) as f32;
+    let wp_position = get_desktop_wallpaper_position();
     let max_mon_w = all_monitors
         .iter()
         .map(|m| m.width() as u32)
@@ -963,6 +976,7 @@ fn run_picker_loop(
             Ok(brush_accent_fill),
             Ok(brush_shadow),
             Ok(brush_hover_fill),
+            Ok(brush_star),
         ) = (
             d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: RGB_SURFACE.0, g: RGB_SURFACE.1, b: RGB_SURFACE.2, a: 0.88 }, None),
             d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: RGB_BORDER.0, g: RGB_BORDER.1, b: RGB_BORDER.2, a: 0.95 }, None),
@@ -972,6 +986,7 @@ fn run_picker_loop(
             d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: DEFAULT_ACCENT[0], g: DEFAULT_ACCENT[1], b: DEFAULT_ACCENT[2], a: 0.20 }, None),
             d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.45 }, None),
             d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.08 }, None),
+            d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.96, g: 0.79, b: 0.42, a: 0.98 }, None),
         ) else {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(hwnd);
@@ -984,7 +999,7 @@ fn run_picker_loop(
 
         let wf = w as f32;
         let hf = h as f32;
-        let layout = compute_picker_layout(wf, hf, dpi);
+        let layout = compute_picker_layout_in_work(work_left, work_top, work_w, work_h, dpi);
 
         let Ok(fmt_day): Result<IDWriteTextFormat, _> = dwrite.CreateTextFormat(
             PCWSTR(font_light.as_ptr()),
@@ -1148,8 +1163,8 @@ fn run_picker_loop(
         let mut active_gen = start_source_load(cfg, None, &source_gen, &src_tx);
         let mut load_state = LoadState::Loading;
 
-        let mut sharp_backdrop: Option<(ID3D11ShaderResourceView, u32, u32)> = None;
-        let mut blurred_backdrop: Option<(ID3D11ShaderResourceView, u32, u32)> = None;
+        let mut sharp_backdrop: Option<(ID3D11ShaderResourceView, u32, u32, u32, u32)> = None;
+        let mut blurred_backdrop: Option<(ID3D11ShaderResourceView, u32, u32, u32, u32)> = None;
 
         let mut all_items: Vec<PickerItem> = Vec::new();
         let mut filtered_indices: Vec<usize> = Vec::new();
@@ -1355,10 +1370,22 @@ fn run_picker_loop(
             if blurred_backdrop.is_none() {
                 if let Ok((sharp_img, blurred_img)) = backdrop_rx.try_recv() {
                     if let Some(srv) = create_texture_srv(&dev, &sharp_img) {
-                        sharp_backdrop = Some((srv, sharp_img.width, sharp_img.height));
+                        sharp_backdrop = Some((
+                            srv,
+                            sharp_img.width,
+                            sharp_img.height,
+                            sharp_img.orig_width,
+                            sharp_img.orig_height,
+                        ));
                     }
                     if let Some(srv) = create_texture_srv(&dev, &blurred_img) {
-                        blurred_backdrop = Some((srv, blurred_img.width, blurred_img.height));
+                        blurred_backdrop = Some((
+                            srv,
+                            blurred_img.width,
+                            blurred_img.height,
+                            blurred_img.orig_width,
+                            blurred_img.orig_height,
+                        ));
                     }
                 }
             }
@@ -1691,6 +1718,10 @@ fn run_picker_loop(
                                         search_query.clear();
                                         rebuild_filter(&all_items, cfg, favorites_only, "", &mut filtered_indices);
                                     }
+                                    StateAction::ClearFavorites => {
+                                        favorites_only = false;
+                                        rebuild_filter(&all_items, cfg, false, &search_query, &mut filtered_indices);
+                                    }
                                     StateAction::SwitchSource => {
                                         let next = match cfg.source_mode {
                                             SourceMode::Local => SourceMode::Wallhaven,
@@ -2002,13 +2033,10 @@ fn run_picker_loop(
                                 }
                             }
                             0x42 => {
-                                cfg.background_blur = !cfg.background_blur;
+                                cfg.backdrop_mode = cfg.backdrop_mode.next();
+                                cfg.background_blur = cfg.backdrop_mode == BackdropMode::Blurred;
                                 cfg.save_diff(baseline_cfg);
-                                toast_text = if cfg.background_blur {
-                                    "Background blur · On".into()
-                                } else {
-                                    "Background blur · Off".into()
-                                };
+                                toast_text = format!("Backdrop · {}", cfg.backdrop_mode.name());
                                 toast_until = Instant::now() + Duration::from_millis(1200);
                             }
                             0x43 => {
@@ -2021,6 +2049,10 @@ fn run_picker_loop(
                                     &mut last_predecoded_path,
                                 );
                             }
+                            0x46 if (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 => {
+                                is_searching = true;
+                                ignore_next_char = true;
+                            }
                             0xBF => {
                                 is_searching = true;
                                 // Swallow the paired WM_CHAR ('/' on English or 'ظ' on Arabic) from this keystroke.
@@ -2030,10 +2062,24 @@ fn run_picker_loop(
                         },
                         _ => {}
                     },
-                    PickerEvent::Char(ch) if is_searching && !ch.is_control() => {
+                    PickerEvent::Char(ch) if !ch.is_control() => {
                         if ignore_next_char {
                             ignore_next_char = false;
                             continue;
+                        }
+                        // Direct type-to-search:
+                        // - If already searching, accept every character (English, Arabic, digits, spaces).
+                        // - If not searching yet, any non-shortcut character (including ALL Arabic letters!)
+                        //   immediately enters search mode and filters live without requiring a click or '/'.
+                        let reserved_single = matches!(
+                            ch.to_ascii_lowercase(),
+                            ' ' | 'a' | 'd' | 's' | 't' | 'w' | 'o' | 'm' | 'v' | 'q' | 'r' | 'b' | 'c' | 'z' | '1' | '2' | '/'
+                        );
+                        if !is_searching {
+                            if reserved_single {
+                                continue;
+                            }
+                            is_searching = true;
                         }
                         search_query.push(ch);
                         if cfg.source_mode == SourceMode::Local {
@@ -2199,81 +2245,131 @@ fn run_picker_loop(
             ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
 
             // Backdrop Pass:
-            // - Blur ON: cached pre-blurred wallpaper dimmed subtly (#0B0C0F veil).
-            // - Blur OFF: sharp, undimmed current wallpaper (no dim veil).
-            if cfg.background_blur {
-                if let Some((ref blur_srv, bw, bh)) = blurred_backdrop {
-                    let uv_sc = uv_scale_uniform_to_fill(w, h, bw, bh);
+            // - Transparent (default): very subtle dim over live open apps.
+            // - Blurred: full-monitor cached blurred wallpaper matching Windows' exact wallpaper position.
+            // - Wallpaper: full-monitor sharp undimmed wallpaper matching Windows' exact wallpaper position.
+            match cfg.backdrop_mode {
+                BackdropMode::Transparent => {
                     let bg_cb = CardCB {
                         viewport_size: [wf, hf],
-                        center_px: [cx, cy],
-                        half_size_px: [wf * 0.5, hf * 0.5],
-                        uv_scale: uv_sc,
-                        rotation_rad: 0.0,
-                        skew_x: 0.0,
-                        tilt_y: 0.0,
-                        corner_rad_px: 0.0,
-                        opacity: open_ease,
-                        border_px: 0.0,
-                        depth_dim: 1.0,
-                        shadow_strength: 0.0,
-                        border_color: [0.0; 4],
-                        pass_mode: 2.0,
-                        backdrop_dim: 0.46,
-                        pad0: 0.0,
-                        pad1: 0.0,
-                    };
-                    ctx.UpdateSubresource(&cb, 0, None, &bg_cb as *const _ as *const _, 0, 0);
-                    ctx.PSSetShaderResources(0, Some(&[Some(blur_srv.clone())]));
-                    ctx.Draw(4, 0);
-                } else {
-                    let bg_cb = CardCB {
-                        viewport_size: [wf, hf],
-                        center_px: [cx, cy],
+                        center_px: [wf * 0.5, hf * 0.5],
                         half_size_px: [wf * 0.5, hf * 0.5],
                         uv_scale: [1.0, 1.0],
                         rotation_rad: 0.0,
                         skew_x: 0.0,
                         tilt_y: 0.0,
                         corner_rad_px: 0.0,
-                        opacity: 0.46 * open_ease,
+                        opacity: 0.28 * open_ease,
                         border_px: 0.0,
                         depth_dim: 1.0,
                         shadow_strength: 0.0,
                         border_color: [0.0; 4],
                         pass_mode: 1.0,
                         backdrop_dim: 0.0,
-                        pad0: 0.0,
-                        pad1: 0.0,
+                        uv_offset: [0.0, 0.0],
+                        wp_pos_mode: 0.0,
+                        pad_extra: [0.0; 3],
                     };
                     ctx.UpdateSubresource(&cb, 0, None, &bg_cb as *const _ as *const _, 0, 0);
                     ctx.PSSetShaderResources(0, Some(&[Some(dummy_srv.clone())]));
                     ctx.Draw(4, 0);
                 }
-            } else if let Some((ref sharp_srv, sw, sh)) = sharp_backdrop {
-                let uv_sc = uv_scale_uniform_to_fill(w, h, sw, sh);
-                let bg_cb = CardCB {
-                    viewport_size: [wf, hf],
-                    center_px: [cx, cy],
-                    half_size_px: [wf * 0.5, hf * 0.5],
-                    uv_scale: uv_sc,
-                    rotation_rad: 0.0,
-                    skew_x: 0.0,
-                    tilt_y: 0.0,
-                    corner_rad_px: 0.0,
-                    opacity: open_ease,
-                    border_px: 0.0,
-                    depth_dim: 1.0,
-                    shadow_strength: 0.0,
-                    border_color: [0.0; 4],
-                    pass_mode: 2.0,
-                    backdrop_dim: 0.0,
-                    pad0: 0.0,
-                    pad1: 0.0,
-                };
-                ctx.UpdateSubresource(&cb, 0, None, &bg_cb as *const _ as *const _, 0, 0);
-                ctx.PSSetShaderResources(0, Some(&[Some(sharp_srv.clone())]));
-                ctx.Draw(4, 0);
+                BackdropMode::Blurred => {
+                    if let Some((ref blur_srv, bw, bh, ow, oh)) = blurred_backdrop {
+                        let (uv_sc, uv_off, pos_mode) = backdrop_uv_for_windows_position(
+                            wp_position,
+                            mon,
+                            all_monitors,
+                            bw,
+                            bh,
+                            ow,
+                            oh,
+                        );
+                        let bg_cb = CardCB {
+                            viewport_size: [wf, hf],
+                            center_px: [wf * 0.5, hf * 0.5],
+                            half_size_px: [wf * 0.5, hf * 0.5],
+                            uv_scale: uv_sc,
+                            rotation_rad: 0.0,
+                            skew_x: 0.0,
+                            tilt_y: 0.0,
+                            corner_rad_px: 0.0,
+                            opacity: open_ease,
+                            border_px: 0.0,
+                            depth_dim: 1.0,
+                            shadow_strength: 0.0,
+                            border_color: [0.0; 4],
+                            pass_mode: 2.0,
+                            backdrop_dim: 0.38,
+                            uv_offset: uv_off,
+                            wp_pos_mode: pos_mode,
+                            pad_extra: [0.0; 3],
+                        };
+                        ctx.UpdateSubresource(&cb, 0, None, &bg_cb as *const _ as *const _, 0, 0);
+                        ctx.PSSetShaderResources(0, Some(&[Some(blur_srv.clone())]));
+                        ctx.Draw(4, 0);
+                    } else {
+                        let bg_cb = CardCB {
+                            viewport_size: [wf, hf],
+                            center_px: [wf * 0.5, hf * 0.5],
+                            half_size_px: [wf * 0.5, hf * 0.5],
+                            uv_scale: [1.0, 1.0],
+                            rotation_rad: 0.0,
+                            skew_x: 0.0,
+                            tilt_y: 0.0,
+                            corner_rad_px: 0.0,
+                            opacity: 0.38 * open_ease,
+                            border_px: 0.0,
+                            depth_dim: 1.0,
+                            shadow_strength: 0.0,
+                            border_color: [0.0; 4],
+                            pass_mode: 1.0,
+                            backdrop_dim: 0.0,
+                            uv_offset: [0.0, 0.0],
+                            wp_pos_mode: 0.0,
+                            pad_extra: [0.0; 3],
+                        };
+                        ctx.UpdateSubresource(&cb, 0, None, &bg_cb as *const _ as *const _, 0, 0);
+                        ctx.PSSetShaderResources(0, Some(&[Some(dummy_srv.clone())]));
+                        ctx.Draw(4, 0);
+                    }
+                }
+                BackdropMode::Wallpaper => {
+                    if let Some((ref sharp_srv, sw, sh, ow, oh)) = sharp_backdrop {
+                        let (uv_sc, uv_off, pos_mode) = backdrop_uv_for_windows_position(
+                            wp_position,
+                            mon,
+                            all_monitors,
+                            sw,
+                            sh,
+                            ow,
+                            oh,
+                        );
+                        let bg_cb = CardCB {
+                            viewport_size: [wf, hf],
+                            center_px: [wf * 0.5, hf * 0.5],
+                            half_size_px: [wf * 0.5, hf * 0.5],
+                            uv_scale: uv_sc,
+                            rotation_rad: 0.0,
+                            skew_x: 0.0,
+                            tilt_y: 0.0,
+                            corner_rad_px: 0.0,
+                            opacity: open_ease,
+                            border_px: 0.0,
+                            depth_dim: 1.0,
+                            shadow_strength: 0.0,
+                            border_color: [0.0; 4],
+                            pass_mode: 2.0,
+                            backdrop_dim: 0.0,
+                            uv_offset: uv_off,
+                            wp_pos_mode: pos_mode,
+                            pad_extra: [0.0; 3],
+                        };
+                        ctx.UpdateSubresource(&cb, 0, None, &bg_cb as *const _ as *const _, 0, 0);
+                        ctx.PSSetShaderResources(0, Some(&[Some(sharp_srv.clone())]));
+                        ctx.Draw(4, 0);
+                    }
+                }
             }
 
             // Card Pass: center-cropped (UniformToFill, never stretched).
@@ -2329,8 +2425,9 @@ fn run_picker_loop(
                     border_color: border_col,
                     pass_mode: 0.0,
                     backdrop_dim: 0.0,
-                    pad0: 0.0,
-                    pad1: 0.0,
+                    uv_offset: [0.0, 0.0],
+                    wp_pos_mode: 0.0,
+                    pad_extra: [0.0; 3],
                 };
                 ctx.UpdateSubresource(&cb, 0, None, &card_cb as *const _ as *const _, 0, 0);
                 ctx.PSSetShaderResources(0, Some(&[Some(tex_srv)]));
@@ -2341,8 +2438,9 @@ fn run_picker_loop(
             ctx.Flush();
 
             // Direct2D / DirectWrite crisp chrome pass (exact palette, DPI scaled, soft text shadows)
-            let surface_alpha = if cfg.background_blur { 0.84 } else { 0.89 };
-            let shadow_strength = if cfg.background_blur { 0.42 } else { 0.62 };
+            let is_dimmed_backdrop = cfg.backdrop_mode == BackdropMode::Blurred;
+            let surface_alpha = if is_dimmed_backdrop { 0.84 } else { 0.90 };
+            let shadow_strength = if is_dimmed_backdrop { 0.42 } else { 0.64 };
             brush_surface.SetColor(&D2D1_COLOR_F { r: RGB_SURFACE.0, g: RGB_SURFACE.1, b: RGB_SURFACE.2, a: surface_alpha * open_ease });
             brush_border.SetColor(&D2D1_COLOR_F { r: RGB_BORDER.0, g: RGB_BORDER.1, b: RGB_BORDER.2, a: 0.94 * open_ease });
             brush_text.SetColor(&D2D1_COLOR_F { r: RGB_TEXT.0, g: RGB_TEXT.1, b: RGB_TEXT.2, a: 0.98 * open_ease });
@@ -2352,6 +2450,61 @@ fn run_picker_loop(
             brush_hover_fill.SetColor(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.08 * open_ease });
 
             d2d_rt.BeginDraw();
+
+            // 0. Clear favorite star marker badge on every visible favorited card (subtle top-right pill).
+            let star_u16: Vec<u16> = "★".encode_utf16().collect();
+            for ds in &drawn_slots {
+                let it = &all_items[ds.item_idx];
+                if it.is_online || ds.pose.opacity < 0.22 {
+                    continue;
+                }
+                if !cfg.is_favorite(&it.full_path.to_string_lossy()) {
+                    continue;
+                }
+                let p = ds.pose;
+                let fs = p.scale * (0.95 + 0.05 * open_ease);
+                let hw = p.w * fs * 0.5;
+                let hh = p.h * fs * 0.5;
+                let badge_r = (12.0 * ui_s * fs.clamp(0.70, 1.0)).max(8.0);
+                let pad_in = 10.0 * ui_s * fs.clamp(0.75, 1.0);
+                let bx = p.x + hw - pad_in - badge_r - hh * p.skew_x * 0.72;
+                let by = p.y - hh + pad_in + badge_r;
+                let a = (p.opacity * open_ease).clamp(0.0, 1.0);
+                brush_shadow.SetColor(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.42 * a });
+                d2d_rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: bx, y: by + 1.5 * ui_s },
+                        radiusX: badge_r + 1.0 * ui_s,
+                        radiusY: badge_r + 1.0 * ui_s,
+                    },
+                    &brush_shadow,
+                );
+                brush_surface.SetColor(&D2D1_COLOR_F { r: RGB_SURFACE.0, g: RGB_SURFACE.1, b: RGB_SURFACE.2, a: 0.86 * a });
+                d2d_rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: bx, y: by },
+                        radiusX: badge_r,
+                        radiusY: badge_r,
+                    },
+                    &brush_surface,
+                );
+                brush_star.SetColor(&D2D1_COLOR_F { r: 0.96, g: 0.79, b: 0.42, a: 0.98 * a });
+                let sr = D2D_RECT_F {
+                    left: bx - badge_r,
+                    top: by - badge_r - 0.5 * ui_s,
+                    right: bx + badge_r,
+                    bottom: by + badge_r,
+                };
+                d2d_rt.DrawText(
+                    &star_u16,
+                    &fmt_hint_key,
+                    &sr,
+                    &brush_star,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+            brush_surface.SetColor(&D2D1_COLOR_F { r: RGB_SURFACE.0, g: RGB_SURFACE.1, b: RGB_SURFACE.2, a: surface_alpha * open_ease });
 
             // 1. Centered top clock header: large spaced day name, date, time with soft shadow.
             let day_w: Vec<u16> = clock_header.0.encode_utf16().collect();
@@ -2471,48 +2624,55 @@ fn run_picker_loop(
                 DWRITE_MEASURING_MODE_NATURAL,
             );
 
-            // 4. Unified calm Loading / Empty / Error state card when count == 0.
+            // 4. Unified friendly Loading / Empty / Error state card when count == 0.
             state_btn_hit = None;
             if count == 0 {
                 let (st_title, st_sub, st_btn_label, st_action): (&str, String, &str, StateAction) = match &load_state {
                     LoadState::Loading => (
-                        "Loading wallpapers",
+                        "Loading your wallpapers",
                         match cfg.source_mode {
-                            SourceMode::Local => "Scanning your wallpaper folder...".into(),
-                            SourceMode::Wallhaven => format!("Fetching Wallhaven ({})...", cfg.wallhaven_sorting),
+                            SourceMode::Local => "Scanning your local wallpaper folder...".into(),
+                            SourceMode::Wallhaven => format!("Connecting to Wallhaven ({})...", cfg.wallhaven_sorting),
                         },
                         match cfg.source_mode {
-                            SourceMode::Local => "Switch to Wallhaven",
-                            SourceMode::Wallhaven => "Switch to Local",
+                            SourceMode::Local => "Browse Wallhaven",
+                            SourceMode::Wallhaven => "Back to Local",
                         },
                         StateAction::SwitchSource,
                     ),
                     LoadState::Error { message, missing_folder } => (
-                        "Could not load wallpapers",
+                        if *missing_folder { "Wallpaper folder not found" } else { "Couldn't load wallpapers" },
                         message.clone(),
-                        if *missing_folder { "Open Settings" } else { "Retry" },
+                        if *missing_folder { "Open Settings" } else { "Try Again" },
                         if *missing_folder { StateAction::OpenSettings } else { StateAction::Retry },
                     ),
                     LoadState::Empty | LoadState::Ready => {
                         if !search_query.is_empty() {
                             (
                                 "No matching wallpapers",
-                                format!("No wallpapers matched \"{}\".", search_query),
+                                format!("Nothing matched \"{}\". Try another name or clear search.", search_query),
                                 "Clear Search",
                                 StateAction::ClearSearch,
                             )
+                        } else if favorites_only {
+                            (
+                                "No favorites yet",
+                                "Press V on any wallpaper to save it to your favorites.".into(),
+                                "Show All Wallpapers",
+                                StateAction::ClearFavorites,
+                            )
                         } else if cfg.source_mode == SourceMode::Local {
                             (
-                                "No wallpapers found",
-                                "Choose a folder containing images in Settings.".into(),
+                                "This folder has no images yet",
+                                "Pick a folder with JPG, PNG, or WebP images in Settings.".into(),
                                 "Open Settings",
                                 StateAction::OpenSettings,
                             )
                         } else {
                             (
-                                "No results",
-                                "Wallhaven returned no wallpapers for the current filters.".into(),
-                                "Retry",
+                                "No Wallhaven results",
+                                "No wallpapers matched the current Wallhaven filters.".into(),
+                                "Try Again",
                                 StateAction::Retry,
                             )
                         }
@@ -2520,7 +2680,7 @@ fn run_picker_loop(
                 };
 
                 let card_w = (440.0 * ui_s).min(wf - 48.0 * ui_s);
-                let card_h = (184.0 * ui_s).min(stage_avail_h * 0.90);
+                let card_h = (186.0 * ui_s).min(stage_avail_h * 0.90);
                 let card_r = D2D_RECT_F {
                     left: cx - card_w * 0.5,
                     top: cy - card_h * 0.5,
@@ -2563,7 +2723,7 @@ fn run_picker_loop(
                     );
                 }
 
-                let btn_w = 176.0 * ui_s;
+                let btn_w = 188.0 * ui_s;
                 let btn_h = (44.0 * ui_s).min(card_h * 0.30);
                 let btn_r = D2D_RECT_F {
                     left: cx - btn_w * 0.5,
@@ -2573,6 +2733,9 @@ fn run_picker_loop(
                 };
                 let btn_rr = D2D1_ROUNDED_RECT { rect: btn_r, radiusX: ctrl_rad, radiusY: ctrl_rad };
                 d2d_rt.FillRoundedRectangle(&btn_rr, &brush_accent_fill);
+                if rect_contains(btn_r, mouse_x, mouse_y) {
+                    d2d_rt.FillRoundedRectangle(&btn_rr, &brush_hover_fill);
+                }
                 d2d_rt.DrawRoundedRectangle(&btn_rr, &brush_accent, 1.1 * ui_s, None);
                 let b_u16: Vec<u16> = st_btn_label.encode_utf16().collect();
                 d2d_rt.DrawText(&b_u16, &fmt_body, &btn_r, &brush_text, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
@@ -2770,6 +2933,7 @@ fn run_picker_loop(
         drop(brush_accent_fill);
         drop(brush_shadow);
         drop(brush_hover_fill);
+        drop(brush_star);
         drop(fmt_day);
         drop(fmt_date);
         drop(fmt_time);
@@ -3122,15 +3286,16 @@ pub fn bench_picker_open_states() -> Result<PickerOpenBench, String> {
                 skew_x: 0.0,
                 tilt_y: 0.0,
                 corner_rad_px: 0.0,
-                opacity: 0.58,
+                opacity: 0.28,
                 border_px: 0.0,
                 depth_dim: 1.0,
                 shadow_strength: 0.0,
                 border_color: [0.0; 4],
                 pass_mode: 1.0,
                 backdrop_dim: 0.0,
-                pad0: 0.0,
-                pad1: 0.0,
+                uv_offset: [0.0, 0.0],
+                wp_pos_mode: 0.0,
+                pad_extra: [0.0; 3],
             };
             ctx.UpdateSubresource(&cb, 0, None, &bg_cb as *const _ as *const _, 0, 0);
             ctx.PSSetShaderResources(0, Some(&[Some(dummy_srv.clone())]));
@@ -3154,8 +3319,9 @@ pub fn bench_picker_open_states() -> Result<PickerOpenBench, String> {
                     border_color: DEFAULT_ACCENT,
                     pass_mode: 0.0,
                     backdrop_dim: 0.0,
-                    pad0: 0.0,
-                    pad1: 0.0,
+                    uv_offset: [0.0, 0.0],
+                    wp_pos_mode: 0.0,
+                    pad_extra: [0.0; 3],
                 };
                 ctx.UpdateSubresource(&cb, 0, None, &c as *const _ as *const _, 0, 0);
                 ctx.PSSetShaderResources(0, Some(&[Some(dummy_srv.clone())]));
@@ -3309,16 +3475,70 @@ struct PickerLayout {
     stage_avail_h: f32,
 }
 
-/// Computes strictly non-overlapping responsive layout rects for any resolution and DPI.
+/// Maps Windows' active `IDesktopWallpaper::GetPosition()` mode to exact HLSL `(uv_scale, uv_offset, wp_pos_mode)`
+/// so full-monitor `Blurred` and `Wallpaper` backdrops match Explorer's wallpaper pixel-for-pixel.
+fn backdrop_uv_for_windows_position(
+    pos: DesktopWallpaperPosition,
+    mon: MonitorRect,
+    all_monitors: &[MonitorRect],
+    img_w: u32,
+    img_h: u32,
+    orig_w: u32,
+    orig_h: u32,
+) -> ([f32; 2], [f32; 2], f32) {
+    let mw = mon.width().max(1) as f32;
+    let mh = mon.height().max(1) as f32;
+    let iw = img_w.max(1) as f32;
+    let ih = img_h.max(1) as f32;
+    let ow = orig_w.max(img_w).max(1) as f32;
+    let oh = orig_h.max(img_h).max(1) as f32;
+    let sa = mw / mh;
+    let ia = iw / ih;
+
+    match pos {
+        DesktopWallpaperPosition::Fill => (uv_scale_uniform_to_fill(mon.width() as u32, mon.height() as u32, img_w, img_h), [0.0, 0.0], 0.0),
+        DesktopWallpaperPosition::Stretch => ([1.0, 1.0], [0.0, 0.0], 0.0),
+        DesktopWallpaperPosition::Fit => {
+            let uv = if ia > sa { [1.0, ia / sa] } else { [sa / ia, 1.0] };
+            (uv, [0.0, 0.0], 1.0)
+        }
+        DesktopWallpaperPosition::Center => ([mw / ow, mh / oh], [0.0, 0.0], 1.0),
+        DesktopWallpaperPosition::Tile => ([mw / ow, mh / oh], [0.0, 0.0], 2.0),
+        DesktopWallpaperPosition::Span => {
+            let min_x = all_monitors.iter().map(|m| m.bounds.left).min().unwrap_or(mon.bounds.left);
+            let min_y = all_monitors.iter().map(|m| m.bounds.top).min().unwrap_or(mon.bounds.top);
+            let max_x = all_monitors.iter().map(|m| m.bounds.right).max().unwrap_or(mon.bounds.right);
+            let max_y = all_monitors.iter().map(|m| m.bounds.bottom).max().unwrap_or(mon.bounds.bottom);
+            let vw = (max_x - min_x).max(1) as f32;
+            let vh = (max_y - min_y).max(1) as f32;
+            let fill = uv_scale_uniform_to_fill(vw as u32, vh as u32, img_w, img_h);
+            let mon_cx_frac = ((mon.bounds.left - min_x) as f32 + mw * 0.5) / vw - 0.5;
+            let mon_cy_frac = ((mon.bounds.top - min_y) as f32 + mh * 0.5) / vh - 0.5;
+            ([fill[0] * (mw / vw), fill[1] * (mh / vh)], [mon_cx_frac * fill[0], mon_cy_frac * fill[1]], 0.0)
+        }
+    }
+}
+
+/// Computes strictly non-overlapping responsive layout rects inside a monitor's safe work area.
 fn compute_picker_layout(wf: f32, hf: f32, dpi: f32) -> PickerLayout {
+    compute_picker_layout_in_work(0.0, 0.0, wf, hf, dpi)
+}
+
+fn compute_picker_layout_in_work(
+    ox: f32,
+    oy: f32,
+    wf: f32,
+    hf: f32,
+    dpi: f32,
+) -> PickerLayout {
     let dpi = dpi.max(0.75);
     let v_fit = (hf / (820.0 * dpi)).clamp(0.45, 1.0);
     let h_fit = (wf / (1120.0 * dpi)).clamp(0.55, 1.0);
     let s = dpi * v_fit;
     let hs = dpi * h_fit.min(v_fit);
 
-    let cx = wf * 0.5;
-    let header_top = (hf * 0.042).clamp(12.0 * s, 60.0 * dpi);
+    let cx = ox + wf * 0.5;
+    let header_top = oy + (hf * 0.042).clamp(12.0 * s, 60.0 * dpi);
 
     // Top-right clickable Local / Wallhaven segmented toggle
     let seg_h = (36.0 * hs).clamp(26.0, 44.0 * dpi);
@@ -3326,8 +3546,8 @@ fn compute_picker_layout(wf: f32, hf: f32, dpi: f32) -> PickerLayout {
     let seg_wh_w = (104.0 * hs).clamp(74.0, 146.0 * dpi);
     let seg_pad = (3.0 * hs).max(2.0);
     let seg_total_w = seg_local_w + seg_wh_w + seg_pad * 2.0;
-    let seg_right = wf - (24.0 * hs).max(12.0);
-    let seg_top = (header_top * 0.72).clamp(12.0 * hs, 28.0 * dpi);
+    let seg_right = ox + wf - (24.0 * hs).max(12.0);
+    let seg_top = oy + ((header_top - oy) * 0.72).clamp(12.0 * hs, 28.0 * dpi);
     let seg_outer = D2D_RECT_F {
         left: seg_right - seg_total_w,
         top: seg_top,
@@ -3388,7 +3608,7 @@ fn compute_picker_layout(wf: f32, hf: f32, dpi: f32) -> PickerLayout {
         bottom: search_top + search_h,
     };
 
-    // Larger, calm bottom keycap hint bar + metadata line above it
+    // Larger, calm bottom keycap hint bar + metadata line above it (strictly above taskbar!)
     let hint_lbl_px = (13.0 * s).clamp(10.5, 22.0);
     let hint_key_px = (12.0 * s).clamp(10.0, 20.0);
     let meta_px = (13.5 * s).clamp(11.0, 24.0);
@@ -3398,17 +3618,17 @@ fn compute_picker_layout(wf: f32, hf: f32, dpi: f32) -> PickerLayout {
     let bottom_pad = (16.0 * s).clamp(8.0, 26.0 * dpi);
     let hint_cap_h = (26.0 * s).clamp(20.0, 36.0 * dpi);
     let bottom_hints_rect = D2D_RECT_F {
-        left: 16.0 * s,
-        top: hf - bottom_pad - hint_cap_h,
-        right: wf - 16.0 * s,
-        bottom: hf - bottom_pad,
+        left: ox + 16.0 * s,
+        top: oy + hf - bottom_pad - hint_cap_h,
+        right: ox + wf - 16.0 * s,
+        bottom: oy + hf - bottom_pad,
     };
     let meta_gap = (10.0 * s).max(6.0);
     let meta_h = (24.0 * s).clamp(18.0, 34.0 * dpi);
     let bottom_meta_rect = D2D_RECT_F {
-        left: 48.0 * s,
+        left: ox + 48.0 * s,
         top: bottom_hints_rect.top - meta_gap - meta_h,
-        right: wf - 48.0 * s,
+        right: ox + wf - 48.0 * s,
         bottom: bottom_hints_rect.top - meta_gap,
     };
 
@@ -3868,8 +4088,9 @@ pub fn self_test_directcomposition() -> Result<[u8; 4], String> {
             border_color: [1.0, 1.0, 1.0, 1.0],
             pass_mode: 0.0,
             backdrop_dim: 0.0,
-            pad0: 0.0,
-            pad1: 0.0,
+            uv_offset: [0.0, 0.0],
+            wp_pos_mode: 0.0,
+            pad_extra: [0.0; 3],
         };
         ctx.UpdateSubresource(&cb, 0, None, &card_cb as *const _ as *const _, 0, 0);
         ctx.PSSetShaderResources(0, Some(&[Some(test_srv.clone())]));

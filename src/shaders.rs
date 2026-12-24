@@ -343,10 +343,12 @@ cbuffer CardCB : register(b0)
 
     float4 BorderColor;
 
-    float PassMode;     // 0=Card, 1=DimBackdrop, 2=BlurredWallpaperBackdrop
-    float BackdropDim;  // Dim veil strength over blurred wallpaper
-    float Pad0;
-    float Pad1;
+    float PassMode;     // 0=Card, 1=DimBackdrop, 2=WallpaperBackdrop
+    float BackdropDim;  // Dim veil strength over wallpaper backdrop
+    float2 UvOffset;    // Card internal parallax shift or Span monitor UV offset
+
+    float WpPosMode;    // 0=Fill/Stretch/Span (clamp), 1=Fit/Center (letterbox), 2=Tile (repeat)
+    float3 PadExtra;
 };
 
 struct VSOut
@@ -394,29 +396,47 @@ float4 PSMain(VSOut inp) : SV_Target
 {
     float2 screenPx = inp.pos.xy;
 
-    // Pass 1: Quiet dimmed desktop (#0B0C0F) with gentle vignette
+    // Pass 1: Quiet dimmed transparent overlay (#0B0C0F) over live apps with gentle vignette
     if (PassMode > 0.5 && PassMode < 1.5)
     {
         float2 nuv = screenPx / ViewportSize - 0.5;
-        float vig = 1.0 + dot(nuv, nuv) * 0.35;
+        float vig = 1.0 + dot(nuv, nuv) * 0.28;
         float a = saturate(Opacity * vig);
         float3 col = float3(0.043, 0.047, 0.059);
         if (a <= 0.001) discard;
         return float4(col * a, a);
     }
 
-    // Pass 2: Cached wallpaper backdrop — blurred+dimmed when BackdropDim > 0, or sharp & undimmed when BackdropDim == 0
+    // Pass 2: Full-monitor wallpaper backdrop matching Windows' IDesktopWallpaper::GetPosition()
     if (PassMode >= 1.5)
     {
         float2 rawUv = screenPx / ViewportSize;
-        float2 texUv = (rawUv - 0.5) * UvScale + 0.5;
-        float3 texCol = cardTex.Sample(linSampler, saturate(texUv)).rgb;
+        float2 texUv = (rawUv - 0.5) * UvScale + 0.5 + UvOffset;
+        float3 baseBg = float3(0.043, 0.047, 0.059);
+        float3 texCol = baseBg;
+
+        if (WpPosMode > 1.5) // Tile
+        {
+            float2 tiledUv = frac(rawUv * UvScale + UvOffset);
+            texCol = cardTex.Sample(linSampler, tiledUv).rgb;
+        }
+        else if (WpPosMode > 0.5) // Fit / Center (letterboxed outside [0,1])
+        {
+            if (texUv.x >= 0.0 && texUv.x <= 1.0 && texUv.y >= 0.0 && texUv.y <= 1.0)
+            {
+                texCol = cardTex.Sample(linSampler, texUv).rgb;
+            }
+        }
+        else // Fill / Stretch / Span
+        {
+            texCol = cardTex.Sample(linSampler, saturate(texUv)).rgb;
+        }
+
         float3 col = texCol;
         if (BackdropDim > 0.001)
         {
             float2 nuv = rawUv - 0.5;
-            float vig = saturate(BackdropDim + dot(nuv, nuv) * 0.40);
-            float3 baseBg = float3(0.043, 0.047, 0.059);
+            float vig = saturate(BackdropDim + dot(nuv, nuv) * 0.32);
             col = lerp(texCol, baseBg, vig);
         }
         float a = saturate(Opacity);
@@ -424,7 +444,7 @@ float4 PSMain(VSOut inp) : SV_Target
         return float4(col * a, a);
     }
 
-    // Pass 0: Floating Wallpaper Card (UniformToFill center-crop, rounded corners, subtle border, no glow)
+    // Pass 0: Floating Wallpaper Card (UniformToFill center-crop + parallax, rounded corners, subtle border)
     float2 lp = inp.localPx;
     float cr = min(CornerRadPx, min(HalfSizePx.x, HalfSizePx.y));
     float d = sdRoundBox(lp, HalfSizePx, cr);
@@ -437,7 +457,7 @@ float4 PSMain(VSOut inp) : SV_Target
         : 0.0;
 
     float2 rawUv = (lp / (HalfSizePx * 2.0)) + 0.5;
-    float2 texUv = (rawUv - 0.5) * UvScale + 0.5;
+    float2 texUv = (rawUv - 0.5) * UvScale + 0.5 + UvOffset;
     float3 texCol = cardTex.Sample(linSampler, saturate(texUv)).rgb * DepthDim;
 
     float3 col = lerp(texCol, BorderColor.rgb, saturate(borderMask * BorderColor.a));

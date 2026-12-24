@@ -1,5 +1,5 @@
 use crate::brand_icon::generate_brand_icon_rgba;
-use crate::config::{AppConfig, CardEdges, OriginKind, PickerStyle, TransitionKind};
+use crate::config::{AppConfig, BackdropMode, CardEdges, OriginKind, PickerStyle, TransitionKind};
 use crate::daemon::spawn_self;
 use crate::wallhaven::search_wallhaven;
 use crate::win_util::{enum_monitors, is_startup_enabled, set_startup_enabled};
@@ -710,15 +710,22 @@ impl SettingsApp {
                 }
             });
             ui.add_space(6.0);
-            if ui
-                .checkbox(
-                    &mut self.cfg.background_blur,
-                    "Background blur (press B in picker to toggle)",
-                )
-                .changed()
-            {
-                dirty = true;
-            }
+            Self::card_label(ui, "Backdrop");
+            ui.horizontal(|ui| {
+                for &bm in BackdropMode::ALL {
+                    if Self::choice_chip(ui, self.cfg.backdrop_mode == bm, bm.name()).clicked() {
+                        self.cfg.backdrop_mode = bm;
+                        self.cfg.background_blur = bm == BackdropMode::Blurred;
+                        dirty = true;
+                    }
+                }
+            });
+            ui.label(
+                egui::RichText::new("Press B inside the picker to cycle Transparent, Blurred, or Wallpaper.")
+                    .size(12.0)
+                    .color(COL_MUTED),
+            );
+            ui.add_space(4.0);
             if ui
                 .checkbox(
                     &mut self.cfg.dynamic_accent,

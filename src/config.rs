@@ -203,6 +203,45 @@ impl CardEdges {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum BackdropMode {
+    Transparent,
+    Blurred,
+    Wallpaper,
+}
+
+impl<'de> Deserialize<'de> for BackdropMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let val = serde_json::Value::deserialize(deserializer)?;
+        Ok(match val.as_str() {
+            Some("Transparent") => Self::Transparent,
+            Some("Blurred") => Self::Blurred,
+            Some("Wallpaper") => Self::Wallpaper,
+            _ => Self::Transparent,
+        })
+    }
+}
+
+impl BackdropMode {
+    pub const ALL: &'static [BackdropMode] = &[Self::Transparent, Self::Blurred, Self::Wallpaper];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Transparent => "Transparent",
+            Self::Blurred => "Blurred",
+            Self::Wallpaper => "Wallpaper",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|&b| b == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum SourceMode {
     Local,
     Wallhaven,
@@ -247,6 +286,7 @@ pub struct AppConfig {
     // Picker
     pub picker_style: PickerStyle,
     pub card_edges: CardEdges,
+    pub backdrop_mode: BackdropMode,
     pub background_blur: bool,
     pub dynamic_accent: bool,
     pub dim_opacity: f32,
@@ -296,9 +336,10 @@ impl Default for AppConfig {
             target_monitor: -1,
             picker_style: PickerStyle::Coverflow,
             card_edges: CardEdges::Clean,
+            backdrop_mode: BackdropMode::Transparent,
             background_blur: true,
             dynamic_accent: true,
-            dim_opacity: 0.56,
+            dim_opacity: 0.28,
             auto_switch_minutes: 0,
             pause_when_fullscreen: true,
             use_day_night_folders: false,
