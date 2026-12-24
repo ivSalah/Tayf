@@ -1,9 +1,12 @@
 use crate::brand_icon::generate_brand_icon_rgba;
 use crate::config::{
-    AppConfig, BackdropMode, CardEdges, OriginKind, PickerStyle, TransitionKind, WallFlowPreset,
+    AppConfig, AppLanguage, BackdropMode, CardEdges, OriginKind, PickerStyle, TransitionKind,
+    WallFlowPreset,
 };
 use crate::daemon::{notify_daemon_reload_hotkeys, spawn_self};
+use crate::i18n::ui_tr;
 use crate::motion::ease_out_cubic;
+use crate::updater::{check_github_update, UpdateCheckResult, APP_VERSION};
 use crate::wallhaven::search_wallhaven;
 use crate::win_util::{enum_monitors, is_startup_enabled, set_startup_enabled};
 use eframe::egui;
@@ -44,11 +47,11 @@ enum Tab {
 impl Tab {
     const ALL: [Tab; 3] = [Tab::Library, Tab::Transitions, Tab::General];
 
-    fn label(self) -> &'static str {
+    fn label(self, lang: AppLanguage) -> String {
         match self {
-            Tab::Library => "Library",
-            Tab::Transitions => "Transitions",
-            Tab::General => "General",
+            Tab::Library => ui_tr(lang, "Library", "المكتبة"),
+            Tab::Transitions => ui_tr(lang, "Transitions", "الانتقالات"),
+            Tab::General => ui_tr(lang, "General", "عام"),
         }
     }
 
@@ -83,6 +86,11 @@ struct SettingsApp {
     api_ok: Option<bool>,
     api_testing: bool,
     api_rx: Option<Receiver<Result<usize, String>>>,
+    update_status: String,
+    update_ok: Option<bool>,
+    update_checking: bool,
+    update_url: Option<String>,
+    update_rx: Option<Receiver<UpdateCheckResult>>,
     cache_status: String,
     accent_status: String,
     last_saved_at: Option<Instant>,
@@ -116,19 +124,19 @@ pub fn run_settings_window() {
             .with_inner_size([940.0, 660.0])
             .with_min_inner_size([780.0, 540.0])
             .with_icon(window_icon)
-            .with_title("WallFlow — Settings"),
+            .with_title("Tayf — Settings"),
         ..Default::default()
     };
 
     let _ = eframe::run_native(
-        "WallFlow — Settings",
+        "Tayf — Settings",
         native_options,
         Box::new(move |cc| {
             configure_fonts(&cc.egui_ctx);
             apply_calm_theme(&cc.egui_ctx);
             let brand_img = egui::ColorImage::from_rgba_unmultiplied([64, 64], &icon_rgba);
             let brand_tex = cc.egui_ctx.load_texture(
-                "wallflow_brand_mark",
+                "tayf_brand_mark",
                 brand_img,
                 egui::TextureOptions::LINEAR,
             );
@@ -150,6 +158,11 @@ pub fn run_settings_window() {
                 api_ok: None,
                 api_testing: false,
                 api_rx: None,
+                update_status: String::new(),
+                update_ok: None,
+                update_checking: false,
+                update_url: None,
+                update_rx: None,
                 cache_status: String::new(),
                 accent_status: String::new(),
                 last_saved_at: None,
@@ -329,6 +342,48 @@ impl eframe::App for SettingsApp {
             }
         }
 
+        // Poll background GitHub release update check (opt-in only).
+        if let Some(ref rx) = self.update_rx {
+            match rx.try_recv() {
+                Ok(UpdateCheckResult::UpToDate { current }) => {
+                    self.update_status = ui_tr(
+                        self.cfg.language,
+                        &format!("You're up to date (v{current})."),
+                        &format!("لديك أحدث إصدار (v{current})."),
+                    );
+                    self.update_ok = Some(true);
+                    self.update_url = None;
+                    self.update_checking = false;
+                    self.update_rx = None;
+                }
+                Ok(UpdateCheckResult::UpdateAvailable { latest, release_url }) => {
+                    self.update_status = ui_tr(
+                        self.cfg.language,
+                        &format!("New release available: v{latest}"),
+                        &format!("يتوفر إصدار جديد: v{latest}"),
+                    );
+                    self.update_ok = Some(true);
+                    self.update_url = Some(release_url);
+                    self.update_checking = false;
+                    self.update_rx = None;
+                }
+                Ok(UpdateCheckResult::Error(msg)) => {
+                    self.update_status = msg;
+                    self.update_ok = Some(false);
+                    self.update_url = None;
+                    self.update_checking = false;
+                    self.update_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    needs_repaint = true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.update_checking = false;
+                    self.update_rx = None;
+                }
+            }
+        }
+
         // Smooth non-bouncy page entry progress (140 ms ease-out, instant under Reduce motion)
         let page_t = if self.cfg.reduce_motion {
             1.0
@@ -359,21 +414,29 @@ impl eframe::App for SettingsApp {
                     .inner_margin(egui::Margin::symmetric(16.0, 18.0)),
             )
             .show(ctx, |ui| {
-                // Brand header
+                // Brand header — Tayf (طيف) v0.5.0
+                let lang = self.cfg.language;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 11.0;
                     ui.add(
-                        egui::Image::new((self.brand_tex.id(), egui::vec2(36.0, 36.0)))
-                            .fit_to_exact_size(egui::vec2(36.0, 36.0)),
+                        egui::Image::new((self.brand_tex.id(), egui::vec2(38.0, 38.0)))
+                            .fit_to_exact_size(egui::vec2(38.0, 38.0)),
                     );
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.label(
-                            egui::RichText::new("WallFlow")
-                                .family(egui::FontFamily::Name("semibold".into()))
-                                .size(20.0)
-                                .color(COL_TEXT),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(ui_tr(lang, "Tayf", "طيف"))
+                                    .family(egui::FontFamily::Name("semibold".into()))
+                                    .size(21.0)
+                                    .color(COL_TEXT),
+                            );
+                            ui.label(
+                                egui::RichText::new(ui_tr(lang, "طيف", "Tayf"))
+                                    .size(13.0)
+                                    .color(COL_MUTED),
+                            );
+                        });
                         ui.horizontal(|ui| {
                             egui::Frame::none()
                                 .fill(COL_SURFACE)
@@ -382,11 +445,38 @@ impl eframe::App for SettingsApp {
                                 .inner_margin(egui::Margin::symmetric(6.0, 1.0))
                                 .show(ui, |ui| {
                                     ui.label(
-                                        egui::RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                                        egui::RichText::new(format!("v{APP_VERSION}"))
                                             .size(10.5)
-                                            .color(COL_MUTED),
+                                            .color(COL_ACCENT),
                                     );
                                 });
+                            let toggle_lbl = if lang.is_arabic() {
+                                "EN".to_string()
+                            } else {
+                                ui_tr(AppLanguage::Arabic, "AR", "عربي")
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(toggle_lbl)
+                                            .size(10.5)
+                                            .color(COL_TEXT),
+                                    )
+                                    .fill(COL_SURFACE)
+                                    .stroke(egui::Stroke::new(1.0_f32, COL_BORDER))
+                                    .rounding(egui::Rounding::same(5.0))
+                                    .min_size(egui::vec2(36.0, 20.0)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.cfg.language = if lang.is_arabic() {
+                                    AppLanguage::English
+                                } else {
+                                    AppLanguage::Arabic
+                                };
+                                dirty = true;
+                            }
                         });
                     });
                 });
@@ -412,7 +502,7 @@ impl eframe::App for SettingsApp {
                                 egui::TextEdit::singleline(&mut self.search_query)
                                     .id(search_id)
                                     .frame(false)
-                                    .hint_text("Search (Ctrl+F)")
+                                    .hint_text(ui_tr(lang, "Search (Ctrl+F)", "بحث (Ctrl+F)"))
                                     .desired_width(142.0),
                             );
                             if self.focus_search_next {
@@ -437,7 +527,7 @@ impl eframe::App for SettingsApp {
 
                 ui.add_space(14.0);
                 ui.label(
-                    egui::RichText::new("SECTIONS")
+                    egui::RichText::new(ui_tr(lang, "SECTIONS", "الأقسام"))
                         .size(10.5)
                         .strong()
                         .color(COL_MUTED),
@@ -453,11 +543,16 @@ impl eframe::App for SettingsApp {
                     }
                 }
 
-                // Bottom footer: subtle autosave state + Open Picker CTA
+                // Bottom footer: subtle autosave state + Open Tayf CTA
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
                     ui.add_space(2.0);
+                    let open_lbl = ui_tr(
+                        lang,
+                        &format!("Open Tayf  ({})", self.cfg.hotkey_picker),
+                        &format!("فتح طيف  ({})", self.cfg.hotkey_picker),
+                    );
                     let open_btn = egui::Button::new(
-                        egui::RichText::new("Open Picker  (Alt+W)")
+                        egui::RichText::new(open_lbl)
                             .size(13.5)
                             .color(COL_BG)
                             .strong(),
@@ -465,7 +560,11 @@ impl eframe::App for SettingsApp {
                     .fill(COL_ACCENT)
                     .rounding(egui::Rounding::same(CONTROL_RADIUS))
                     .min_size(egui::vec2(200.0, BTN_MIN_H));
-                    if ui.add(open_btn).clicked() {
+                    if ui
+                        .add(open_btn)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
                         self.cfg.save_diff(&mut self.baseline_cfg);
                         spawn_self("--picker");
                     }
@@ -476,9 +575,9 @@ impl eframe::App for SettingsApp {
                             ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
                         ui.painter().circle_filled(dot_r.center(), 3.0, dot_col);
                         let lbl = if recently_saved {
-                            "Saved"
+                            ui_tr(lang, "Saved", "تم الحفظ")
                         } else {
-                            "Changes save automatically"
+                            ui_tr(lang, "Changes save automatically", "تُحفظ التغييرات تلقائياً")
                         };
                         ui.label(egui::RichText::new(lbl).size(11.5).color(dot_col));
                     });
@@ -595,7 +694,7 @@ impl SettingsApp {
         painter.text(
             egui::pos2(rect.left() + 44.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
-            tab.label(),
+            tab.label(self.cfg.language),
             font,
             fg,
         );
@@ -1082,20 +1181,29 @@ impl SettingsApp {
         needs_repaint: &mut bool,
     ) -> bool {
         let mut dirty = false;
+        let lang = self.cfg.language;
         if query.is_empty() {
             Self::section_heading(
                 ui,
-                "Library",
-                "Manage your local wallpaper folders and Wallhaven connection.",
+                &ui_tr(lang, "Library", "المكتبة"),
+                &ui_tr(
+                    lang,
+                    "Manage your local folders, Wallhaven, and Wallpaper Engine.",
+                    "أدِر مجلداتك المحلية و Wallhaven و Wallpaper Engine.",
+                ),
             );
         }
 
-        if settings_card_matches(query, "local folder wallpaper directory browse open pictures") {
+        if settings_card_matches(query, "local folder wallpaper directory browse open pictures مجلد محلي خلفيات") {
             Self::show_card(ui, |ui| {
                 Self::card_header(
                     ui,
-                    "Local folder",
-                    "WallFlow scans this folder and its subfolders for JPG, PNG, BMP, and WebP images.",
+                    &ui_tr(lang, "Local folder", "المجلد المحلي"),
+                    &ui_tr(
+                        lang,
+                        "Tayf scans this folder and its subfolders for JPG, PNG, BMP, and WebP images.",
+                        "يفحص طيف هذا المجلد والمجلدات الفرعية لصور JPG و PNG و BMP و WebP.",
+                    ),
                 );
                 let field_w = (ui.available_width() - 196.0).max(220.0);
                 ui.horizontal(|ui| {
@@ -1128,8 +1236,12 @@ impl SettingsApp {
             Self::show_card(ui, |ui| {
                 Self::card_header(
                     ui,
-                    "Saved folders (Tab)",
-                    "Switch between up to 9 wallpaper folders instantly inside the picker with Tab.",
+                    &ui_tr(lang, "Saved folders (Tab)", "المجلدات المحفوظة (Tab)"),
+                    &ui_tr(
+                        lang,
+                        "Switch between up to 9 wallpaper folders instantly inside Tayf with Tab.",
+                        "بدّل بين حتى 9 مجلدات خلفيات فوراً داخل طيف بزر Tab.",
+                    ),
                 );
                 let mut switch_to: Option<String> = None;
                 let mut remove_path: Option<String> = None;
@@ -1181,8 +1293,12 @@ impl SettingsApp {
             Self::show_card(ui, |ui| {
                 Self::card_header(
                     ui,
-                    "Wallhaven downloads",
-                    "Wallpapers you download from Wallhaven are saved to this folder.",
+                    &ui_tr(lang, "Wallhaven downloads", "مجلد تحميلات Wallhaven"),
+                    &ui_tr(
+                        lang,
+                        "Wallpapers you download from Wallhaven are saved to this folder.",
+                        "تُحفظ الخلفيات المحمّلة من Wallhaven في هذا المجلد.",
+                    ),
                 );
                 let field_w = (ui.available_width() - 196.0).max(220.0);
                 ui.horizontal(|ui| {
@@ -1213,8 +1329,12 @@ impl SettingsApp {
             Self::show_card(ui, |ui| {
                 Self::card_header(
                     ui,
-                    "Wallhaven API key",
-                    "Optional. Encrypted locally with Windows DPAPI. Public SFW search works without a key.",
+                    &ui_tr(lang, "Wallhaven API key", "مفتاح Wallhaven API"),
+                    &ui_tr(
+                        lang,
+                        "Optional. Encrypted locally with Windows DPAPI. Public SFW search works without a key.",
+                        "اختياري. مشفّر محلياً عبر Windows DPAPI. البحث العام يعمل بدون مفتاح.",
+                    ),
                 );
                 let field_w = (ui.available_width() - 126.0).max(220.0);
                 ui.horizontal(|ui| {
@@ -1271,8 +1391,12 @@ impl SettingsApp {
             Self::show_card(ui, |ui| {
                 Self::card_header(
                     ui,
-                    "Wallhaven feed",
-                    "Default sorting and categories when browsing online.",
+                    &ui_tr(lang, "Wallhaven feed", "تصفية نتائج Wallhaven"),
+                    &ui_tr(
+                        lang,
+                        "Default sorting and categories when browsing online.",
+                        "الفرز والتصنيفات الافتراضية عند التصفح أونلاين.",
+                    ),
                 );
                 ui.label(egui::RichText::new("Sorting").size(12.0).color(COL_MUTED));
                 ui.horizontal_wrapped(|ui| {
@@ -1336,7 +1460,11 @@ impl SettingsApp {
                 Self::card_header(
                     ui,
                     "Wallpaper Engine",
-                    "Browse Steam Workshop wallpapers in the WE tab. Wallpaper Engine is never launched while browsing and exits to 0 MB when you return to a static image.",
+                    &ui_tr(
+                        lang,
+                        "Browse Steam Workshop wallpapers in the WE tab. Never launched while browsing and exits to 0 MB when you return to a static image.",
+                        "تصفح خلفيات Steam Workshop في تبويب WE. لا يعمل أثناء التصفح ويُغلق تماماً (0 MB) عند العودة لصورة عادية.",
+                    ),
                 );
                 if self.we_detected_key != self.cfg.we_exe_path {
                     self.we_detected_key = self.cfg.we_exe_path.clone();
@@ -1451,24 +1579,29 @@ impl SettingsApp {
         needs_repaint: &mut bool,
     ) -> bool {
         let mut dirty = false;
+        let lang = self.cfg.language;
         if query.is_empty() {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label(
-                        egui::RichText::new("Transitions")
+                        egui::RichText::new(ui_tr(lang, "Transitions", "الانتقالات"))
                             .family(egui::FontFamily::Name("semibold".into()))
                             .size(22.0)
                             .color(COL_TEXT),
                     );
                     ui.label(
-                        egui::RichText::new("Hover any tile to preview its motion.")
-                            .size(13.0)
-                            .color(COL_MUTED),
+                        egui::RichText::new(ui_tr(
+                            lang,
+                            "Hover any tile to preview its motion.",
+                            "مرّر الماوس على أي تأثير لمعاينة حركته.",
+                        ))
+                        .size(13.0)
+                        .color(COL_MUTED),
                     );
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let preview = egui::Button::new(
-                        egui::RichText::new("Preview Now")
+                        egui::RichText::new(ui_tr(lang, "Preview Now", "معاينة الآن"))
                             .size(13.5)
                             .strong()
                             .color(COL_BG),
@@ -1491,13 +1624,17 @@ impl SettingsApp {
 
         if settings_card_matches(
             query,
-            "transition effect expand ripple circle wave diagonal zoom burn random animation",
+            "transition effect expand ripple circle wave diagonal zoom burn random animation تأثير انتقال",
         ) {
             Self::show_card(ui, |ui| {
                 Self::card_header(
                     ui,
-                    "Effect",
-                    "Hover a tile to animate its preview. Expand is the calm default.",
+                    &ui_tr(lang, "Effect", "التأثير"),
+                    &ui_tr(
+                        lang,
+                        "Hover a tile to animate its preview. Expand is the calm default.",
+                        "مرّر فوق أي مربع لمعاينة الحركة. Expand هو الافتراضي الهادئ.",
+                    ),
                 );
                 let cols = 4usize;
                 let gap = 10.0;
@@ -1600,13 +1737,55 @@ impl SettingsApp {
         needs_repaint: &mut bool,
     ) -> bool {
         let mut dirty = false;
+        let lang = self.cfg.language;
         if query.is_empty() {
             Self::section_heading(
                 ui,
-                "General",
-                "Picker appearance, motion, startup behavior, and extras.",
+                &ui_tr(lang, "General", "عام"),
+                &ui_tr(
+                    lang,
+                    "Language, picker appearance, motion, startup, and updates.",
+                    "اللغة، مظهر العجلة، الحركة، التشغيل التلقائي، والتحديثات.",
+                ),
             );
             self.draw_live_look_card(ui);
+        }
+
+        if settings_card_matches(query, "language arabic english لغة عربي انجليزي العربية") {
+            Self::show_card(ui, |ui| {
+                Self::card_header(
+                    ui,
+                    &ui_tr(lang, "Language / اللغة", "اللغة / Language"),
+                    &ui_tr(
+                        lang,
+                        "Switch Tayf's interface, Picker HUD, clock, and tray menu between English and Arabic.",
+                        "بدّل واجهة طيف وعجلة الخلفيات والساعة وقائمة النظام بين العربية والإنجليزية فوراً.",
+                    ),
+                );
+                ui.horizontal(|ui| {
+                    if Self::choice_chip(
+                        ui,
+                        self.cfg.language == AppLanguage::English,
+                        "English",
+                    )
+                    .clicked()
+                    {
+                        self.cfg.language = AppLanguage::English;
+                        dirty = true;
+                    }
+                    let ar_lbl = ui_tr(AppLanguage::Arabic, "Arabic", "العربية");
+                    if Self::choice_chip(
+                        ui,
+                        self.cfg.language == AppLanguage::Arabic,
+                        &ar_lbl,
+                    )
+                    .clicked()
+                    {
+                        self.cfg.language = AppLanguage::Arabic;
+                        dirty = true;
+                    }
+                });
+            });
         }
 
         if settings_card_matches(
@@ -1616,8 +1795,12 @@ impl SettingsApp {
             Self::show_card(ui, |ui| {
                 Self::card_header(
                     ui,
-                    "Picker layout",
-                    "Hover any style tile to preview its motion. Press S in the picker to cycle.",
+                    &ui_tr(lang, "Picker layout", "تخطيط العجلة"),
+                    &ui_tr(
+                        lang,
+                        "Hover any style tile to preview its motion. Press S in Tayf to cycle.",
+                        "مرّر فوق أي ستايل لمعاينة حركته. اضغط S داخل طيف للتبديل.",
+                    ),
                 );
                 let cols = 3usize;
                 let gap = 12.0;
@@ -1650,8 +1833,12 @@ impl SettingsApp {
             Self::show_card(ui, |ui| {
                 Self::card_header(
                     ui,
-                    "Backdrop & cards",
-                    "Press B in the picker to cycle Transparent, Blurred, or Wallpaper.",
+                    &ui_tr(lang, "Backdrop & cards", "الخلفية والكاردات"),
+                    &ui_tr(
+                        lang,
+                        "Press B in Tayf to cycle Transparent, Blurred, or Wallpaper.",
+                        "اضغط B داخل طيف للتبديل بين شفاف ومضبّب وخلفية كاملة.",
+                    ),
                 );
                 ui.label(egui::RichText::new("Card edges").size(12.0).color(COL_MUTED));
                 ui.horizontal(|ui| {
@@ -1719,8 +1906,12 @@ impl SettingsApp {
             Self::show_card(ui, |ui| {
                 Self::card_header(
                     ui,
-                    "Performance & startup",
-                    "Keep idle memory tiny while staying responsive when you press Alt+W.",
+                    &ui_tr(lang, "Performance & startup", "الأداء والتشغيل التلقائي"),
+                    &ui_tr(
+                        lang,
+                        "Keep idle memory tiny while staying responsive when you press Alt+W.",
+                        "حافظ على استهلاك رام ضئيل جداً (~3 MB) مع استجابة فورية عند الضغط.",
+                    ),
                 );
                 let mut instant = self.cfg.instant_mode;
                 if self.toggle_row(
@@ -1783,8 +1974,12 @@ impl SettingsApp {
             Self::show_card(ui, |ui| {
                 Self::card_header(
                     ui,
-                    "Auto-switch",
-                    "Automatically rotate wallpapers on a quiet schedule.",
+                    &ui_tr(lang, "Auto-switch", "التبديل التلقائي"),
+                    &ui_tr(
+                        lang,
+                        "Automatically rotate wallpapers on a quiet schedule.",
+                        "بدّل الخلفيات تلقائياً حسب جدول زمني هادئ.",
+                    ),
                 );
                 ui.horizontal_wrapped(|ui| {
                     for (m, lbl) in [
@@ -1824,8 +2019,12 @@ impl SettingsApp {
             Self::show_card(ui, |ui| {
                 Self::card_header(
                     ui,
-                    "Picker features",
-                    "Toggle any interactive shortcut on or off.",
+                    &ui_tr(lang, "Picker features", "ميزات العجلة"),
+                    &ui_tr(
+                        lang,
+                        "Toggle any interactive shortcut on or off.",
+                        "فعّل أو عطّل أي اختصار تفاعلي حسب رغبتك.",
+                    ),
                 );
                 let mut f_peek = self.cfg.feature_peek;
                 if self.toggle_row(
@@ -1987,8 +2186,12 @@ impl SettingsApp {
             Self::show_card(ui, |ui| {
                 Self::card_header(
                     ui,
-                    "Global hotkeys",
-                    "Format examples: Alt+W, Ctrl+Alt+W, Alt+Shift+Space, Ctrl+F9.",
+                    &ui_tr(lang, "Global hotkeys", "الاختصارات العالمية"),
+                    &ui_tr(
+                        lang,
+                        "Format examples: Alt+W, Ctrl+Alt+W, Alt+Shift+Space, Ctrl+F9.",
+                        "أمثلة الصيغة: Alt+W أو Ctrl+Alt+W أو Alt+Shift+Space.",
+                    ),
                 );
                 let picker_valid = crate::win_util::parse_hotkey_spec(&self.cfg.hotkey_picker).is_some();
                 let random_valid = crate::win_util::parse_hotkey_spec(&self.cfg.hotkey_random).is_some();
@@ -2024,29 +2227,37 @@ impl SettingsApp {
             });
         }
 
-        if settings_card_matches(query, "cache thumbnail clear config json files preset export import intro") {
+        if settings_card_matches(query, "cache thumbnail clear config json files preset export import intro كاش اعدادات") {
             Self::show_card(ui, |ui| {
                 Self::card_header(
                     ui,
-                    "Presets, cache & files",
-                    "Share your visual setup safely (API keys and folder paths are never exported).",
+                    &ui_tr(lang, "Presets, cache & files", "القوالب والكاش والملفات"),
+                    &ui_tr(
+                        lang,
+                        "Share your visual setup safely (API keys and folder paths are never exported).",
+                        "شارك إعداداتك البصرية بأمان (مفاتيح API ومساراتك الشخصية لا تُصدّر أبداً).",
+                    ),
                 );
                 ui.horizontal_wrapped(|ui| {
-                    if Self::action_button(ui, "Export preset", 136.0).clicked() {
+                    if Self::action_button(ui, &ui_tr(lang, "Export preset", "تصدير الإعدادات"), 136.0).clicked() {
                         if let Some(p) = rfd::FileDialog::new()
-                            .set_file_name("wallflow-preset.json")
+                            .set_file_name("tayf-preset.json")
                             .add_filter("JSON Preset", &["json"])
                             .save_file()
                         {
                             let preset = WallFlowPreset::from_config(&self.cfg);
                             if let Ok(text) = serde_json::to_string_pretty(&preset) {
                                 if fs::write(&p, text).is_ok() {
-                                    self.cache_status = "Preset exported cleanly (no secrets included).".into();
+                                    self.cache_status = ui_tr(
+                                        lang,
+                                        "Preset exported cleanly (no secrets included).",
+                                        "تم تصدير القالب بأمان (بدون أي مفاتيح خاصة).",
+                                    );
                                 }
                             }
                         }
                     }
-                    if Self::action_button(ui, "Import preset", 136.0).clicked() {
+                    if Self::action_button(ui, &ui_tr(lang, "Import preset", "استيراد الإعدادات"), 136.0).clicked() {
                         if let Some(p) = rfd::FileDialog::new()
                             .add_filter("JSON Preset", &["json"])
                             .pick_file()
@@ -2055,28 +2266,44 @@ impl SettingsApp {
                                 if let Ok(preset) = serde_json::from_str::<WallFlowPreset>(&text) {
                                     preset.apply_to(&mut self.cfg);
                                     dirty = true;
-                                    self.cache_status = "Preset imported and applied.".into();
+                                    self.cache_status = ui_tr(
+                                        lang,
+                                        "Preset imported and applied.",
+                                        "تم استيراد وتطبيق الإعدادات بنجاح.",
+                                    );
                                 } else {
-                                    self.cache_status = "Could not parse preset file.".into();
+                                    self.cache_status = ui_tr(
+                                        lang,
+                                        "Could not parse preset file.",
+                                        "تعذّر قراءة ملف القالب.",
+                                    );
                                 }
                             }
                         }
                     }
-                    if Self::action_button(ui, "Clear thumbnail cache", 174.0).clicked() {
+                    if Self::action_button(ui, &ui_tr(lang, "Clear thumbnail cache", "مسح كاش الصور"), 174.0).clicked() {
                         let dir = AppConfig::cache_dir().join("ThumbCache");
                         let _ = fs::remove_dir_all(&dir);
-                        self.cache_status = "Thumbnail cache cleared.".into();
+                        self.cache_status = ui_tr(
+                            lang,
+                            "Thumbnail cache cleared.",
+                            "تم مسح كاش الصور المصغرة.",
+                        );
                     }
-                    if Self::action_button(ui, "Open config.json", 146.0).clicked() {
+                    if Self::action_button(ui, &ui_tr(lang, "Open config.json", "فتح config.json"), 146.0).clicked() {
                         self.cfg.save_diff(&mut self.baseline_cfg);
                         let _ = Command::new("cmd")
                             .args(["/C", "start", "", &AppConfig::config_path().to_string_lossy()])
                             .spawn();
                     }
-                    if Self::action_button(ui, "Replay intro", 124.0).clicked() {
+                    if Self::action_button(ui, &ui_tr(lang, "Replay intro", "إعادة المقدمة"), 124.0).clicked() {
                         self.cfg.intro_seen = false;
                         dirty = true;
-                        self.cache_status = "Welcome intro will appear next time you open the picker.".into();
+                        self.cache_status = ui_tr(
+                            lang,
+                            "Welcome intro will appear next time you open Tayf.",
+                            "ستظهر المقدمة الترحيبية عند فتح طيف في المرة القادمة.",
+                        );
                     }
                 });
                 if !self.cache_status.is_empty() {
@@ -2085,6 +2312,69 @@ impl SettingsApp {
                             .size(12.5)
                             .color(COL_OK),
                     );
+                }
+            });
+        }
+
+        if settings_card_matches(query, "updates update version github release v0.5.0 about tayf تحديث اصدار") {
+            Self::show_card(ui, |ui| {
+                Self::card_header(
+                    ui,
+                    &ui_tr(lang, "Updates & About", "التحديثات وحول طيف"),
+                    &ui_tr(
+                        lang,
+                        &format!("Tayf v{APP_VERSION} · Checks GitHub Releases only when you click below."),
+                        &format!("طيف v{APP_VERSION} · يتحقق من إصدارات GitHub فقط عند ضغط الزر."),
+                    ),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    let check_lbl = if self.update_checking {
+                        ui_tr(lang, "Checking...", "جاري التحقق...")
+                    } else {
+                        ui_tr(lang, "Check for updates", "التحقق من التحديثات")
+                    };
+                    let btn = egui::Button::new(
+                        egui::RichText::new(check_lbl).size(13.5).color(COL_TEXT),
+                    )
+                    .fill(COL_BG)
+                    .stroke(egui::Stroke::new(1.0_f32, COL_BORDER))
+                    .rounding(egui::Rounding::same(CONTROL_RADIUS))
+                    .min_size(egui::vec2(168.0, BTN_MIN_H));
+                    if ui
+                        .add_enabled(!self.update_checking, btn)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.update_checking = true;
+                        self.update_ok = None;
+                        self.update_url = None;
+                        self.update_status = ui_tr(lang, "Checking GitHub Releases...", "جاري فحص GitHub Releases...");
+                        let (tx, rx) = mpsc::channel();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(check_github_update());
+                        });
+                        self.update_rx = Some(rx);
+                    }
+
+                    if let Some(ref url) = self.update_url {
+                        if Self::action_button(
+                            ui,
+                            &ui_tr(lang, "Open GitHub Release", "فتح صفحة التحديث"),
+                            172.0,
+                        )
+                        .clicked()
+                        {
+                            let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+                        }
+                    }
+                });
+                if !self.update_status.is_empty() {
+                    let col = match self.update_ok {
+                        Some(true) => COL_OK,
+                        Some(false) => COL_ERR,
+                        None => COL_MUTED,
+                    };
+                    ui.label(egui::RichText::new(&self.update_status).size(12.5).color(col));
                 }
             });
         }

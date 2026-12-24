@@ -1,8 +1,8 @@
 [package]
-name = "wallflow"
-version = "3.0.0"
+name = "tayf"
+version = "0.5.0"
 edition = "2021"
-description = "Ultra-lightweight (<10MB idle) Rust + Direct3D 11 + DirectComposition + egui animated wallpaper engine and 144Hz Hyprland picker for Windows 11"
+description = "Tayf (طيف) — Ultra-lightweight (~3 MB idle) native Rust wallpaper picker, Direct3D 11 GPU shader transition engine, and zero-idle Wallpaper Engine controller for Windows 10/11"
 
 [dependencies]
 eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts"] }

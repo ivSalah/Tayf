@@ -3,11 +3,13 @@
 mod brand_icon;
 mod config;
 mod daemon;
+mod i18n;
 mod motion;
 mod picker;
 mod settings_ui;
 mod shaders;
 mod transition;
+mod updater;
 mod wallhaven;
 mod wallpaper_engine;
 mod win_util;

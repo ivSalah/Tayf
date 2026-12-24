@@ -263,6 +263,31 @@ impl BackdropMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum AppLanguage {
+    English,
+    Arabic,
+}
+
+impl AppLanguage {
+    pub fn is_arabic(self) -> bool {
+        matches!(self, Self::Arabic)
+    }
+}
+
+impl<'de> Deserialize<'de> for AppLanguage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let val = serde_json::Value::deserialize(deserializer)?;
+        Ok(match val.as_str() {
+            Some("Arabic") | Some("ar") | Some("AR") => Self::Arabic,
+            _ => Self::English,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum SourceMode {
     Local,
     Wallhaven,
@@ -372,6 +397,7 @@ pub struct SavedWindowsAccent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    pub language: AppLanguage,
     pub wallpaper_folder: String,
     pub saved_folders: Vec<String>,
     pub source_mode: SourceMode,
@@ -461,9 +487,10 @@ impl Default for AppConfig {
         } else {
             PathBuf::from("C:\\Windows\\Web\\Wallpaper")
         };
-        let default_dl = pics.join("WallFlow");
+        let default_dl = pics.join("Tayf");
 
         Self {
+            language: AppLanguage::English,
             wallpaper_folder: default_local.to_string_lossy().into_owned(),
             saved_folders: vec![default_local.to_string_lossy().into_owned()],
             source_mode: SourceMode::Local,
@@ -545,12 +572,23 @@ impl Drop for ConfigLockGuard {
 impl AppConfig {
     pub fn config_path() -> PathBuf {
         let appdata = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
-        PathBuf::from(appdata).join("WallFlow").join("config.json")
+        let tayf_path = PathBuf::from(&appdata).join("Tayf").join("config.json");
+        // Seamless one-time migration from legacy WallFlow config if present (never deletes legacy).
+        if !tayf_path.exists() {
+            let legacy = PathBuf::from(&appdata).join("WallFlow").join("config.json");
+            if legacy.is_file() {
+                if let Some(parent) = tayf_path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = fs::copy(&legacy, &tayf_path);
+            }
+        }
+        tayf_path
     }
 
     pub fn cache_dir() -> PathBuf {
         let local = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
-        PathBuf::from(local).join("WallFlow")
+        PathBuf::from(local).join("Tayf")
     }
 
     pub fn load() -> Self {

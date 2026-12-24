@@ -1,5 +1,6 @@
-use crate::config::{AppConfig, BackdropMode, CardEdges, PickerStyle, SourceMode, TransitionKind};
+use crate::config::{AppConfig, AppLanguage, BackdropMode, CardEdges, PickerStyle, SourceMode, TransitionKind};
 use crate::daemon::open_or_focus_settings;
+use crate::i18n::tr;
 use crate::motion::{
     ease_out_cubic, expand_bezier, project_momentum_target, Spring1D, SpringColor,
     EXPAND_DURATION_SECS, MOMENTUM_DECAY_LAMBDA, OMEGA_ACCENT, OMEGA_CLOSE, OMEGA_HOVER,
@@ -772,7 +773,7 @@ struct CachedHintSet {
 
 #[derive(Clone)]
 struct WarmPickerTextFormats {
-    key: (u32, u32, u32),
+    key: (u32, u32, u32, bool),
     fmt_day: IDWriteTextFormat,
     fmt_date: IDWriteTextFormat,
     fmt_time: IDWriteTextFormat,
@@ -945,9 +946,10 @@ fn get_or_create_text_formats(
     w: u32,
     h: u32,
     dpi: f32,
+    lang: AppLanguage,
     layout: &PickerLayout,
 ) -> Option<WarmPickerTextFormats> {
-    let key = (w, h, dpi.to_bits());
+    let key = (w, h, dpi.to_bits(), lang.is_arabic());
     CACHED_TEXT_FORMATS.with(|cell| {
         let mut opt = cell.borrow_mut();
         if let Some(f) = opt.as_ref() {
@@ -1018,28 +1020,28 @@ fn get_or_create_text_formats(
             };
 
             let hints_local = build_hints(&[
-                ("← →", "Browse"),
-                ("Enter", "Apply"),
-                ("Tab", "Folders"),
-                ("V", "Favorite"),
-                ("C", "Settings"),
-                ("Esc", "Close"),
+                ("← →", tr(lang, "Browse", "تصفح")),
+                ("Enter", tr(lang, "Apply", "تطبيق")),
+                ("Tab", tr(lang, "Folders", "مجلدات")),
+                ("V", tr(lang, "Favorite", "مفضلة")),
+                ("C", tr(lang, "Settings", "إعدادات")),
+                ("Esc", tr(lang, "Close", "إغلاق")),
             ]);
             let hints_wh = build_hints(&[
-                ("← →", "Browse"),
-                ("Enter", "Apply"),
-                ("[ ]", "Page"),
-                ("O", "Sort"),
-                ("C", "Settings"),
-                ("Esc", "Close"),
+                ("← →", tr(lang, "Browse", "تصفح")),
+                ("Enter", tr(lang, "Apply", "تطبيق")),
+                ("[ ]", tr(lang, "Page", "صفحة")),
+                ("O", tr(lang, "Sort", "فرز")),
+                ("C", tr(lang, "Settings", "إعدادات")),
+                ("Esc", tr(lang, "Close", "إغلاق")),
             ]);
             let hints_we = build_hints(&[
-                ("← →", "Browse"),
-                ("Enter", "Apply"),
-                ("U", "Preview"),
-                ("V", "Favorite"),
-                ("C", "Settings"),
-                ("Esc", "Close"),
+                ("← →", tr(lang, "Browse", "تصفح")),
+                ("Enter", tr(lang, "Apply", "تطبيق")),
+                ("U", tr(lang, "Preview", "معاينة")),
+                ("V", tr(lang, "Favorite", "مفضلة")),
+                ("C", tr(lang, "Settings", "إعدادات")),
+                ("Esc", tr(lang, "Close", "إغلاق")),
             ]);
 
             let out = WarmPickerTextFormats {
@@ -1085,37 +1087,66 @@ fn rect_contains(r: D2D_RECT_F, x: f32, y: f32) -> bool {
     x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
 }
 
-fn format_clock_header() -> (String, String, String) {
+fn format_clock_header(lang: AppLanguage) -> (String, String, String) {
     let st = unsafe { GetLocalTime() };
-    let day = match st.wDayOfWeek {
-        0 => "S U N D A Y",
-        1 => "M O N D A Y",
-        2 => "T U E S D A Y",
-        3 => "W E D N E S D A Y",
-        4 => "T H U R S D A Y",
-        5 => "F R I D A Y",
-        _ => "S A T U R D A Y",
+    let day = if lang.is_arabic() {
+        match st.wDayOfWeek {
+            0 => "الأحـد",
+            1 => "الإثنـيـن",
+            2 => "الثـلاثـاء",
+            3 => "الأربـعـاء",
+            4 => "الخـمـيـس",
+            5 => "الجـمـعـة",
+            _ => "السـبـت",
+        }
+    } else {
+        match st.wDayOfWeek {
+            0 => "S U N D A Y",
+            1 => "M O N D A Y",
+            2 => "T U E S D A Y",
+            3 => "W E D N E S D A Y",
+            4 => "T H U R S D A Y",
+            5 => "F R I D A Y",
+            _ => "S A T U R D A Y",
+        }
     };
-    let month = match st.wMonth {
-        1 => "JAN",
-        2 => "FEB",
-        3 => "MAR",
-        4 => "APR",
-        5 => "MAY",
-        6 => "JUN",
-        7 => "JUL",
-        8 => "AUG",
-        9 => "SEP",
-        10 => "OCT",
-        11 => "NOV",
-        _ => "DEC",
+    let month = if lang.is_arabic() {
+        match st.wMonth {
+            1 => "يناير",
+            2 => "فبراير",
+            3 => "مارس",
+            4 => "أبريل",
+            5 => "مايو",
+            6 => "يونيو",
+            7 => "يوليو",
+            8 => "أغسطس",
+            9 => "سبتمبر",
+            10 => "أكتوبر",
+            11 => "نوفمبر",
+            _ => "ديسمبر",
+        }
+    } else {
+        match st.wMonth {
+            1 => "JAN",
+            2 => "FEB",
+            3 => "MAR",
+            4 => "APR",
+            5 => "MAY",
+            6 => "JUN",
+            7 => "JUL",
+            8 => "AUG",
+            9 => "SEP",
+            10 => "OCT",
+            11 => "NOV",
+            _ => "DEC",
+        }
     };
     let date = format!("{:02} {} {}", st.wDay, month, st.wYear);
     let (h12, ampm) = match st.wHour {
-        0 => (12, "AM"),
-        1..=11 => (st.wHour, "AM"),
-        12 => (12, "PM"),
-        _ => (st.wHour - 12, "PM"),
+        0 => (12, tr(lang, "AM", "ص")),
+        1..=11 => (st.wHour, tr(lang, "AM", "ص")),
+        12 => (12, tr(lang, "PM", "م")),
+        _ => (st.wHour - 12, tr(lang, "PM", "م")),
     };
     let time = format!("·  {:02}:{:02} {}  ·", h12, st.wMinute, ampm);
     (day.to_string(), date, time)
@@ -1815,7 +1846,7 @@ fn run_picker_loop(
         let hf = h as f32;
         let layout = compute_picker_layout_in_work(work_left, work_top, work_w, work_h, dpi);
 
-        let Some(text_fmts) = get_or_create_text_formats(&dwrite, w, h, dpi, &layout) else {
+        let Some(text_fmts) = get_or_create_text_formats(&dwrite, w, h, dpi, cfg.language, &layout) else {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(hwnd);
             return PickerExitAction::None;
@@ -2082,7 +2113,7 @@ fn run_picker_loop(
         let open_time = Instant::now();
         let mut last_frame = Instant::now();
         let mut last_clock_poll = Instant::now() - Duration::from_secs(2);
-        let mut clock_header = format_clock_header();
+        let mut clock_header = format_clock_header(cfg.language);
 
         let mut closing_since: Option<Instant> = None;
         let mut close_start_alpha: f32 = 1.0;
@@ -2368,7 +2399,7 @@ fn run_picker_loop(
 
             // Refresh clock header once per second.
             if last_clock_poll.elapsed() >= Duration::from_secs(1) {
-                let next_clock = format_clock_header();
+                let next_clock = format_clock_header(cfg.language);
                 if next_clock != clock_header {
                     clock_header = next_clock;
                     bg_dirty = true;
@@ -5330,9 +5361,9 @@ fn run_picker_loop(
             } else if !search_query.is_empty() {
                 search_query.clone()
             } else if cfg.source_mode == SourceMode::Wallhaven {
-                "Search Wallhaven... (Enter)".into()
+                tr(cfg.language, "Search Wallhaven... (Enter)", "ابحث في Wallhaven... (Enter)").into()
             } else {
-                "Search wallpapers...".into()
+                tr(cfg.language, "Search wallpapers...", "ابحث في الخلفيات...").into()
             };
             let search_inner = D2D_RECT_F {
                 left: search_rect.left + 14.0 * ui_s,
@@ -5470,7 +5501,7 @@ fn run_picker_loop(
                 );
                 draw_top_specular_line(&d2d_rt, mon_pill_rect, ctrl_rad, &brush_hover_fill, ui_s);
                 let mon_lbl = if cfg.target_monitor < 0 {
-                    "All".to_string()
+                    tr(cfg.language, "All", "الكل").to_string()
                 } else {
                     format!("M{}", cfg.target_monitor + 1)
                 };
@@ -5514,7 +5545,7 @@ fn run_picker_loop(
             d2d_rt.FillRoundedRectangle(&active_seg_rr, &brush_accent_fill);
             d2d_rt.DrawRoundedRectangle(&active_seg_rr, &brush_accent, 1.0 * ui_s, None);
 
-            let local_u16: Vec<u16> = "Local".encode_utf16().collect();
+            let local_u16: Vec<u16> = tr(cfg.language, "Local", "محلي").encode_utf16().collect();
             let wh_u16: Vec<u16> = "Wallhaven".encode_utf16().collect();
             let we_u16: Vec<u16> = "WE".encode_utf16().collect();
             d2d_rt.DrawText(
@@ -5846,15 +5877,23 @@ fn run_picker_loop(
 
                 let (ititle, ibody, inext) = if intro_step == 1 {
                     (
-                        "Welcome to WallFlow  (1 / 2)",
-                        "Scroll or type anywhere to search. Press S to explore 6 layouts including Accordion, Film Roll, and Radial Fan.",
-                        "Next",
+                        tr(cfg.language, "Welcome to Tayf  (1 / 2)", "أهلاً بك في طيف  (1 / 2)"),
+                        tr(
+                            cfg.language,
+                            "Scroll or type anywhere to search. Press S to explore 6 layouts including Accordion, Film Roll, and Radial Fan.",
+                            "مرّر بالعجلة أو اكتب مباشرة للبحث. اضغط S لتجربة 6 تخطيطات منها Accordion و Film Roll و Radial Fan.",
+                        ),
+                        tr(cfg.language, "Next", "التالي"),
                     )
                 } else {
                     (
-                        "Quick shortcuts  (2 / 2)",
-                        "Enter applies from the selected card. Hold Space to Peek, 1/2 to throw to a monitor, Z to Undo, R for Surprise.",
-                        "Got it",
+                        tr(cfg.language, "Quick shortcuts  (2 / 2)", "اختصارات سريعة  (2 / 2)"),
+                        tr(
+                            cfg.language,
+                            "Enter applies your transition. Hold Space to Peek, 1/2 to throw to a monitor, Z to Undo, W to switch source.",
+                            "Enter يطبّق الانتقال. اضغط مطولاً Space للمعاينة، 1/2 للشاشات، Z للتراجع، و W لتبديل المصدر.",
+                        ),
+                        tr(cfg.language, "Got it", "حسناً"),
                     )
                 };
                 let tr = D2D_RECT_F {
@@ -5901,7 +5940,7 @@ fn run_picker_loop(
                     let srr = D2D1_ROUNDED_RECT { rect: intro_skip_rect, radiusX: 7.0 * ui_s, radiusY: 7.0 * ui_s };
                     d2d_rt.FillRoundedRectangle(&srr, &brush_hover_fill);
                 }
-                let su: Vec<u16> = "Skip".encode_utf16().collect();
+                let su: Vec<u16> = crate::i18n::tr(cfg.language, "Skip", "تخطي").encode_utf16().collect();
                 d2d_rt.DrawText(&su, &fmt_seg, &intro_skip_rect, &brush_muted, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
             }
 
@@ -5932,7 +5971,13 @@ fn run_picker_loop(
                     right: panel_r.right - 14.0 * ui_s,
                     bottom: panel_r.top + header_h,
                 };
-                let hdr_u16: Vec<u16> = "Saved folders  (1-9 or click · Tab to close)".encode_utf16().collect();
+                let hdr_u16: Vec<u16> = tr(
+                    cfg.language,
+                    "Saved folders  (1-9 or click · Tab to close)",
+                    "المجلدات المحفوظة  (1-9 أو اضغط · Tab للإغلاق)",
+                )
+                .encode_utf16()
+                .collect();
                 d2d_rt.DrawText(
                     &hdr_u16,
                     &fmt_search,

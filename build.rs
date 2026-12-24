@@ -93,8 +93,8 @@ fn main() {
         return;
     }
 
-    let sizes: [u32; 4] = [16, 32, 48, 64];
-    let mut res = Vec::with_capacity(64 * 1024);
+    let sizes: [u32; 5] = [16, 32, 48, 64, 128];
+    let mut res = Vec::with_capacity(128 * 1024);
 
     // 32-byte empty header required at the start of every 32-bit Win32 .res file
     push_u32(&mut res, 0);
@@ -134,9 +134,9 @@ fn main() {
     append_res_entry(&mut res, 14 /* RT_GROUP_ICON */, 1, &group);
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR missing"));
-    let res_path = out_dir.join("wallflow_icon.res");
-    fs::write(&res_path, &res).expect("Failed to write wallflow_icon.res");
+    let res_path = out_dir.join("tayf_icon.res");
+    fs::write(&res_path, &res).expect("Failed to write tayf_icon.res");
 
-    // Link embedded icon resource directly into the wallflow.exe binary (zero external tools needed!)
-    println!("cargo:rustc-link-arg-bin=wallflow={}", res_path.display());
+    // Link embedded icon resource directly into the tayf.exe binary (zero external tools needed!)
+    println!("cargo:rustc-link-arg-bin=tayf={}", res_path.display());
 }

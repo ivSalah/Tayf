@@ -133,11 +133,13 @@ pub fn trigger_random_inprocess() {
 
 pub fn open_or_focus_settings() {
     unsafe {
-        let title = to_wide_null("WallFlow — Settings");
-        if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) {
-            if !hwnd.0.is_null() {
-                let _ = SetForegroundWindow(hwnd);
-                return;
+        for title_s in ["Tayf — Settings", "طيف — الإعدادات"] {
+            let title = to_wide_null(title_s);
+            if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) {
+                if !hwnd.0.is_null() {
+                    let _ = SetForegroundWindow(hwnd);
+                    return;
+                }
             }
         }
     }
@@ -262,7 +264,7 @@ unsafe fn add_tray_icon(hwnd: HWND, hicon: HICON) {
         hIcon: hicon,
         ..Default::default()
     };
-    let tip = to_wide_null("WallFlow (Alt+W: Picker | Alt+Shift+W: Random)");
+    let tip = to_wide_null("Tayf · طيف (Alt+W)");
     let copy_len = tip.len().min(nid.szTip.len());
     nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
     let _ = Shell_NotifyIconW(NIM_ADD, &nid);
@@ -543,18 +545,32 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     };
 
     let cfg = AppConfig::load();
-    add(CMD_OPEN_PICKER, &format!("Open Picker  ({})", cfg.hotkey_picker), MF_STRING);
-    add(CMD_RANDOM, &format!("Random Wallpaper  ({})", cfg.hotkey_random), MF_STRING);
-    add(CMD_SETTINGS, "Settings...", MF_STRING);
+    let lang = cfg.language;
+    let t = |en: &'static str, ar: &'static str| crate::i18n::tr(lang, en, ar);
+    add(
+        CMD_OPEN_PICKER,
+        &format!("{}  ({})", t("Open Tayf", "فتح طيف"), cfg.hotkey_picker),
+        MF_STRING,
+    );
+    add(
+        CMD_RANDOM,
+        &format!("{}  ({})", t("Random Wallpaper", "خلفية عشوائية"), cfg.hotkey_random),
+        MF_STRING,
+    );
+    add(CMD_SETTINGS, t("Settings...", "الإعدادات..."), MF_STRING);
     if crate::wallpaper_engine::is_wallpaper_engine_running() {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        add(CMD_STOP_WE, "Stop && Quit Wallpaper Engine", MF_STRING);
+        add(
+            CMD_STOP_WE,
+            t("Stop && Quit Wallpaper Engine", "إيقاف وإنهاء Wallpaper Engine"),
+            MF_STRING,
+        );
     }
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let startup_flag = if is_startup_enabled() { MF_STRING | MF_CHECKED } else { MF_STRING | MF_UNCHECKED };
-    add(CMD_STARTUP, "Start with Windows", startup_flag);
+    add(CMD_STARTUP, t("Start with Windows", "التشغيل مع ويندوز"), startup_flag);
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-    add(CMD_EXIT, "Exit WallFlow", MF_STRING);
+    add(CMD_EXIT, t("Exit Tayf", "إغلاق طيف"), MF_STRING);
 
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);

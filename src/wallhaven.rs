@@ -44,7 +44,7 @@ fn api_agent() -> &'static ureq::Agent {
             .timeout_read(Duration::from_secs(15))
             .timeout_write(Duration::from_secs(10))
             .redirects(0)
-            .user_agent("WallFlow/3.0 (Windows)")
+            .user_agent("Tayf/0.5.0 (Windows)")
             .build()
     })
 }
@@ -57,7 +57,7 @@ fn download_agent() -> &'static ureq::Agent {
             .timeout_read(Duration::from_secs(30))
             .timeout_write(Duration::from_secs(10))
             .redirects(0)
-            .user_agent("WallFlow/3.0 (Windows)")
+            .user_agent("Tayf/0.5.0 (Windows)")
             .build()
     })
 }
@@ -241,7 +241,7 @@ pub fn find_existing_download(id: &str, target_folder: &str) -> Option<PathBuf> 
     let safe_id = sanitize_wallhaven_id(id).ok()?;
     let dir = if target_folder.trim().is_empty() {
         let up = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Users\\Public".into());
-        PathBuf::from(up).join("Pictures").join("WallFlow")
+        PathBuf::from(up).join("Pictures").join("Tayf")
     } else {
         PathBuf::from(target_folder)
     };
@@ -268,7 +268,7 @@ where
 
     let dir = if target_folder.trim().is_empty() {
         let up = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Users\\Public".into());
-        PathBuf::from(up).join("Pictures").join("WallFlow")
+        PathBuf::from(up).join("Pictures").join("Tayf")
     } else {
         PathBuf::from(target_folder)
     };

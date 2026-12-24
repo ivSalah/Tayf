@@ -236,7 +236,7 @@ pub fn is_fullscreen_app_active() -> bool {
                 | "Shell_TrayWnd"
                 | "Shell_SecondaryTrayWnd"
                 | "Windows.UI.Core.CoreWindow"
-        ) || cls.starts_with("WallFlow")
+        ) || cls.starts_with("Tayf") || cls.starts_with("WallFlow")
         {
             return false;
         }
@@ -1777,11 +1777,13 @@ pub fn emit_live_theme_ipc(wallpaper_path: &Path, accent: [f32; 4]) {
             let _ = fs::rename(&tmp, &target);
         }
     }
-    let ev_name = to_wide_null("Local\\WallFlow.WallpaperChanged");
-    unsafe {
-        if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(ev_name.as_ptr())) {
-            let _ = SetEvent(ev);
-            let _ = windows::Win32::Foundation::CloseHandle(ev);
+    for ev_str in ["Local\\Tayf.WallpaperChanged", "Local\\WallFlow.WallpaperChanged"] {
+        let ev_name = to_wide_null(ev_str);
+        unsafe {
+            if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(ev_name.as_ptr())) {
+                let _ = SetEvent(ev);
+                let _ = windows::Win32::Foundation::CloseHandle(ev);
+            }
         }
     }
 }
