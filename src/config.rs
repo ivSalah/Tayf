@@ -136,6 +136,9 @@ pub enum PickerStyle {
     Coverflow,
     Cards,
     Orbit,
+    Accordion,
+    FilmRoll,
+    RadialFan,
 }
 
 impl<'de> Deserialize<'de> for PickerStyle {
@@ -148,19 +151,32 @@ impl<'de> Deserialize<'de> for PickerStyle {
             Some("Coverflow") => Self::Coverflow,
             Some("Cards") => Self::Cards,
             Some("Orbit") => Self::Orbit,
+            Some("Accordion") => Self::Accordion,
+            Some("FilmRoll") => Self::FilmRoll,
+            Some("RadialFan") => Self::RadialFan,
             _ => Self::Coverflow,
         })
     }
 }
 
 impl PickerStyle {
-    pub const ALL: &'static [PickerStyle] = &[Self::Coverflow, Self::Cards, Self::Orbit];
+    pub const ALL: &'static [PickerStyle] = &[
+        Self::Coverflow,
+        Self::Cards,
+        Self::Orbit,
+        Self::Accordion,
+        Self::FilmRoll,
+        Self::RadialFan,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Coverflow => "Coverflow",
             Self::Cards => "Cards",
             Self::Orbit => "Orbit",
+            Self::Accordion => "Accordion",
+            Self::FilmRoll => "Film Roll",
+            Self::RadialFan => "Radial Fan",
         }
     }
 

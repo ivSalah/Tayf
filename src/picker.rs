@@ -1734,7 +1734,7 @@ fn run_picker_loop(
 
         let mut prev_style = cfg.picker_style;
         let mut style_morph_spring = Spring1D::new(1.0, OMEGA_MORPH);
-        let mut style_scroll_memory: [Option<f32>; 3] = [None; 3];
+        let mut style_scroll_memory: [Option<f32>; 6] = [None; 6];
         let mut hero_tilt_x = Spring1D::new(0.0, OMEGA_HOVER);
         let mut hero_tilt_y = Spring1D::new(0.0, OMEGA_HOVER);
         let mut hero_sheen = Spring1D::new(0.0, OMEGA_HOVER);
@@ -2840,6 +2840,9 @@ fn run_picker_loop(
                                     PickerStyle::Coverflow => 0,
                                     PickerStyle::Cards => 1,
                                     PickerStyle::Orbit => 2,
+                                    PickerStyle::Accordion => 3,
+                                    PickerStyle::FilmRoll => 4,
+                                    PickerStyle::RadialFan => 5,
                                 };
                                 style_scroll_memory[style_slot(cfg.picker_style)] =
                                     Some(scroll_spring.target.round());
@@ -5362,9 +5365,10 @@ fn slot_to_rel_step(slot: usize) -> i32 {
 
 fn visible_slot_count(style: PickerStyle, count: usize) -> usize {
     let desired = match style {
-        PickerStyle::Coverflow => 11,
+        PickerStyle::Coverflow | PickerStyle::Accordion => 11,
+        PickerStyle::RadialFan => 9,
+        PickerStyle::Orbit | PickerStyle::FilmRoll => 7,
         PickerStyle::Cards => 5,
-        PickerStyle::Orbit => 7,
     };
     POOL_SIZE.min(desired).min(count.max(1))
 }
@@ -5896,6 +5900,96 @@ fn compute_style_pose(
                 opacity: op,
                 depth_dim: (0.46 + 0.54 * cos_t.powf(1.25)).clamp(0.42, 1.0),
                 z: 200 - (abs_off * 40.0) as i32,
+                is_hero,
+                hero_weight,
+            }
+        }
+        // Accordion: slender vertical slices; the focused slice unfolds wide while siblings fold cleanly.
+        PickerStyle::Accordion => {
+            let hero_h = (stage_avail_h * 0.86).min(560.0 * dpi).min(max_card_h);
+            let open_w = (stage_w * 0.34).min(hero_h * 1.48).max(110.0);
+            let slim_w = (stage_w * 0.048).clamp(30.0 * dpi, 72.0 * dpi);
+            let gap = (8.0 * dpi).clamp(4.0, 12.0);
+            let expand_f = (-(offset * offset) * 2.6).exp();
+            let w = slim_w + (open_w - slim_w) * expand_f;
+            // Smooth continuous cumulative X offset (exact at integers, seamless mid-scroll)
+            let sgn = offset.signum();
+            let first = abs_off.min(1.0);
+            let rest = (abs_off - 1.0).max(0.0);
+            let x_dist = first * (0.5 * (open_w + slim_w) + gap) + rest * (slim_w + gap);
+            let op = (1.0 - (abs_off - 3.6).max(0.0) * 0.35).clamp(0.16, 1.0);
+            CardPose {
+                x: cx + sgn * x_dist,
+                y: cy,
+                w,
+                h: hero_h,
+                scale: 0.94 + 0.06 * expand_f,
+                rot: 0.0,
+                skew_x: 0.0,
+                tilt_y: 0.0,
+                corner_rad: if is_clean { 4.0 * dpi } else { radius_card * 0.85 },
+                border_px: if is_clean { 0.0 } else { (0.8 + 1.0 * hero_weight) * dpi },
+                opacity: op,
+                depth_dim: (0.42 + 0.58 * expand_f).clamp(0.38, 1.0),
+                z: 220 - (abs_off * 24.0) as i32,
+                is_hero,
+                hero_weight,
+            }
+        }
+        // Film Roll: high-momentum horizontal 16:10 cinema filmstrip with crisp weighted center lift.
+        PickerStyle::FilmRoll => {
+            let max_w_from_h = max_card_h * 0.86 * 1.60;
+            let frame_w = (stage_w * 0.255).min(max_w_from_h).max(88.0);
+            let frame_h = (frame_w * 0.625).min(max_card_h * 0.86);
+            let gap = (16.0 * dpi).clamp(8.0, 26.0);
+            let step_x = frame_w + gap;
+            let scale = (0.90 + 0.14 * focus).clamp(0.86, 1.04);
+            let lift_y = -6.0 * dpi * focus;
+            let op = (1.0 - (abs_off - 1.8).max(0.0) * 0.32).clamp(0.18, 1.0);
+            CardPose {
+                x: cx + offset * step_x,
+                y: cy + lift_y,
+                w: frame_w,
+                h: frame_h,
+                scale,
+                rot: 0.0,
+                skew_x: 0.0,
+                tilt_y: 0.0,
+                corner_rad: if is_clean { 2.0 * dpi } else { radius_card * 0.65 },
+                border_px: if is_clean { 0.0 } else { (0.9 + 1.1 * hero_weight) * dpi },
+                opacity: op,
+                depth_dim: (0.50 + 0.50 * focus).clamp(0.45, 1.0),
+                z: 220 - (abs_off * 25.0) as i32,
+                is_hero,
+                hero_weight,
+            }
+        }
+        // Radial Fan: sweeping angled blades arcing smoothly from the right edge inside safe stage bounds.
+        PickerStyle::RadialFan => {
+            let hero_h = (stage_avail_h * 0.62).min(420.0 * dpi).min(max_card_h * 0.72);
+            let hero_w = (hero_h * 1.55).min(stage_w * 0.38).max(96.0);
+            let theta = offset * 0.24;
+            let arc_rx = (stage_w * 0.24).min(380.0 * dpi);
+            let max_dy = ((stage_avail_h - hero_h) * 0.44).max(14.0);
+            let x = cx + (1.0 - theta.cos()) * arc_rx + offset.abs() * (14.0 * dpi);
+            let y = cy + (theta.sin() * (max_dy * 1.15)).clamp(-max_dy, max_dy);
+            let scale = (0.76 + 0.24 * focus - abs_off * 0.045).clamp(0.56, 1.0);
+            let rot = (-offset * 6.5).clamp(-26.0, 26.0);
+            let op = (1.0 - (abs_off - 1.5).max(0.0) * 0.28).clamp(0.14, 1.0);
+            CardPose {
+                x,
+                y,
+                w: hero_w,
+                h: hero_h,
+                scale,
+                rot,
+                skew_x: 0.0,
+                tilt_y: 0.0,
+                corner_rad: if is_clean { 3.0 * dpi } else { radius_card },
+                border_px: if is_clean { 0.0 } else { (0.8 + 1.1 * hero_weight) * dpi },
+                opacity: op,
+                depth_dim: (0.44 + 0.56 * focus).clamp(0.36, 1.0),
+                z: 220 - (abs_off * 30.0) as i32,
                 is_hero,
                 hero_weight,
             }
@@ -6536,5 +6630,10 @@ mod tests {
         let sc = crate::shaders::get_shader_bytecodes().expect("HLSL shaders must compile cleanly");
         assert!(!sc.trans_vs.is_empty() && !sc.trans_ps.is_empty());
         assert!(!sc.picker_vs.is_empty() && !sc.picker_ps.is_empty());
+    }
+
+    #[test]
+    fn all_picker_styles_pass_no_overlap_layout_check() {
+        self_test_picker_layout().expect("All 6 picker styles must stay inside non-overlapping stage bounds");
     }
 }

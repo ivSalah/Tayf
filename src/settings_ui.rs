@@ -1413,32 +1413,37 @@ impl SettingsApp {
             self.draw_live_look_card(ui);
         }
 
-        if settings_card_matches(query, "picker layout style coverflow cards orbit") {
+        if settings_card_matches(
+            query,
+            "picker layout style coverflow cards orbit accordion film roll radial fan",
+        ) {
             Self::show_card(ui, |ui| {
                 Self::card_header(
                     ui,
                     "Picker layout",
                     "Hover any style tile to preview its motion. Press S in the picker to cycle.",
                 );
-                let cols = PickerStyle::ALL.len();
+                let cols = 3usize;
                 let gap = 12.0;
                 let tile_w = ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32)
                     .max(140.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for &st in PickerStyle::ALL {
-                        if self.style_tile(
-                            ui,
-                            st,
-                            self.cfg.picker_style == st,
-                            tile_w,
-                            needs_repaint,
-                        ) {
-                            self.cfg.picker_style = st;
-                            dirty = true;
+                for row in PickerStyle::ALL.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for &st in row {
+                            if self.style_tile(
+                                ui,
+                                st,
+                                self.cfg.picker_style == st,
+                                tile_w,
+                                needs_repaint,
+                            ) {
+                                self.cfg.picker_style = st;
+                                dirty = true;
+                            }
                         }
-                    }
-                });
+                    });
+                }
             });
         }
 
@@ -2072,6 +2077,53 @@ fn draw_style_preview(
                 let cy = c.y + (1.0 - depth) * (h * 0.22);
                 let alpha = (0.30 + 0.70 * depth).clamp(0.25, 1.0);
                 draw_mini_card(cx, cy, cw, ch, alpha, is_hero);
+            }
+        }
+        PickerStyle::Accordion => {
+            let open_w = w * 0.36;
+            let slim_w = w * 0.085;
+            let gap = 3.0;
+            let ch = h * 0.78;
+            for k in [-3i32, 3, -2, 2, -1, 1, 0] {
+                let off = k as f32 + shift;
+                let a = off.abs();
+                let exp_f = (-(off * off) * 2.6).exp();
+                let cw = slim_w + (open_w - slim_w) * exp_f;
+                let first = a.min(1.0);
+                let rest = (a - 1.0).max(0.0);
+                let cx = c.x + off.signum() * (first * (0.5 * (open_w + slim_w) + gap) + rest * (slim_w + gap));
+                let alpha = (0.45 + 0.55 * exp_f).clamp(0.32, 1.0);
+                draw_mini_card(cx, c.y, cw, ch, alpha, a < 0.45);
+            }
+        }
+        PickerStyle::FilmRoll => {
+            let fw = w * 0.28;
+            let fh = h * 0.56;
+            let step = fw + 4.5;
+            for k in [-2i32, 2, -1, 1, 0] {
+                let off = k as f32 + shift;
+                let a = off.abs();
+                let f = (-(off * off) * 2.4).exp();
+                let sc = 0.90 + 0.14 * f;
+                let cx = c.x + off * step;
+                let cy = c.y - 2.5 * f;
+                let alpha = (0.42 + 0.58 * f).clamp(0.30, 1.0);
+                draw_mini_card(cx, cy, fw * sc, fh * sc, alpha, a < 0.45);
+            }
+        }
+        PickerStyle::RadialFan => {
+            let fw = w * 0.36;
+            let fh = h * 0.40;
+            for k in [-2i32, 2, -1, 1, 0] {
+                let off = k as f32 + shift;
+                let a = off.abs();
+                let f = (-(off * off) * 2.2).exp();
+                let th = off * 0.34;
+                let cx = c.x + (1.0 - th.cos()) * (w * 0.24) + a * 3.0;
+                let cy = c.y + th.sin() * (h * 0.34);
+                let sc = (0.76 + 0.24 * f).clamp(0.60, 1.0);
+                let alpha = (0.35 + 0.65 * f).clamp(0.28, 1.0);
+                draw_mini_card(cx, cy, fw * sc, fh * sc, alpha, a < 0.45);
             }
         }
     }
