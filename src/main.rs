@@ -209,6 +209,15 @@ fn run_self_test(out_path: Option<&str>) {
         }
     }
 
+    // 12. Verify picker chrome (day, date, search, toggle, bottom bar) never overlaps cards at any resolution/DPI.
+    match picker::self_test_picker_layout() {
+        Ok(()) => lines.push("PICKER_LAYOUT_NO_OVERLAP=OK (12 res/DPI x 3 styles x 2 edge modes)".into()),
+        Err(e) => {
+            lines.push(format!("PICKER_LAYOUT_NO_OVERLAP=FAIL ({e})"));
+            ok = false;
+        }
+    }
+
     lines.push(format!("RESULT={}", if ok { "PASS" } else { "FAIL" }));
     let report = lines.join("\n");
     if let Some(p) = out_path {

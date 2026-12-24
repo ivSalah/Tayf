@@ -26,9 +26,9 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1RenderTarget, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT,
+    D2D1CreateFactory, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
 use windows::Win32::Graphics::Direct3D11::{
@@ -896,6 +896,8 @@ fn run_picker_loop(
             Ok(brush_muted),
             Ok(brush_accent),
             Ok(brush_accent_fill),
+            Ok(brush_shadow),
+            Ok(brush_hover_fill),
         ) = (
             d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: RGB_SURFACE.0, g: RGB_SURFACE.1, b: RGB_SURFACE.2, a: 0.88 }, None),
             d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: RGB_BORDER.0, g: RGB_BORDER.1, b: RGB_BORDER.2, a: 0.95 }, None),
@@ -903,6 +905,8 @@ fn run_picker_loop(
             d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: RGB_MUTED.0, g: RGB_MUTED.1, b: RGB_MUTED.2, a: 0.90 }, None),
             d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: DEFAULT_ACCENT[0], g: DEFAULT_ACCENT[1], b: DEFAULT_ACCENT[2], a: 0.90 }, None),
             d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: DEFAULT_ACCENT[0], g: DEFAULT_ACCENT[1], b: DEFAULT_ACCENT[2], a: 0.20 }, None),
+            d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.45 }, None),
+            d2d_rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.08 }, None),
         ) else {
             let _ = DestroyWindow(hwnd);
             return PickerExitAction::None;
@@ -919,7 +923,7 @@ fn run_picker_loop(
 
         let wf = w as f32;
         let hf = h as f32;
-        let day_px = (34.0 * dpi).min(hf * 0.044);
+        let layout = compute_picker_layout(wf, hf, dpi);
 
         let Ok(fmt_day): Result<IDWriteTextFormat, _> = dwrite.CreateTextFormat(
             PCWSTR(font_light.as_ptr()),
@@ -927,7 +931,7 @@ fn run_picker_loop(
             DWRITE_FONT_WEIGHT_LIGHT,
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
-            day_px,
+            layout.day_px,
             PCWSTR(locale.as_ptr()),
         ) else {
             let _ = DestroyWindow(hwnd);
@@ -942,7 +946,7 @@ fn run_picker_loop(
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
-            11.5 * dpi,
+            layout.date_px,
             PCWSTR(locale.as_ptr()),
         ) else {
             let _ = DestroyWindow(hwnd);
@@ -951,13 +955,28 @@ fn run_picker_loop(
         let _ = fmt_date.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         let _ = fmt_date.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
+        let Ok(fmt_time): Result<IDWriteTextFormat, _> = dwrite.CreateTextFormat(
+            PCWSTR(font_segoe.as_ptr()),
+            None,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            layout.time_px,
+            PCWSTR(locale.as_ptr()),
+        ) else {
+            let _ = DestroyWindow(hwnd);
+            return PickerExitAction::None;
+        };
+        let _ = fmt_time.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        let _ = fmt_time.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
         let Ok(fmt_title): Result<IDWriteTextFormat, _> = dwrite.CreateTextFormat(
             PCWSTR(font_segoe.as_ptr()),
             None,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
-            14.5 * dpi,
+            14.5 * layout.scale,
             PCWSTR(locale.as_ptr()),
         ) else {
             let _ = DestroyWindow(hwnd);
@@ -972,7 +991,7 @@ fn run_picker_loop(
             DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
-            13.0 * dpi,
+            layout.meta_px,
             PCWSTR(locale.as_ptr()),
         ) else {
             let _ = DestroyWindow(hwnd);
@@ -987,7 +1006,7 @@ fn run_picker_loop(
             DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
-            13.0 * dpi,
+            layout.search_px,
             PCWSTR(locale.as_ptr()),
         ) else {
             let _ = DestroyWindow(hwnd);
@@ -996,20 +1015,50 @@ fn run_picker_loop(
         let _ = fmt_search.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         let _ = fmt_search.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-        let Ok(fmt_hint): Result<IDWriteTextFormat, _> = dwrite.CreateTextFormat(
+        let Ok(fmt_seg): Result<IDWriteTextFormat, _> = dwrite.CreateTextFormat(
             PCWSTR(font_segoe.as_ptr()),
             None,
-            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
-            11.5 * dpi,
+            layout.seg_px,
             PCWSTR(locale.as_ptr()),
         ) else {
             let _ = DestroyWindow(hwnd);
             return PickerExitAction::None;
         };
-        let _ = fmt_hint.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        let _ = fmt_hint.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let _ = fmt_seg.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        let _ = fmt_seg.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        let Ok(fmt_hint_key): Result<IDWriteTextFormat, _> = dwrite.CreateTextFormat(
+            PCWSTR(font_segoe.as_ptr()),
+            None,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            layout.hint_key_px,
+            PCWSTR(locale.as_ptr()),
+        ) else {
+            let _ = DestroyWindow(hwnd);
+            return PickerExitAction::None;
+        };
+        let _ = fmt_hint_key.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        let _ = fmt_hint_key.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        let Ok(fmt_hint_lbl): Result<IDWriteTextFormat, _> = dwrite.CreateTextFormat(
+            PCWSTR(font_segoe.as_ptr()),
+            None,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            layout.hint_lbl_px,
+            PCWSTR(locale.as_ptr()),
+        ) else {
+            let _ = DestroyWindow(hwnd);
+            return PickerExitAction::None;
+        };
+        let _ = fmt_hint_lbl.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        let _ = fmt_hint_lbl.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
@@ -1086,73 +1135,20 @@ fn run_picker_loop(
         let mut running = true;
         let mut msg = MSG::default();
 
-        // Compute static responsive chrome rects scaled by DPI.
-        let cx = wf * 0.5;
-        let header_top = (hf * 0.052).clamp(24.0 * dpi, 76.0 * dpi);
-        let day_rect = D2D_RECT_F {
-            left: cx - 320.0 * dpi,
-            top: header_top,
-            right: cx + 320.0 * dpi,
-            bottom: header_top + day_px * 1.28,
-        };
-        let date_rect = D2D_RECT_F {
-            left: cx - 180.0 * dpi,
-            top: day_rect.bottom + 2.0 * dpi,
-            right: cx + 180.0 * dpi,
-            bottom: day_rect.bottom + 20.0 * dpi,
-        };
-        let time_rect = D2D_RECT_F {
-            left: cx - 180.0 * dpi,
-            top: date_rect.bottom,
-            right: cx + 180.0 * dpi,
-            bottom: date_rect.bottom + 18.0 * dpi,
-        };
-
-        let search_w = (320.0 * dpi).min(wf * 0.44);
-        let search_h = 38.0 * dpi;
-        let search_rect = D2D_RECT_F {
-            left: cx - search_w * 0.5,
-            top: time_rect.bottom + 14.0 * dpi,
-            right: cx + search_w * 0.5,
-            bottom: time_rect.bottom + 14.0 * dpi + search_h,
-        };
-
-        // Top-right clickable Local / Wallhaven segmented toggle
-        let seg_h = 38.0 * dpi;
-        let seg_local_w = 78.0 * dpi;
-        let seg_wh_w = 104.0 * dpi;
-        let seg_pad = 3.0 * dpi;
-        let seg_total_w = seg_local_w + seg_wh_w + seg_pad * 2.0;
-        let seg_right = wf - 28.0 * dpi;
-        let seg_top = 24.0 * dpi;
-        let seg_outer = D2D_RECT_F {
-            left: seg_right - seg_total_w,
-            top: seg_top,
-            right: seg_right,
-            bottom: seg_top + seg_h,
-        };
-        let seg_local_rect = D2D_RECT_F {
-            left: seg_outer.left + seg_pad,
-            top: seg_outer.top + seg_pad,
-            right: seg_outer.left + seg_pad + seg_local_w,
-            bottom: seg_outer.bottom - seg_pad,
-        };
-        let seg_wh_rect = D2D_RECT_F {
-            left: seg_local_rect.right,
-            top: seg_outer.top + seg_pad,
-            right: seg_outer.right - seg_pad,
-            bottom: seg_outer.bottom - seg_pad,
-        };
-
-        // Quiet bottom metadata + keycap hint bar
-        let bottom_meta_top = hf - 82.0 * dpi;
-        let bottom_hints_top = hf - 42.0 * dpi;
-
-        // Vertical stage region strictly between search box and bottom metadata (never overlaps!)
-        let stage_top = search_rect.bottom + 18.0 * dpi;
-        let stage_bottom = bottom_meta_top - 18.0 * dpi;
-        let stage_avail_h = (stage_bottom - stage_top).max(200.0);
-        let cy = (stage_top + stage_bottom) * 0.5;
+        // Unpack verified non-overlapping responsive layout rects.
+        let cx = layout.cx;
+        let cy = layout.cy;
+        let day_rect = layout.day_rect;
+        let date_rect = layout.date_rect;
+        let time_rect = layout.time_rect;
+        let search_rect = layout.search_rect;
+        let seg_outer = layout.seg_outer;
+        let seg_local_rect = layout.seg_local_rect;
+        let seg_wh_rect = layout.seg_wh_rect;
+        let bottom_meta_rect = layout.bottom_meta_rect;
+        let bottom_hints_rect = layout.bottom_hints_rect;
+        let stage_avail_h = layout.stage_avail_h;
+        let ui_s = layout.scale;
 
         let rebuild_filter = |all: &[PickerItem],
                               cfg: &AppConfig,
@@ -2261,31 +2257,66 @@ fn run_picker_loop(
             ctx.OMSetRenderTargets(None, None);
             ctx.Flush();
 
-            // Direct2D / DirectWrite crisp chrome pass (exact palette, DPI scaled, measured layouts)
-            brush_surface.SetColor(&D2D1_COLOR_F { r: RGB_SURFACE.0, g: RGB_SURFACE.1, b: RGB_SURFACE.2, a: 0.84 * open_ease });
-            brush_border.SetColor(&D2D1_COLOR_F { r: RGB_BORDER.0, g: RGB_BORDER.1, b: RGB_BORDER.2, a: 0.92 * open_ease });
-            brush_text.SetColor(&D2D1_COLOR_F { r: RGB_TEXT.0, g: RGB_TEXT.1, b: RGB_TEXT.2, a: 0.96 * open_ease });
-            brush_muted.SetColor(&D2D1_COLOR_F { r: RGB_MUTED.0, g: RGB_MUTED.1, b: RGB_MUTED.2, a: 0.86 * open_ease });
-            brush_accent.SetColor(&D2D1_COLOR_F { r: cur_accent[0], g: cur_accent[1], b: cur_accent[2], a: 0.88 * open_ease });
-            brush_accent_fill.SetColor(&D2D1_COLOR_F { r: cur_accent[0], g: cur_accent[1], b: cur_accent[2], a: 0.22 * open_ease });
+            // Direct2D / DirectWrite crisp chrome pass (exact palette, DPI scaled, soft text shadows)
+            let surface_alpha = if cfg.background_blur { 0.84 } else { 0.89 };
+            let shadow_strength = if cfg.background_blur { 0.42 } else { 0.62 };
+            brush_surface.SetColor(&D2D1_COLOR_F { r: RGB_SURFACE.0, g: RGB_SURFACE.1, b: RGB_SURFACE.2, a: surface_alpha * open_ease });
+            brush_border.SetColor(&D2D1_COLOR_F { r: RGB_BORDER.0, g: RGB_BORDER.1, b: RGB_BORDER.2, a: 0.94 * open_ease });
+            brush_text.SetColor(&D2D1_COLOR_F { r: RGB_TEXT.0, g: RGB_TEXT.1, b: RGB_TEXT.2, a: 0.98 * open_ease });
+            brush_muted.SetColor(&D2D1_COLOR_F { r: RGB_MUTED.0, g: RGB_MUTED.1, b: RGB_MUTED.2, a: 0.92 * open_ease });
+            brush_accent.SetColor(&D2D1_COLOR_F { r: cur_accent[0], g: cur_accent[1], b: cur_accent[2], a: 0.90 * open_ease });
+            brush_accent_fill.SetColor(&D2D1_COLOR_F { r: cur_accent[0], g: cur_accent[1], b: cur_accent[2], a: 0.24 * open_ease });
+            brush_hover_fill.SetColor(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.08 * open_ease });
 
             d2d_rt.BeginDraw();
 
-            // 1. Centered top clock header: large spaced day name, date, time.
+            // 1. Centered top clock header: large spaced day name, date, time with soft shadow.
             let day_w: Vec<u16> = clock_header.0.encode_utf16().collect();
             let date_w: Vec<u16> = clock_header.1.encode_utf16().collect();
             let time_w: Vec<u16> = clock_header.2.encode_utf16().collect();
-            d2d_rt.DrawText(&day_w, &fmt_day, &day_rect, &brush_text, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
-            d2d_rt.DrawText(&date_w, &fmt_date, &date_rect, &brush_text, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
-            d2d_rt.DrawText(&time_w, &fmt_hint, &time_rect, &brush_muted, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            draw_text_soft_shadow(
+                &d2d_rt,
+                &day_w,
+                &fmt_day,
+                day_rect,
+                &brush_text,
+                &brush_shadow,
+                ui_s,
+                shadow_strength * open_ease,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+            draw_text_soft_shadow(
+                &d2d_rt,
+                &date_w,
+                &fmt_date,
+                date_rect,
+                &brush_text,
+                &brush_shadow,
+                ui_s * 0.85,
+                shadow_strength * open_ease,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+            draw_text_soft_shadow(
+                &d2d_rt,
+                &time_w,
+                &fmt_time,
+                time_rect,
+                &brush_text,
+                &brush_shadow,
+                ui_s * 0.82,
+                shadow_strength * 0.92 * open_ease,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
 
-            // 2. Clickable search box under the clock.
-            let search_rr = D2D1_ROUNDED_RECT { rect: search_rect, radiusX: radius_ctrl, radiusY: radius_ctrl };
+            // 2. Clickable search box under the clock (soft shadow so it lifts cleanly off bright wallpapers).
+            let ctrl_rad = (10.0 * ui_s).min(radius_ctrl);
+            draw_rounded_soft_shadow(&d2d_rt, search_rect, ctrl_rad, &brush_shadow, ui_s, shadow_strength * 0.65 * open_ease);
+            let search_rr = D2D1_ROUNDED_RECT { rect: search_rect, radiusX: ctrl_rad, radiusY: ctrl_rad };
             d2d_rt.FillRoundedRectangle(&search_rr, &brush_surface);
             d2d_rt.DrawRoundedRectangle(
                 &search_rr,
                 if is_searching { &brush_accent } else { &brush_border },
-                if is_searching { 1.4 * dpi } else { 1.0 * dpi },
+                if is_searching { 1.4 * ui_s } else { 1.0 * ui_s },
                 None,
             );
             let search_display = if is_searching {
@@ -2298,9 +2329,9 @@ fn run_picker_loop(
                 "Search wallpapers...".into()
             };
             let search_inner = D2D_RECT_F {
-                left: search_rect.left + 14.0 * dpi,
+                left: search_rect.left + 14.0 * ui_s,
                 top: search_rect.top,
-                right: search_rect.right - 14.0 * dpi,
+                right: search_rect.right - 14.0 * ui_s,
                 bottom: search_rect.bottom,
             };
             let search_w_u16: Vec<u16> = search_display.encode_utf16().collect();
@@ -2314,26 +2345,35 @@ fn run_picker_loop(
             );
 
             // 3. Clickable Local / Wallhaven segmented toggle (top-right).
-            let seg_rr = D2D1_ROUNDED_RECT { rect: seg_outer, radiusX: radius_ctrl, radiusY: radius_ctrl };
+            draw_rounded_soft_shadow(&d2d_rt, seg_outer, ctrl_rad, &brush_shadow, ui_s, shadow_strength * 0.65 * open_ease);
+            let seg_rr = D2D1_ROUNDED_RECT { rect: seg_outer, radiusX: ctrl_rad, radiusY: ctrl_rad };
             d2d_rt.FillRoundedRectangle(&seg_rr, &brush_surface);
-            d2d_rt.DrawRoundedRectangle(&seg_rr, &brush_border, 1.0 * dpi, None);
+            d2d_rt.DrawRoundedRectangle(&seg_rr, &brush_border, 1.0 * ui_s, None);
+            let inner_rad = (ctrl_rad - 2.0 * ui_s).max(4.0);
+            if cfg.source_mode != SourceMode::Local && rect_contains(seg_local_rect, mouse_x, mouse_y) {
+                let hover_rr = D2D1_ROUNDED_RECT { rect: seg_local_rect, radiusX: inner_rad, radiusY: inner_rad };
+                d2d_rt.FillRoundedRectangle(&hover_rr, &brush_hover_fill);
+            } else if cfg.source_mode != SourceMode::Wallhaven && rect_contains(seg_wh_rect, mouse_x, mouse_y) {
+                let hover_rr = D2D1_ROUNDED_RECT { rect: seg_wh_rect, radiusX: inner_rad, radiusY: inner_rad };
+                d2d_rt.FillRoundedRectangle(&hover_rr, &brush_hover_fill);
+            }
             let active_seg_rect = match cfg.source_mode {
                 SourceMode::Local => seg_local_rect,
                 SourceMode::Wallhaven => seg_wh_rect,
             };
             let active_seg_rr = D2D1_ROUNDED_RECT {
                 rect: active_seg_rect,
-                radiusX: (radius_ctrl - 2.0 * dpi).max(4.0),
-                radiusY: (radius_ctrl - 2.0 * dpi).max(4.0),
+                radiusX: inner_rad,
+                radiusY: inner_rad,
             };
             d2d_rt.FillRoundedRectangle(&active_seg_rr, &brush_accent_fill);
-            d2d_rt.DrawRoundedRectangle(&active_seg_rr, &brush_accent, 1.0 * dpi, None);
+            d2d_rt.DrawRoundedRectangle(&active_seg_rr, &brush_accent, 1.0 * ui_s, None);
 
             let local_u16: Vec<u16> = "Local".encode_utf16().collect();
             let wh_u16: Vec<u16> = "Wallhaven".encode_utf16().collect();
             d2d_rt.DrawText(
                 &local_u16,
-                &fmt_hint,
+                &fmt_seg,
                 &seg_local_rect,
                 if cfg.source_mode == SourceMode::Local { &brush_text } else { &brush_muted },
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
@@ -2341,7 +2381,7 @@ fn run_picker_loop(
             );
             d2d_rt.DrawText(
                 &wh_u16,
-                &fmt_hint,
+                &fmt_seg,
                 &seg_wh_rect,
                 if cfg.source_mode == SourceMode::Wallhaven { &brush_text } else { &brush_muted },
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
@@ -2396,29 +2436,31 @@ fn run_picker_loop(
                     }
                 };
 
-                let card_w = (440.0 * dpi).min(wf - 48.0 * dpi);
-                let card_h = 184.0 * dpi;
+                let card_w = (440.0 * ui_s).min(wf - 48.0 * ui_s);
+                let card_h = (184.0 * ui_s).min(stage_avail_h * 0.90);
                 let card_r = D2D_RECT_F {
                     left: cx - card_w * 0.5,
                     top: cy - card_h * 0.5,
                     right: cx + card_w * 0.5,
                     bottom: cy + card_h * 0.5,
                 };
-                let card_rr = D2D1_ROUNDED_RECT { rect: card_r, radiusX: radius_card, radiusY: radius_card };
+                let state_rad = (16.0 * ui_s).min(radius_card);
+                draw_rounded_soft_shadow(&d2d_rt, card_r, state_rad, &brush_shadow, ui_s, shadow_strength * 0.75 * open_ease);
+                let card_rr = D2D1_ROUNDED_RECT { rect: card_r, radiusX: state_rad, radiusY: state_rad };
                 d2d_rt.FillRoundedRectangle(&card_rr, &brush_surface);
-                d2d_rt.DrawRoundedRectangle(&card_rr, &brush_border, 1.0 * dpi, None);
+                d2d_rt.DrawRoundedRectangle(&card_rr, &brush_border, 1.0 * ui_s, None);
 
                 let title_r = D2D_RECT_F {
-                    left: card_r.left + 20.0 * dpi,
-                    top: card_r.top + 22.0 * dpi,
-                    right: card_r.right - 20.0 * dpi,
-                    bottom: card_r.top + 48.0 * dpi,
+                    left: card_r.left + 20.0 * ui_s,
+                    top: card_r.top + 20.0 * ui_s,
+                    right: card_r.right - 20.0 * ui_s,
+                    bottom: card_r.top + 46.0 * ui_s,
                 };
                 let sub_r = D2D_RECT_F {
-                    left: card_r.left + 24.0 * dpi,
-                    top: card_r.top + 52.0 * dpi,
-                    right: card_r.right - 24.0 * dpi,
-                    bottom: card_r.top + 104.0 * dpi,
+                    left: card_r.left + 24.0 * ui_s,
+                    top: card_r.top + 50.0 * ui_s,
+                    right: card_r.right - 24.0 * ui_s,
+                    bottom: (card_r.bottom - 72.0 * ui_s).max(card_r.top + 74.0 * ui_s),
                 };
                 let t_u16: Vec<u16> = st_title.encode_utf16().collect();
                 d2d_rt.DrawText(&t_u16, &fmt_title, &title_r, &brush_text, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
@@ -2438,40 +2480,42 @@ fn run_picker_loop(
                     );
                 }
 
-                let btn_w = 176.0 * dpi;
-                let btn_h = 44.0 * dpi;
+                let btn_w = 176.0 * ui_s;
+                let btn_h = (44.0 * ui_s).min(card_h * 0.30);
                 let btn_r = D2D_RECT_F {
                     left: cx - btn_w * 0.5,
-                    top: card_r.bottom - btn_h - 22.0 * dpi,
+                    top: card_r.bottom - btn_h - 18.0 * ui_s,
                     right: cx + btn_w * 0.5,
-                    bottom: card_r.bottom - 22.0 * dpi,
+                    bottom: card_r.bottom - 18.0 * ui_s,
                 };
-                let btn_rr = D2D1_ROUNDED_RECT { rect: btn_r, radiusX: radius_ctrl, radiusY: radius_ctrl };
+                let btn_rr = D2D1_ROUNDED_RECT { rect: btn_r, radiusX: ctrl_rad, radiusY: ctrl_rad };
                 d2d_rt.FillRoundedRectangle(&btn_rr, &brush_accent_fill);
-                d2d_rt.DrawRoundedRectangle(&btn_rr, &brush_accent, 1.1 * dpi, None);
+                d2d_rt.DrawRoundedRectangle(&btn_rr, &brush_accent, 1.1 * ui_s, None);
                 let b_u16: Vec<u16> = st_btn_label.encode_utf16().collect();
                 d2d_rt.DrawText(&b_u16, &fmt_body, &btn_r, &brush_text, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
                 state_btn_hit = Some((btn_r, st_action));
             }
 
-            // 5. Quiet bottom metadata (name, position, resolution) or download progress.
+            // 5. Quiet bottom metadata (name, position, resolution) or download progress, with soft shadow.
+            let meta_h = bottom_meta_rect.bottom - bottom_meta_rect.top;
             if let Some(ref dl) = download_status {
-                if let Some((layout, m)) = create_text_layout(&dwrite, &fmt_body, dl, wf - 64.0 * dpi, 28.0 * dpi, false) {
-                    let pill_w = (m.width + 36.0 * dpi).clamp(180.0 * dpi, wf - 48.0 * dpi);
+                if let Some((dl_layout, m)) = create_text_layout(&dwrite, &fmt_body, dl, wf - 64.0 * ui_s, meta_h, false) {
+                    let pill_w = (m.width + 36.0 * ui_s).clamp(180.0 * ui_s, wf - 48.0 * ui_s);
                     let pill_r = D2D_RECT_F {
                         left: cx - pill_w * 0.5,
-                        top: bottom_meta_top,
+                        top: bottom_meta_rect.top - 2.0 * ui_s,
                         right: cx + pill_w * 0.5,
-                        bottom: bottom_meta_top + 30.0 * dpi,
+                        bottom: bottom_meta_rect.bottom + 2.0 * ui_s,
                     };
-                    let rr = D2D1_ROUNDED_RECT { rect: pill_r, radiusX: radius_ctrl, radiusY: radius_ctrl };
+                    draw_rounded_soft_shadow(&d2d_rt, pill_r, ctrl_rad, &brush_shadow, ui_s, shadow_strength * 0.65 * open_ease);
+                    let rr = D2D1_ROUNDED_RECT { rect: pill_r, radiusX: ctrl_rad, radiusY: ctrl_rad };
                     d2d_rt.FillRoundedRectangle(&rr, &brush_surface);
-                    d2d_rt.DrawRoundedRectangle(&rr, &brush_accent, 1.0 * dpi, None);
-                    let _ = layout.SetMaxWidth(pill_w - 20.0 * dpi);
-                    let _ = layout.SetMaxHeight(30.0 * dpi);
+                    d2d_rt.DrawRoundedRectangle(&rr, &brush_accent, 1.0 * ui_s, None);
+                    let _ = dl_layout.SetMaxWidth(pill_w - 20.0 * ui_s);
+                    let _ = dl_layout.SetMaxHeight(pill_r.bottom - pill_r.top);
                     d2d_rt.DrawTextLayout(
-                        D2D_POINT_2F { x: pill_r.left + 10.0 * dpi, y: pill_r.top },
-                        &layout,
+                        D2D_POINT_2F { x: pill_r.left + 10.0 * ui_s, y: pill_r.top },
+                        &dl_layout,
                         &brush_text,
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
                     );
@@ -2489,49 +2533,46 @@ fn run_picker_loop(
                 } else {
                     format!("{}{}   ·   {} / {}   ·   {}", star, it.name, ci + 1, count, it.resolution_label)
                 };
-                if let Some((layout, _)) = create_text_layout(
+                if let Some((meta_layout, _)) = create_text_layout(
                     &dwrite,
                     &fmt_body,
                     &meta_line,
-                    wf - 96.0 * dpi,
-                    26.0 * dpi,
+                    bottom_meta_rect.right - bottom_meta_rect.left,
+                    meta_h,
                     false,
                 ) {
-                    d2d_rt.DrawTextLayout(
-                        D2D_POINT_2F { x: 48.0 * dpi, y: bottom_meta_top + 2.0 * dpi },
-                        &layout,
+                    draw_layout_soft_shadow(
+                        &d2d_rt,
+                        &meta_layout,
+                        D2D_POINT_2F { x: bottom_meta_rect.left, y: bottom_meta_rect.top },
                         &brush_text,
+                        &brush_shadow,
+                        ui_s * 0.85,
+                        shadow_strength * open_ease,
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
                     );
                 }
             }
 
-            // 6. Quiet bottom keycap hints measured exactly with DirectWrite.
-            let style_lbl = cfg.picker_style.name();
-            let trans_lbl = cfg.transition.name();
-            let mut keycaps: Vec<(&str, &str)> = vec![
+            // 6. Short, larger bottom keycap hint bar (5 calm actions, soft shadow on labels & pills).
+            let keycaps: [(&str, &str); 5] = [
                 ("← →", "Browse"),
                 ("Enter", "Apply"),
-                ("S", style_lbl),
-                ("T", trans_lbl),
-                ("W", "Source"),
+                ("V", "Favorite"),
                 ("C", "Settings"),
                 ("Esc", "Close"),
             ];
-            if mon_count > 1 {
-                keycaps.insert(5, ("M", if cfg.target_monitor < 0 { "All" } else { "Monitor" }));
-            }
 
-            let cap_h = 22.0 * dpi;
-            let cap_pad_x = 7.0 * dpi;
-            let key_label_gap = 5.0 * dpi;
-            let item_gap = 14.0 * dpi;
+            let cap_h = bottom_hints_rect.bottom - bottom_hints_rect.top;
+            let cap_pad_x = 9.0 * ui_s;
+            let key_label_gap = 7.0 * ui_s;
+            let item_gap = 20.0 * ui_s;
             let mut measured_caps = Vec::with_capacity(keycaps.len());
             let mut total_hints_w = 0.0f32;
             for (k, lbl) in &keycaps {
                 if let (Some((kl, km)), Some((ll, lm))) = (
-                    create_text_layout(&dwrite, &fmt_hint, k, 120.0 * dpi, cap_h, false),
-                    create_text_layout(&dwrite, &fmt_hint, lbl, 140.0 * dpi, cap_h, false),
+                    create_text_layout(&dwrite, &fmt_hint_key, k, 120.0 * ui_s, cap_h, false),
+                    create_text_layout(&dwrite, &fmt_hint_lbl, lbl, 140.0 * ui_s, cap_h, false),
                 ) {
                     let kw = km.width + cap_pad_x * 2.0;
                     let lw = lm.width;
@@ -2543,21 +2584,22 @@ fn run_picker_loop(
             if measured_caps.len() > 1 {
                 total_hints_w += item_gap * (measured_caps.len() - 1) as f32;
             }
-            let mut x_cur = (cx - total_hints_w * 0.5).max(16.0 * dpi);
-            let cap_r_px = 6.0 * dpi;
+            let mut x_cur = (cx - total_hints_w * 0.5).max(16.0 * ui_s);
+            let cap_r_px = 7.0 * ui_s;
             for (kl, kw, ll, lw) in measured_caps {
-                if x_cur + kw + key_label_gap + lw > wf - 16.0 * dpi {
+                if x_cur + kw + key_label_gap + lw > wf - 16.0 * ui_s {
                     break;
                 }
                 let kr = D2D_RECT_F {
                     left: x_cur,
-                    top: bottom_hints_top,
+                    top: bottom_hints_rect.top,
                     right: x_cur + kw,
-                    bottom: bottom_hints_top + cap_h,
+                    bottom: bottom_hints_rect.bottom,
                 };
+                draw_rounded_soft_shadow(&d2d_rt, kr, cap_r_px, &brush_shadow, ui_s * 0.85, shadow_strength * 0.55 * open_ease);
                 let krr = D2D1_ROUNDED_RECT { rect: kr, radiusX: cap_r_px, radiusY: cap_r_px };
                 d2d_rt.FillRoundedRectangle(&krr, &brush_surface);
-                d2d_rt.DrawRoundedRectangle(&krr, &brush_border, 1.0 * dpi, None);
+                d2d_rt.DrawRoundedRectangle(&krr, &brush_border, 1.0 * ui_s, None);
                 let _ = kl.SetMaxWidth(kw);
                 let _ = kl.SetMaxHeight(cap_h);
                 d2d_rt.DrawTextLayout(
@@ -2569,10 +2611,14 @@ fn run_picker_loop(
 
                 let _ = ll.SetMaxWidth(lw + 2.0);
                 let _ = ll.SetMaxHeight(cap_h);
-                d2d_rt.DrawTextLayout(
-                    D2D_POINT_2F { x: kr.right + key_label_gap, y: kr.top },
+                draw_layout_soft_shadow(
+                    &d2d_rt,
                     &ll,
-                    &brush_muted,
+                    D2D_POINT_2F { x: kr.right + key_label_gap, y: kr.top },
+                    &brush_text,
+                    &brush_shadow,
+                    ui_s * 0.85,
+                    shadow_strength * open_ease,
                     D2D1_DRAW_TEXT_OPTIONS_NONE,
                 );
                 x_cur += kw + key_label_gap + lw + item_gap;
@@ -2580,26 +2626,28 @@ fn run_picker_loop(
 
             // 7. Quiet transient toast (top-left, never covers clock or search box).
             if now < toast_until && !toast_text.is_empty() {
+                let max_toast_w = (day_rect.left - 44.0 * ui_s).clamp(160.0 * ui_s, wf * 0.36);
                 if let Some((tl, tm)) = create_text_layout(
                     &dwrite,
                     &fmt_body,
                     &toast_text,
-                    (wf * 0.42).max(200.0 * dpi),
-                    34.0 * dpi,
+                    max_toast_w,
+                    34.0 * ui_s,
                     false,
                 ) {
-                    let tw = tm.width + 28.0 * dpi;
+                    let tw = (tm.width + 28.0 * ui_s).min(max_toast_w + 16.0 * ui_s);
                     let tr = D2D_RECT_F {
-                        left: 28.0 * dpi,
-                        top: 24.0 * dpi,
-                        right: 28.0 * dpi + tw,
-                        bottom: 24.0 * dpi + 38.0 * dpi,
+                        left: 24.0 * ui_s,
+                        top: seg_outer.top,
+                        right: 24.0 * ui_s + tw,
+                        bottom: seg_outer.top + (seg_outer.bottom - seg_outer.top),
                     };
-                    let trr = D2D1_ROUNDED_RECT { rect: tr, radiusX: radius_ctrl, radiusY: radius_ctrl };
+                    draw_rounded_soft_shadow(&d2d_rt, tr, ctrl_rad, &brush_shadow, ui_s, shadow_strength * 0.60 * open_ease);
+                    let trr = D2D1_ROUNDED_RECT { rect: tr, radiusX: ctrl_rad, radiusY: ctrl_rad };
                     d2d_rt.FillRoundedRectangle(&trr, &brush_surface);
-                    d2d_rt.DrawRoundedRectangle(&trr, &brush_border, 1.0 * dpi, None);
+                    d2d_rt.DrawRoundedRectangle(&trr, &brush_border, 1.0 * ui_s, None);
                     let _ = tl.SetMaxWidth(tw);
-                    let _ = tl.SetMaxHeight(38.0 * dpi);
+                    let _ = tl.SetMaxHeight(tr.bottom - tr.top);
                     d2d_rt.DrawTextLayout(
                         D2D_POINT_2F { x: tr.left, y: tr.top },
                         &tl,
@@ -3027,6 +3075,334 @@ fn visible_slot_count(style: PickerStyle, count: usize) -> usize {
     POOL_SIZE.min(desired).min(count.max(1))
 }
 
+struct PickerLayout {
+    scale: f32,
+    cx: f32,
+    cy: f32,
+    day_px: f32,
+    date_px: f32,
+    time_px: f32,
+    search_px: f32,
+    seg_px: f32,
+    meta_px: f32,
+    hint_key_px: f32,
+    hint_lbl_px: f32,
+    day_rect: D2D_RECT_F,
+    date_rect: D2D_RECT_F,
+    time_rect: D2D_RECT_F,
+    search_rect: D2D_RECT_F,
+    seg_outer: D2D_RECT_F,
+    seg_local_rect: D2D_RECT_F,
+    seg_wh_rect: D2D_RECT_F,
+    bottom_meta_rect: D2D_RECT_F,
+    bottom_hints_rect: D2D_RECT_F,
+    stage_top: f32,
+    stage_bottom: f32,
+    stage_avail_h: f32,
+}
+
+/// Computes strictly non-overlapping responsive layout rects for any resolution and DPI.
+fn compute_picker_layout(wf: f32, hf: f32, dpi: f32) -> PickerLayout {
+    let dpi = dpi.max(0.75);
+    let v_fit = (hf / (820.0 * dpi)).clamp(0.45, 1.0);
+    let h_fit = (wf / (1120.0 * dpi)).clamp(0.55, 1.0);
+    let s = dpi * v_fit;
+    let hs = dpi * h_fit.min(v_fit);
+
+    let cx = wf * 0.5;
+    let header_top = (hf * 0.042).clamp(12.0 * s, 60.0 * dpi);
+
+    // Top-right clickable Local / Wallhaven segmented toggle
+    let seg_h = (36.0 * hs).clamp(26.0, 44.0 * dpi);
+    let seg_local_w = (76.0 * hs).clamp(54.0, 110.0 * dpi);
+    let seg_wh_w = (104.0 * hs).clamp(74.0, 146.0 * dpi);
+    let seg_pad = (3.0 * hs).max(2.0);
+    let seg_total_w = seg_local_w + seg_wh_w + seg_pad * 2.0;
+    let seg_right = wf - (24.0 * hs).max(12.0);
+    let seg_top = (header_top * 0.72).clamp(12.0 * hs, 28.0 * dpi);
+    let seg_outer = D2D_RECT_F {
+        left: seg_right - seg_total_w,
+        top: seg_top,
+        right: seg_right,
+        bottom: seg_top + seg_h,
+    };
+    let seg_local_rect = D2D_RECT_F {
+        left: seg_outer.left + seg_pad,
+        top: seg_outer.top + seg_pad,
+        right: seg_outer.left + seg_pad + seg_local_w,
+        bottom: seg_outer.bottom - seg_pad,
+    };
+    let seg_wh_rect = D2D_RECT_F {
+        left: seg_local_rect.right,
+        top: seg_outer.top + seg_pad,
+        right: seg_outer.right - seg_pad,
+        bottom: seg_outer.bottom - seg_pad,
+    };
+
+    // Centered clock header clamped horizontally so it never touches the top-right toggle
+    let max_day_half_w = ((seg_outer.left - cx) - 16.0 * hs).max(100.0);
+    let day_half_w = (320.0 * hs).min(max_day_half_w);
+    let day_px = (36.0 * s).clamp(18.0, hf * 0.048);
+    let date_px = (12.0 * s).clamp(10.0, 22.0);
+    let time_px = (11.5 * s).clamp(9.5, 20.0);
+
+    let day_h = (day_px * 1.26).ceil();
+    let day_rect = D2D_RECT_F {
+        left: cx - day_half_w,
+        top: header_top,
+        right: cx + day_half_w,
+        bottom: header_top + day_h,
+    };
+    let date_top = day_rect.bottom + 2.0 * s;
+    let date_h = (date_px * 1.48).ceil();
+    let date_rect = D2D_RECT_F {
+        left: cx - (180.0 * hs).min(day_half_w),
+        top: date_top,
+        right: cx + (180.0 * hs).min(day_half_w),
+        bottom: date_top + date_h,
+    };
+    let time_top = date_rect.bottom + 1.0 * s;
+    let time_h = (time_px * 1.45).ceil();
+    let time_rect = D2D_RECT_F {
+        left: date_rect.left,
+        top: time_top,
+        right: date_rect.right,
+        bottom: time_top + time_h,
+    };
+
+    let search_w = (320.0 * hs).min(wf * 0.42).max(180.0);
+    let search_h = (38.0 * s).clamp(28.0, 48.0 * dpi);
+    let search_top = time_rect.bottom + (12.0 * s).max(6.0);
+    let search_rect = D2D_RECT_F {
+        left: cx - search_w * 0.5,
+        top: search_top,
+        right: cx + search_w * 0.5,
+        bottom: search_top + search_h,
+    };
+
+    // Larger, calm bottom keycap hint bar + metadata line above it
+    let hint_lbl_px = (13.0 * s).clamp(10.5, 22.0);
+    let hint_key_px = (12.0 * s).clamp(10.0, 20.0);
+    let meta_px = (13.5 * s).clamp(11.0, 24.0);
+    let search_px = (13.0 * s).clamp(10.5, 22.0);
+    let seg_px = (12.0 * hs).clamp(10.0, 20.0);
+
+    let bottom_pad = (16.0 * s).clamp(8.0, 26.0 * dpi);
+    let hint_cap_h = (26.0 * s).clamp(20.0, 36.0 * dpi);
+    let bottom_hints_rect = D2D_RECT_F {
+        left: 16.0 * s,
+        top: hf - bottom_pad - hint_cap_h,
+        right: wf - 16.0 * s,
+        bottom: hf - bottom_pad,
+    };
+    let meta_gap = (10.0 * s).max(6.0);
+    let meta_h = (24.0 * s).clamp(18.0, 34.0 * dpi);
+    let bottom_meta_rect = D2D_RECT_F {
+        left: 48.0 * s,
+        top: bottom_hints_rect.top - meta_gap - meta_h,
+        right: wf - 48.0 * s,
+        bottom: bottom_hints_rect.top - meta_gap,
+    };
+
+    // Strictly bounded card stage between search box and bottom metadata
+    let stage_gap = (16.0 * s).clamp(10.0, 24.0 * dpi);
+    let stage_top = search_rect.bottom + stage_gap;
+    let stage_bottom = bottom_meta_rect.top - stage_gap;
+    let stage_avail_h = (stage_bottom - stage_top).max(80.0);
+    let cy = (stage_top + stage_bottom) * 0.5;
+
+    PickerLayout {
+        scale: s,
+        cx,
+        cy,
+        day_px,
+        date_px,
+        time_px,
+        search_px,
+        seg_px,
+        meta_px,
+        hint_key_px,
+        hint_lbl_px,
+        day_rect,
+        date_rect,
+        time_rect,
+        search_rect,
+        seg_outer,
+        seg_local_rect,
+        seg_wh_rect,
+        bottom_meta_rect,
+        bottom_hints_rect,
+        stage_top,
+        stage_bottom,
+        stage_avail_h,
+    }
+}
+
+/// Multi-tap soft text shadow so light typography stays crisp on bright undimmed wallpapers.
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_text_soft_shadow(
+    rt: &ID2D1RenderTarget,
+    text: &[u16],
+    fmt: &IDWriteTextFormat,
+    rect: D2D_RECT_F,
+    fg: &ID2D1SolidColorBrush,
+    shadow: &ID2D1SolidColorBrush,
+    scale: f32,
+    strength: f32,
+    opts: windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS,
+) {
+    let taps: [(f32, f32, f32); 5] = [
+        (0.0, 2.2 * scale, 0.34),
+        (-1.1 * scale, 1.1 * scale, 0.24),
+        (1.1 * scale, 1.1 * scale, 0.24),
+        (0.0, -0.7 * scale, 0.16),
+        (0.0, 1.0 * scale, 0.42),
+    ];
+    for (dx, dy, w) in taps {
+        shadow.SetColor(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: (strength * w).clamp(0.0, 0.85) });
+        let r = D2D_RECT_F {
+            left: rect.left + dx,
+            top: rect.top + dy,
+            right: rect.right + dx,
+            bottom: rect.bottom + dy,
+        };
+        rt.DrawText(text, fmt, &r, shadow, opts, DWRITE_MEASURING_MODE_NATURAL);
+    }
+    rt.DrawText(text, fmt, &rect, fg, opts, DWRITE_MEASURING_MODE_NATURAL);
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_layout_soft_shadow(
+    rt: &ID2D1RenderTarget,
+    layout: &IDWriteTextLayout,
+    origin: D2D_POINT_2F,
+    fg: &ID2D1SolidColorBrush,
+    shadow: &ID2D1SolidColorBrush,
+    scale: f32,
+    strength: f32,
+    opts: windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS,
+) {
+    let taps: [(f32, f32, f32); 5] = [
+        (0.0, 2.0 * scale, 0.34),
+        (-scale, scale, 0.24),
+        (scale, scale, 0.24),
+        (0.0, -0.6 * scale, 0.16),
+        (0.0, 0.9 * scale, 0.42),
+    ];
+    for (dx, dy, w) in taps {
+        shadow.SetColor(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: (strength * w).clamp(0.0, 0.85) });
+        rt.DrawTextLayout(D2D_POINT_2F { x: origin.x + dx, y: origin.y + dy }, layout, shadow, opts);
+    }
+    rt.DrawTextLayout(origin, layout, fg, opts);
+}
+
+/// Soft layered drop shadow beneath floating glass pills (search box, source switch, keycaps).
+unsafe fn draw_rounded_soft_shadow(
+    rt: &ID2D1RenderTarget,
+    rect: D2D_RECT_F,
+    radius: f32,
+    shadow: &ID2D1SolidColorBrush,
+    scale: f32,
+    strength: f32,
+) {
+    let layers: [(f32, f32, f32); 2] = [
+        (3.0 * scale, 3.0 * scale, 0.22),
+        (1.2 * scale, 1.6 * scale, 0.34),
+    ];
+    for (spread, dy, w) in layers {
+        shadow.SetColor(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: (strength * w).clamp(0.0, 0.65) });
+        let rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: rect.left - spread,
+                top: rect.top - spread * 0.4 + dy,
+                right: rect.right + spread,
+                bottom: rect.bottom + spread + dy,
+            },
+            radiusX: radius + spread * 0.5,
+            radiusY: radius + spread * 0.5,
+        };
+        rt.FillRoundedRectangle(&rr, shadow);
+    }
+}
+
+/// Verifies zero overlap between header (day/date/time/search/toggle), cards, and bottom chrome
+/// across all styles, card edge modes, and common resolutions / DPIs.
+pub fn self_test_picker_layout() -> Result<(), String> {
+    let cases: [(f32, f32, f32); 12] = [
+        (1280.0, 720.0, 1.0),
+        (1280.0, 720.0, 1.25),
+        (1280.0, 720.0, 1.5),
+        (1280.0, 720.0, 2.0),
+        (1366.0, 768.0, 1.25),
+        (1680.0, 1050.0, 1.0),
+        (1920.0, 1080.0, 1.0),
+        (1920.0, 1080.0, 1.5),
+        (1920.0, 1080.0, 2.0),
+        (2560.0, 1440.0, 1.0),
+        (2560.0, 1440.0, 1.5),
+        (3840.0, 2160.0, 2.0),
+    ];
+    let styles = [PickerStyle::Coverflow, PickerStyle::Cards, PickerStyle::Orbit];
+    let edges_list = [CardEdges::Clean, CardEdges::Framed];
+
+    for (wf, hf, dpi) in cases {
+        let lay = compute_picker_layout(wf, hf, dpi);
+        if !(lay.day_rect.bottom <= lay.date_rect.top
+            && lay.date_rect.bottom <= lay.time_rect.top
+            && lay.time_rect.bottom < lay.search_rect.top
+            && lay.search_rect.bottom < lay.stage_top
+            && lay.stage_top < lay.stage_bottom
+            && lay.stage_bottom < lay.bottom_meta_rect.top
+            && lay.bottom_meta_rect.bottom < lay.bottom_hints_rect.top
+            && lay.bottom_hints_rect.bottom < hf)
+        {
+            return Err(format!("Chrome vertical ordering invalid at {wf}x{hf} @{dpi}x"));
+        }
+        if lay.day_rect.right >= lay.seg_outer.left {
+            return Err(format!(
+                "Day header overlapped Local/Wallhaven switch at {wf}x{hf} @{dpi}x (day_r={:.1}, seg_l={:.1})",
+                lay.day_rect.right, lay.seg_outer.left
+            ));
+        }
+
+        for style in styles {
+            for edges in edges_list {
+                for off in -5..=5 {
+                    let mut p = compute_style_pose(
+                        style,
+                        edges,
+                        off as f32,
+                        lay.cx,
+                        lay.cy,
+                        wf,
+                        lay.stage_avail_h,
+                        dpi,
+                        16.0 * dpi,
+                    );
+                    if !p.is_hero {
+                        p.scale *= 1.03; // worst-case hover expansion
+                    }
+                    let card_top = p.y - p.h * p.scale * 0.5;
+                    let card_bottom = p.y + p.h * p.scale * 0.5;
+                    if card_top < lay.search_rect.bottom + 4.0 {
+                        return Err(format!(
+                            "Card overlapped search box at {wf}x{hf} @{dpi}x ({style:?}/{edges:?}/off={off}: card_top={card_top:.1}, search_bottom={:.1})",
+                            lay.search_rect.bottom
+                        ));
+                    }
+                    if card_bottom > lay.bottom_meta_rect.top - 4.0 {
+                        return Err(format!(
+                            "Card overlapped bottom text at {wf}x{hf} @{dpi}x ({style:?}/{edges:?}/off={off}: card_bottom={card_bottom:.1}, meta_top={:.1})",
+                            lay.bottom_meta_rect.top
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_style_pose(
     style: PickerStyle,
@@ -3043,16 +3419,18 @@ fn compute_style_pose(
     let focus = (-(offset * offset) * 2.4).exp();
     let is_hero = abs_off < 0.48;
     let is_clean = edges == CardEdges::Clean;
+    // Strict vertical cap so cards NEVER touch the search box or bottom metadata at any DPI/resolution.
+    let max_card_h = (stage_avail_h * 0.90).max(48.0);
 
     match style {
         // Default: Clean = upright square borderless cards (center slightly taller, ~5 per side fading outward);
         // Framed = slanted rounded cards with subtle accent border on center hero.
         PickerStyle::Coverflow => {
-            let hero_h = (stage_avail_h * 0.84).clamp(240.0, 560.0 * dpi);
+            let hero_h = (stage_avail_h * 0.85).min(560.0 * dpi).min(max_card_h);
             let hero_w = if is_clean {
-                (hero_h * 0.54).min(stage_w * 0.142).max(116.0)
+                (hero_h * 0.54).min(stage_w * 0.142).max(52.0)
             } else {
-                (hero_h * 0.56).min(stage_w * 0.148).max(120.0)
+                (hero_h * 0.56).min(stage_w * 0.148).max(54.0)
             };
             let step_x = if is_clean {
                 (stage_w * 0.84 / 10.6).min(hero_w * 0.82)
@@ -3092,8 +3470,12 @@ fn compute_style_pose(
         }
         // Cards: centered 16:9 hero with two smaller fading cards each side.
         PickerStyle::Cards => {
-            let hero_w = (stage_w * 0.44).min(stage_avail_h * 0.86 * (16.0 / 9.0)).max(320.0);
-            let hero_h = hero_w * (9.0 / 16.0);
+            let max_w_from_h = max_card_h * (16.0 / 9.0);
+            let hero_w = (stage_w * 0.44)
+                .min(stage_avail_h * 0.86 * (16.0 / 9.0))
+                .min(max_w_from_h)
+                .max(80.0);
+            let hero_h = (hero_w * (9.0 / 16.0)).min(max_card_h);
             let step_x = hero_w * 0.54;
             let scale = (0.78 - abs_off * 0.10 + 0.22 * focus).clamp(0.46, 1.0);
             let op = (1.0 - abs_off * 0.32).clamp(0.16, 1.0);
@@ -3116,8 +3498,8 @@ fn compute_style_pose(
         }
         // Orbit: upright cards arranged on a subtle arc, clean without any neon glass frame.
         PickerStyle::Orbit => {
-            let hero_h = (stage_avail_h * 0.88).clamp(260.0, 580.0 * dpi);
-            let hero_w = (hero_h * 0.54).min(stage_w * 0.175).max(140.0);
+            let hero_h = (stage_avail_h * 0.88).min(580.0 * dpi).min(max_card_h);
+            let hero_w = (hero_h * 0.54).min(stage_w * 0.175).max(56.0);
             let theta = offset * 0.56;
             let cos_t = theta.cos().max(0.0);
             let sin_t = theta.sin();
