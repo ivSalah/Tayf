@@ -3,7 +3,7 @@ use std::time::Duration;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// GitHub `owner/repo` slug used by the opt-in Update Checker in Settings -> General.
-pub const GITHUB_REPO: &str = "tayf-app/tayf";
+pub const GITHUB_REPO: &str = "ivSalah/Tayf";
 
 #[derive(Debug, Clone)]
 pub enum UpdateCheckResult {
@@ -111,7 +111,7 @@ mod tests {
         assert!(is_newer_version("0.5.0", "1.0.0"));
         assert!(!is_newer_version("0.5.0", "v0.5.0"));
         assert!(!is_newer_version("0.5.0", "0.4.9"));
-        assert!(is_safe_github_release_url("https://github.com/tayf-app/tayf/releases/tag/v0.5.0"));
+        assert!(is_safe_github_release_url("https://github.com/ivSalah/Tayf/releases/tag/v0.5.0"));
         assert!(!is_safe_github_release_url("http://evil.com/x"));
     }
 }

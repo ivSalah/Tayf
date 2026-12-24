@@ -42,7 +42,7 @@
 
 ## Quick Start
 
-1. Download `Tayf-v0.5.0-win64.zip` from **GitHub Releases** and extract `tayf.exe`.
+1. Download `Tayf-v0.5.0-win64.zip` from [**GitHub Releases**](https://github.com/ivSalah/Tayf/releases/latest) and extract `tayf.exe`.
 2. Run `tayf.exe` (starts quietly in the system tray).
 3. Press **`Alt+W`** to open Tayf, browse with mouse wheel or arrows, and press **`Enter`** to apply.
 4. Press **`C`** (or right-click the tray icon → **Settings**) to choose your folders, language (`English` / `العربية`), layout, and transitions.
