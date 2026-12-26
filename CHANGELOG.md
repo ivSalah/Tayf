@@ -2,6 +2,12 @@
 
 All notable changes to **Tayf (طيف)** will be documented in this file.
 
+## [0.7.1] - 2026-12-26
+
+### Supply-Chain Verification & Distribution
+- **GitHub Build Provenance Attestation**: added `actions/attest-build-provenance` to CI releases so every portable archive is cryptographically attested for package managers and registries such as Rustyard.
+- **Reproducible `Cargo.lock` & PNG App Icon**: tracked `Cargo.lock` for deterministic builds and RustSec audits, and added a crisp `256×256` transparent PNG brand mark at `assets/icon.png`.
+
 ## [0.7.0] - 2026-12-26
 
 ### Zero-Glitch Rapid Wallpaper Switching & Transparent Taskbar Lockstep

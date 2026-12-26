@@ -29,7 +29,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/ivSalah/Tayf/releases/latest"><strong>⬇ Download Tayf v0.7.0 (Portable)</strong></a>
+  <a href="https://github.com/ivSalah/Tayf/releases/latest"><strong>⬇ Download Tayf v0.7.1 (Portable)</strong></a>
   &nbsp;&nbsp;·&nbsp;&nbsp;
   <a href="#whats-inside">Overview</a>
   &nbsp;&nbsp;·&nbsp;&nbsp;
@@ -126,7 +126,7 @@
 
 ## Quick Start
 
-1. Download **`Tayf-v0.7.0-win64.zip`** from [**GitHub Releases**](https://github.com/ivSalah/Tayf/releases/latest) and extract `tayf.exe` *(~6.4 MB standalone binary, no installer required)*.
+1. Download **`Tayf-v0.7.1-win64.zip`** from [**GitHub Releases**](https://github.com/ivSalah/Tayf/releases/latest) and extract `tayf.exe` *(~6.4 MB standalone binary, no installer required)*.
 2. Launch **`tayf.exe`** — the tray daemon starts quietly at **~3 MB RAM**.
 3. Press **`Alt+W`** to summon Tayf, scroll or type to filter, and hit **`Enter`** to transition smoothly.
 4. Press **`C`** *(or right-click the tray icon → Settings)* to explore **HyperGlass**, enable the **Desktop Clock**, pick your layout & shader, or switch language (`English` / `العربية`).
@@ -284,7 +284,7 @@ See [SECURITY.md](SECURITY.md) for our disclosure policy.
 - **ساعة سطح المكتب التفاعلية (`--clock`):** مستلهمة من Mond برسوم Direct2D ناعمة بلا حواف مكسرة، 5 أنماط جاهزة، سحب حر وقفل موقع، دعم العربية والإنجليزية، وتفاعل تلقائي مع لون الخلفية — وتستهلك **0 MB** عند إيقافها.
 - **6 تخطيطات و 3 مصادر متكاملة:** مجلداتك المحلية، Wallhaven بجودة 1280px HD، وتحكم كامل بـ Wallpaper Engine على كل الشاشات مع إغلاق فوري تام عند العودة للخلفيات الثابتة.
 
-**للبدء السريع:** حمّل **`Tayf-v0.7.0-win64.zip`** من [صفحة الإصدارات](https://github.com/ivSalah/Tayf/releases/latest)، شغّل `tayf.exe`، واضغط `Alt+W`.
+**للبدء السريع:** حمّل **`Tayf-v0.7.1-win64.zip`** من [صفحة الإصدارات](https://github.com/ivSalah/Tayf/releases/latest)، شغّل `tayf.exe`، واضغط `Alt+W`.
 
 </div>
 
