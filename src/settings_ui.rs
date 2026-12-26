@@ -1,13 +1,15 @@
 use crate::brand_icon::generate_brand_icon_rgba;
 use crate::config::{
-    AccentPreset, AppConfig, AppLanguage, BackdropMode, CardEdges, OriginKind, PickerStyle,
-    SettingsTheme, TransitionKind, WallFlowPreset, WeMonitorMode,
+    AccentPreset, AppConfig, AppLanguage, BackdropMode, CardEdges, ClockAlign, ClockColorMode,
+    ClockLanguage, ClockMonitorMode, ClockPreset, DesktopClockConfig, HyperglassMaterial,
+    OriginKind, PickerStyle, SettingsTheme, TransitionKind, WallFlowPreset, WeMonitorMode,
 };
 use crate::daemon::{notify_daemon_reload_hotkeys, spawn_self};
 use crate::i18n::{
-    accent_preset_label, backdrop_label, card_edges_label, origin_label, settings_theme_label,
-    shape_ar_for_egui, style_label, transition_label, ui_tr, ui_tr_wrap, we_monitor_mode_label,
-    wh_sort_label,
+    accent_preset_label, backdrop_label, card_edges_label, clock_align_label,
+    clock_color_mode_label, clock_lang_label, clock_monitor_mode_label, clock_preset_label,
+    hyperglass_material_label, origin_label, settings_theme_label, shape_ar_for_egui, style_label,
+    transition_label, ui_tr, ui_tr_wrap, we_monitor_mode_label, wh_sort_label,
 };
 use crate::motion::ease_out_cubic;
 use crate::updater::{check_github_update, UpdateCheckResult, APP_VERSION};
@@ -22,7 +24,8 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use windows::Win32::System::SystemInformation::GetLocalTime;
 
 const CARD_RADIUS: f32 = 16.0;
 const CONTROL_RADIUS: f32 = 10.0;
@@ -56,7 +59,23 @@ struct ThemePalette {
 }
 
 impl ThemePalette {
-    fn from_config(theme: SettingsTheme, preset: AccentPreset) -> Self {
+    fn for_cfg(cfg: &AppConfig) -> Self {
+        Self::from_config(
+            cfg.settings_theme,
+            cfg.accent_preset,
+            cfg.hyperglass_opacity,
+            cfg.hyperglass_refraction,
+            cfg.hyperglass_material,
+        )
+    }
+
+    fn from_config(
+        theme: SettingsTheme,
+        preset: AccentPreset,
+        glass_opacity: f32,
+        glass_refraction: f32,
+        material: HyperglassMaterial,
+    ) -> Self {
         let is_light = theme == SettingsTheme::Light;
         let ([ar, ag, ab], [br, bg_c, bb]) = if is_light {
             preset.rgb_pair_light()
@@ -133,46 +152,103 @@ impl ThemePalette {
                 ok: egui::Color32::from_rgb(20, 138, 86),
                 err: egui::Color32::from_rgb(206, 54, 78),
             },
-            SettingsTheme::Hyperglass => Self {
-                is_light: false,
-                is_glass: true,
-                bg: egui::Color32::from_rgb(9, 13, 26),
-                sidebar: egui::Color32::from_rgba_unmultiplied(15, 21, 40, 196),
-                surface: egui::Color32::from_rgba_unmultiplied(21, 30, 54, 174),
-                surface_hover: egui::Color32::from_rgba_unmultiplied(32, 46, 78, 204),
-                well: egui::Color32::from_rgba_unmultiplied(11, 16, 32, 185),
-                border: egui::Color32::from_rgba_unmultiplied(168, 198, 255, 48),
-                border_subtle: egui::Color32::from_rgba_unmultiplied(150, 185, 255, 34),
-                top_sheen: egui::Color32::from_rgba_unmultiplied(235, 245, 255, 58),
-                text: egui::Color32::from_rgb(244, 247, 255),
-                muted: egui::Color32::from_rgb(162, 178, 208),
-                accent,
-                accent_alt,
-                accent_soft: egui::Color32::from_rgba_unmultiplied(ar, ag, ab, 44),
-                cta_text: egui::Color32::from_rgb(8, 12, 24),
-                keycap_bg: egui::Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-                keycap_border: egui::Color32::from_rgba_unmultiplied(210, 228, 255, 44),
-                ok: egui::Color32::from_rgb(110, 231, 183),
-                err: egui::Color32::from_rgb(251, 132, 152),
-            },
+            SettingsTheme::Hyperglass => {
+                // Real see-through frosted glass alphas driven live by opacity (8%–70%),
+                // edge refraction (0%–100%), and ClearGlass crystal clarity multiplier.
+                let op = glass_opacity.clamp(0.08, 0.70);
+                let op_t = ((op - 0.08) / (0.70 - 0.08)).clamp(0.0, 1.0);
+                let op_c = op_t.powf(0.76);
+                let refr = glass_refraction.clamp(0.0, 1.0);
+                let clear_mul = if material == HyperglassMaterial::ClearGlass {
+                    0.62
+                } else {
+                    1.0
+                };
+                let scale_a = |lo: f32, hi: f32, t: f32, mul: f32| -> u8 {
+                    ((lo + (hi - lo) * t) * mul).round().clamp(8.0, 200.0) as u8
+                };
+
+                let veil_alpha = scale_a(18.0, 95.0, op_t, clear_mul);
+                let sb_alpha = scale_a(64.0, 150.0, op_c, clear_mul);
+                let card_alpha = scale_a(54.0, 140.0, op_c, clear_mul);
+                let hover_alpha = scale_a(92.0, 170.0, op_c, clear_mul);
+                let well_alpha = scale_a(78.0, 155.0, op_c, clear_mul);
+                let border_alpha = scale_a(36.0, 96.0, refr, 1.0);
+                let border_subtle_alpha = scale_a(24.0, 66.0, refr, 1.0);
+                let sheen_alpha = scale_a(48.0, 135.0, refr, 1.0);
+                let keycap_border_a = (border_alpha as f32 * 0.85).round().clamp(24.0, 90.0) as u8;
+
+                Self {
+                    is_light: false,
+                    is_glass: true,
+                    bg: egui::Color32::from_rgba_unmultiplied(8, 12, 24, veil_alpha),
+                    sidebar: egui::Color32::from_rgba_unmultiplied(10, 15, 28, sb_alpha),
+                    surface: egui::Color32::from_rgba_unmultiplied(16, 23, 42, card_alpha),
+                    surface_hover: egui::Color32::from_rgba_unmultiplied(32, 46, 78, hover_alpha),
+                    well: egui::Color32::from_rgba_unmultiplied(6, 10, 20, well_alpha),
+                    border: egui::Color32::from_rgba_unmultiplied(215, 232, 255, border_alpha),
+                    border_subtle: egui::Color32::from_rgba_unmultiplied(
+                        200,
+                        222,
+                        255,
+                        border_subtle_alpha,
+                    ),
+                    top_sheen: egui::Color32::from_rgba_unmultiplied(255, 255, 255, sheen_alpha),
+                    text: egui::Color32::from_rgb(247, 249, 255),
+                    muted: egui::Color32::from_rgb(203, 214, 236),
+                    accent,
+                    accent_alt,
+                    accent_soft: egui::Color32::from_rgba_unmultiplied(ar, ag, ab, 56),
+                    cta_text: egui::Color32::from_rgb(8, 12, 24),
+                    keycap_bg: egui::Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+                    keycap_border: egui::Color32::from_rgba_unmultiplied(
+                        215,
+                        232,
+                        255,
+                        keycap_border_a,
+                    ),
+                    ok: egui::Color32::from_rgb(110, 231, 183),
+                    err: egui::Color32::from_rgb(251, 132, 152),
+                }
+            }
         }
     }
+}
+
+type ThemeKey = (SettingsTheme, AccentPreset, HyperglassMaterial, u8, u8);
+
+fn theme_key_from_cfg(cfg: &AppConfig) -> ThemeKey {
+    (
+        cfg.settings_theme,
+        cfg.accent_preset,
+        cfg.hyperglass_material,
+        (cfg.hyperglass_opacity.clamp(0.08, 0.70) * 100.0).round() as u8,
+        (cfg.hyperglass_refraction.clamp(0.0, 1.0) * 100.0).round() as u8,
+    )
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum Tab {
     Appearance,
+    Clock,
     Library,
     Transitions,
     General,
 }
 
 impl Tab {
-    const ALL: [Tab; 4] = [Tab::Appearance, Tab::Library, Tab::Transitions, Tab::General];
+    const ALL: [Tab; 5] = [
+        Tab::Appearance,
+        Tab::Clock,
+        Tab::Library,
+        Tab::Transitions,
+        Tab::General,
+    ];
 
     fn label(self, lang: AppLanguage) -> String {
         match self {
             Tab::Appearance => ui_tr(lang, "Appearance", "المظهر"),
+            Tab::Clock => ui_tr(lang, "Clock", "الساعة"),
             Tab::Library => ui_tr(lang, "Library", "المكتبة"),
             Tab::Transitions => ui_tr(lang, "Transitions", "الانتقالات"),
             Tab::General => ui_tr(lang, "General", "عام"),
@@ -181,7 +257,8 @@ impl Tab {
 
     fn next(self) -> Tab {
         match self {
-            Tab::Appearance => Tab::Library,
+            Tab::Appearance => Tab::Clock,
+            Tab::Clock => Tab::Library,
             Tab::Library => Tab::Transitions,
             Tab::Transitions => Tab::General,
             Tab::General => Tab::Appearance,
@@ -191,7 +268,8 @@ impl Tab {
     fn prev(self) -> Tab {
         match self {
             Tab::Appearance => Tab::General,
-            Tab::Library => Tab::Appearance,
+            Tab::Clock => Tab::Appearance,
+            Tab::Library => Tab::Clock,
             Tab::Transitions => Tab::Library,
             Tab::General => Tab::Transitions,
         }
@@ -208,8 +286,8 @@ struct SettingsApp {
     startup: bool,
     monitors: Vec<(u32, u32)>,
     brand_tex: egui::TextureHandle,
-    applied_theme_key: Option<(SettingsTheme, AccentPreset)>,
-    dwm_synced_theme: Option<SettingsTheme>,
+    applied_theme_key: Option<ThemeKey>,
+    dwm_synced_key: Option<(SettingsTheme, HyperglassMaterial)>,
     frames_seen: u32,
     api_status: String,
     api_ok: Option<bool>,
@@ -251,6 +329,7 @@ pub fn run_settings_window() {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_transparent(true)
             .with_inner_size([980.0, 680.0])
             .with_min_inner_size([800.0, 560.0])
             .with_icon(window_icon)
@@ -263,7 +342,7 @@ pub fn run_settings_window() {
         native_options,
         Box::new(move |cc| {
             configure_fonts(&cc.egui_ctx);
-            let pal = ThemePalette::from_config(cfg.settings_theme, cfg.accent_preset);
+            let pal = ThemePalette::for_cfg(&cfg);
             apply_theme_visuals(&cc.egui_ctx, pal);
             let brand_img = egui::ColorImage::from_rgba_unmultiplied([64, 64], &icon_rgba);
             let brand_tex = cc.egui_ctx.load_texture(
@@ -274,7 +353,7 @@ pub fn run_settings_window() {
             let baseline_cfg = cfg.clone();
             let we_detected_key = cfg.we_exe_path.clone();
             let we_detected_exe = crate::wallpaper_engine::find_wallpaper_engine_exe(&we_detected_key);
-            let applied_theme_key = Some((cfg.settings_theme, cfg.accent_preset));
+            let applied_theme_key = Some(theme_key_from_cfg(&cfg));
             let now = Instant::now();
             Ok(Box::new(SettingsApp {
                 cfg,
@@ -287,7 +366,7 @@ pub fn run_settings_window() {
                 monitors,
                 brand_tex,
                 applied_theme_key,
-                dwm_synced_theme: None,
+                dwm_synced_key: None,
                 frames_seen: 0,
                 api_status: String::new(),
                 api_ok: None,
@@ -445,28 +524,52 @@ pub(crate) fn settings_card_matches(query: &str, haystack: &str) -> bool {
 }
 
 impl eframe::App for SettingsApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if self.cfg.settings_theme == SettingsTheme::Hyperglass {
+            egui::Rgba::TRANSPARENT.to_array()
+        } else {
+            let pal = ThemePalette::for_cfg(&self.cfg);
+            [
+                pal.bg.r() as f32 / 255.0,
+                pal.bg.g() as f32 / 255.0,
+                pal.bg.b() as f32 / 255.0,
+                1.0,
+            ]
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = Instant::now();
         let dt = (now - self.last_frame_time).as_secs_f32().clamp(0.001, 0.05);
         self.last_frame_time = now;
         self.frames_seen = self.frames_seen.saturating_add(1);
 
-        let pal = ThemePalette::from_config(self.cfg.settings_theme, self.cfg.accent_preset);
-        let cur_theme_key = (self.cfg.settings_theme, self.cfg.accent_preset);
+        let prev_clock = self.cfg.clock.clone();
+        let prev_lang = self.cfg.language;
+
+        let pal = ThemePalette::for_cfg(&self.cfg);
+        let cur_theme_key = theme_key_from_cfg(&self.cfg);
         if self.applied_theme_key != Some(cur_theme_key) {
             apply_theme_visuals(ctx, pal);
             self.applied_theme_key = Some(cur_theme_key);
         }
-        // Sync native Windows 11 DWM titlebar color once window is visible (frame 2) and on any theme change.
-        if self.frames_seen >= 2 && self.dwm_synced_theme != Some(self.cfg.settings_theme) {
-            apply_settings_window_dwm_theme(self.cfg.settings_theme);
-            self.dwm_synced_theme = Some(self.cfg.settings_theme);
+        // Sync native Windows 11 DWM glass frame & titlebar once visible and on theme/material change.
+        let cur_dwm_key = (self.cfg.settings_theme, self.cfg.hyperglass_material);
+        if self.frames_seen >= 2 && self.dwm_synced_key != Some(cur_dwm_key) {
+            if apply_settings_window_dwm_theme(
+                self.cfg.settings_theme,
+                self.cfg.hyperglass_material,
+            ) {
+                self.dwm_synced_key = Some(cur_dwm_key);
+            } else if self.frames_seen < 12 {
+                ctx.request_repaint();
+            }
         }
 
         let mut dirty = false;
         let mut needs_repaint = false;
 
-        // Global keyboard shortcuts (Ctrl+F search, Ctrl+1..4 tabs, Alt+Up/Down cycle, Esc clear/close)
+        // Global keyboard shortcuts (Ctrl+F search, Ctrl+1..5 tabs, Alt+Up/Down cycle, Esc clear/close)
         let wants_kb = ctx.wants_keyboard_input();
         ctx.input(|i| {
             if (i.modifiers.ctrl && i.key_pressed(egui::Key::F))
@@ -477,10 +580,12 @@ impl eframe::App for SettingsApp {
             if i.modifiers.ctrl && i.key_pressed(egui::Key::Num1) {
                 self.switch_tab(Tab::Appearance);
             } else if i.modifiers.ctrl && i.key_pressed(egui::Key::Num2) {
-                self.switch_tab(Tab::Library);
+                self.switch_tab(Tab::Clock);
             } else if i.modifiers.ctrl && i.key_pressed(egui::Key::Num3) {
-                self.switch_tab(Tab::Transitions);
+                self.switch_tab(Tab::Library);
             } else if i.modifiers.ctrl && i.key_pressed(egui::Key::Num4) {
+                self.switch_tab(Tab::Transitions);
+            } else if i.modifiers.ctrl && i.key_pressed(egui::Key::Num5) {
                 self.switch_tab(Tab::General);
             } else if i.modifiers.alt && i.key_pressed(egui::Key::ArrowDown) {
                 self.switch_tab(self.tab.next());
@@ -593,7 +698,14 @@ impl eframe::App for SettingsApp {
             .frame(
                 egui::Frame::none()
                     .fill(pal.sidebar)
-                    .stroke(egui::Stroke::new(1.0_f32, pal.border_subtle))
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        if pal.is_glass {
+                            pal.border
+                        } else {
+                            pal.border_subtle
+                        },
+                    ))
                     .inner_margin(egui::Margin::symmetric(16.0, 18.0)),
             )
             .show(ctx, |ui| {
@@ -798,6 +910,9 @@ impl eframe::App for SettingsApp {
                                 Tab::Appearance => {
                                     dirty |= self.ui_appearance(ui, pal, "", dt, &mut needs_repaint)
                                 }
+                                Tab::Clock => {
+                                    dirty |= self.ui_clock(ui, pal, "", dt, &mut needs_repaint)
+                                }
                                 Tab::Library => {
                                     dirty |= self.ui_library(ui, pal, "", dt, &mut needs_repaint)
                                 }
@@ -823,16 +938,28 @@ impl eframe::App for SettingsApp {
             ));
             self.cfg.save_diff(&mut self.baseline_cfg);
             self.last_saved_at = Some(Instant::now());
-            // Immediately apply visual & DWM theme changes on the next frame
-            let next_pal = ThemePalette::from_config(self.cfg.settings_theme, self.cfg.accent_preset);
-            if self.applied_theme_key != Some((self.cfg.settings_theme, self.cfg.accent_preset)) {
+            if self.cfg.clock != prev_clock
+                || (self.cfg.clock.enabled && self.cfg.language != prev_lang)
+            {
+                crate::desktop_clock::sync_clock_process(self.cfg.clock.enabled);
+            }
+            // Immediately apply visual & DWM theme changes on the next frame (60+ fps slider response)
+            let next_key = theme_key_from_cfg(&self.cfg);
+            if self.applied_theme_key != Some(next_key) {
+                let next_pal = ThemePalette::for_cfg(&self.cfg);
                 apply_theme_visuals(ctx, next_pal);
-                self.applied_theme_key = Some((self.cfg.settings_theme, self.cfg.accent_preset));
+                self.applied_theme_key = Some(next_key);
                 needs_repaint = true;
             }
-            if self.dwm_synced_theme != Some(self.cfg.settings_theme) {
-                apply_settings_window_dwm_theme(self.cfg.settings_theme);
-                self.dwm_synced_theme = Some(self.cfg.settings_theme);
+            let next_dwm_key = (self.cfg.settings_theme, self.cfg.hyperglass_material);
+            if self.dwm_synced_key != Some(next_dwm_key) {
+                if apply_settings_window_dwm_theme(
+                    self.cfg.settings_theme,
+                    self.cfg.hyperglass_material,
+                ) {
+                    self.dwm_synced_key = Some(next_dwm_key);
+                }
+                needs_repaint = true;
             }
         }
         if needs_repaint {
@@ -965,10 +1092,10 @@ impl SettingsApp {
             }
         } else if pal.is_glass {
             egui::epaint::Shadow {
-                offset: egui::vec2(0.0, 10.0),
-                blur: 24.0,
+                offset: egui::vec2(0.0, 6.0),
+                blur: 18.0,
                 spread: 0.0,
-                color: egui::Color32::from_rgba_unmultiplied(2, 5, 16, 110),
+                color: egui::Color32::from_rgba_unmultiplied(2, 6, 18, 64),
             }
         } else {
             egui::epaint::Shadow::NONE
@@ -985,11 +1112,49 @@ impl SettingsApp {
             ui.spacing_mut().item_spacing.y = 8.0;
             add_contents(ui);
         });
-        // Crisp 1 px Raycast/Hyperglass specular top hairline along the card roof
         let r = resp.response.rect;
+        let painter = ui.painter();
         let inset = CARD_RADIUS * 0.72;
-        if r.width() > inset * 2.0 + 8.0 {
-            ui.painter().line_segment(
+        if pal.is_glass {
+            // Rusty Files-grade double-rimmed HyperGlass treatment:
+            // subtle inner crystal rim + luminous top specular hairline + faint bottom spectral bounce
+            let inner_rim_a = (pal.top_sheen.a() / 4).max(10);
+            painter.rect_stroke(
+                r.shrink(1.0),
+                egui::Rounding::same(CARD_RADIUS - 1.0),
+                egui::Stroke::new(
+                    1.0_f32,
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, inner_rim_a),
+                ),
+            );
+            if r.width() > inset * 2.0 + 8.0 {
+                painter.line_segment(
+                    [
+                        egui::pos2(r.left() + inset, r.top() + 1.0),
+                        egui::pos2(r.right() - inset, r.top() + 1.0),
+                    ],
+                    egui::Stroke::new(1.25_f32, pal.top_sheen),
+                );
+                let bot_a = (pal.top_sheen.a() / 5).max(12);
+                painter.line_segment(
+                    [
+                        egui::pos2(r.left() + inset * 1.4, r.bottom() - 1.2),
+                        egui::pos2(r.right() - inset * 1.4, r.bottom() - 1.2),
+                    ],
+                    egui::Stroke::new(
+                        1.0_f32,
+                        egui::Color32::from_rgba_unmultiplied(
+                            pal.accent.r(),
+                            pal.accent.g(),
+                            pal.accent.b(),
+                            bot_a,
+                        ),
+                    ),
+                );
+            }
+        } else if r.width() > inset * 2.0 + 8.0 {
+            // Crisp 1 px Raycast specular top hairline along the card roof
+            painter.line_segment(
                 [
                     egui::pos2(r.left() + inset, r.top() + 1.0),
                     egui::pos2(r.right() - inset, r.top() + 1.0),
@@ -1227,6 +1392,166 @@ impl SettingsApp {
         changed
     }
 
+    /// Clean horizontal studio slider row with live value pill and double-click reset to default.
+    #[allow(clippy::too_many_arguments)]
+    fn slider_row(
+        ui: &mut egui::Ui,
+        pal: ThemePalette,
+        lang: AppLanguage,
+        label: &str,
+        value: &mut f32,
+        min: f32,
+        max: f32,
+        default_val: f32,
+        step: f32,
+        value_text: &str,
+    ) -> bool {
+        let mut changed = false;
+        let rtl = lang.is_arabic();
+        let row_w = ui.available_width();
+        let row_h = 36.0;
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(row_w, row_h), egui::Sense::hover());
+
+        let label_w = 152.0_f32.min(row_w * 0.34);
+        let pill_w = 56.0;
+        let pad = 10.0;
+
+        let (label_x, label_align, track_left, track_right, pill_cx) = if rtl {
+            (
+                rect.right() - 4.0,
+                egui::Align2::RIGHT_CENTER,
+                rect.left() + pill_w + pad + 4.0,
+                rect.right() - label_w - pad,
+                rect.left() + pill_w * 0.5 + 2.0,
+            )
+        } else {
+            (
+                rect.left() + 4.0,
+                egui::Align2::LEFT_CENTER,
+                rect.left() + label_w + pad,
+                rect.right() - pill_w - pad - 4.0,
+                rect.right() - pill_w * 0.5 - 2.0,
+            )
+        };
+
+        let track_rect = egui::Rect::from_min_max(
+            egui::pos2(track_left, rect.top() + 4.0),
+            egui::pos2(track_right.max(track_left + 60.0), rect.bottom() - 4.0),
+        );
+        let resp = ui.interact(
+            track_rect,
+            ui.id().with(("slider_row", hash_key(label))),
+            egui::Sense::click_and_drag(),
+        );
+
+        let span = (max - min).max(0.0001);
+        if resp.double_clicked() {
+            let next = default_val.clamp(min, max);
+            if (next - *value).abs() > 0.0005 {
+                *value = next;
+                changed = true;
+            }
+        } else if resp.dragged() || resp.clicked() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let frac = ((pos.x - track_rect.left()) / track_rect.width()).clamp(0.0, 1.0);
+                let mut next = min + frac * span;
+                if step > 0.0 {
+                    next = (next / step).round() * step;
+                }
+                next = next.clamp(min, max);
+                if (next - *value).abs() > 0.0005 {
+                    *value = next;
+                    changed = true;
+                }
+            }
+        }
+
+        let frac = ((*value - min) / span).clamp(0.0, 1.0);
+        let hovered = resp.hovered();
+        let active = resp.dragged();
+        let painter = ui.painter();
+
+        // Label
+        painter.text(
+            egui::pos2(label_x, rect.center().y),
+            label_align,
+            label,
+            egui::FontId::proportional(13.2),
+            if hovered || active { pal.text } else { pal.muted },
+        );
+
+        // Track rail
+        let cy = track_rect.center().y;
+        let rail = egui::Rect::from_min_max(
+            egui::pos2(track_rect.left(), cy - 3.0),
+            egui::pos2(track_rect.right(), cy + 3.0),
+        );
+        painter.rect(
+            rail,
+            egui::Rounding::same(3.0),
+            pal.well,
+            egui::Stroke::new(1.0_f32, pal.border_subtle),
+        );
+
+        // Filled spectral progress segment
+        let thumb_x = egui::lerp(rail.left()..=rail.right(), frac);
+        if thumb_x > rail.left() + 1.0 {
+            let fill_r = egui::Rect::from_min_max(rail.min, egui::pos2(thumb_x, rail.max.y));
+            painter.rect_filled(fill_r, egui::Rounding::same(3.0), pal.accent);
+        }
+
+        // Tactile circular thumb with specular ring
+        let thumb_c = egui::pos2(thumb_x, cy);
+        if hovered || active {
+            painter.circle_filled(
+                thumb_c,
+                if active { 11.5 } else { 9.5 },
+                egui::Color32::from_rgba_unmultiplied(
+                    pal.accent.r(),
+                    pal.accent.g(),
+                    pal.accent.b(),
+                    52,
+                ),
+            );
+        }
+        let thumb_fill = if pal.is_light {
+            egui::Color32::WHITE
+        } else {
+            egui::Color32::from_rgb(248, 250, 255)
+        };
+        painter.circle_filled(thumb_c, if active { 7.2 } else { 6.5 }, thumb_fill);
+        painter.circle_stroke(
+            thumb_c,
+            if active { 7.2 } else { 6.5 },
+            egui::Stroke::new(1.8_f32, pal.accent),
+        );
+
+        // Live percentage/value pill
+        let pill = egui::Rect::from_center_size(
+            egui::pos2(pill_cx, rect.center().y),
+            egui::vec2(pill_w, 24.0),
+        );
+        painter.rect(
+            pill,
+            egui::Rounding::same(7.0),
+            if active { pal.accent_soft } else { pal.keycap_bg },
+            egui::Stroke::new(
+                1.0_f32,
+                if active { pal.accent } else { pal.keycap_border },
+            ),
+        );
+        painter.text(
+            pill.center(),
+            egui::Align2::CENTER_CENTER,
+            value_text,
+            egui::FontId::new(11.5, egui::FontFamily::Name("semibold".into())),
+            if active { pal.text } else { pal.muted },
+        );
+
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        changed
+    }
+
     fn hover_phase(&mut self, id_key: u64, hovered: bool, needs_repaint: &mut bool) -> f32 {
         if !hovered || self.cfg.reduce_motion {
             self.tile_hover_started.remove(&id_key);
@@ -1276,25 +1601,63 @@ impl SettingsApp {
             egui::pos2(rect.left() + 8.0, rect.top() + 8.0),
             egui::pos2(rect.right() - 8.0, rect.bottom() - 32.0),
         );
-        let tp = ThemePalette::from_config(theme, self.cfg.accent_preset);
-        painter.rect(
-            preview,
-            egui::Rounding::same(8.0),
-            tp.bg,
-            egui::Stroke::new(1.0_f32, tp.border),
+        let tp = ThemePalette::from_config(
+            theme,
+            self.cfg.accent_preset,
+            self.cfg.hyperglass_opacity,
+            self.cfg.hyperglass_refraction,
+            self.cfg.hyperglass_material,
         );
         let clip = painter.with_clip_rect(preview);
         if theme == SettingsTheme::Hyperglass {
+            // Simulate blurred colorful desktop wallpaper behind the glass window so
+            // true see-through frosted translucency reads at a single glance!
+            let mut wp_mesh = egui::Mesh::default();
+            wp_mesh.colored_vertex(preview.left_top(), egui::Color32::from_rgb(28, 46, 92));
+            wp_mesh.colored_vertex(preview.right_top(), egui::Color32::from_rgb(66, 36, 98));
+            wp_mesh.colored_vertex(preview.right_bottom(), egui::Color32::from_rgb(18, 72, 92));
+            wp_mesh.colored_vertex(preview.left_bottom(), egui::Color32::from_rgb(20, 28, 56));
+            wp_mesh.add_triangle(0, 1, 2);
+            wp_mesh.add_triangle(0, 2, 3);
+            clip.add(egui::Shape::mesh(wp_mesh));
+            // Diagonal wallpaper bleed-through ribbons + soft bokeh orbs
+            for (dx, col) in [
+                (-12.0_f32, egui::Color32::from_rgba_unmultiplied(110, 196, 255, 78)),
+                (26.0, egui::Color32::from_rgba_unmultiplied(196, 128, 255, 72)),
+                (68.0, egui::Color32::from_rgba_unmultiplied(74, 234, 198, 66)),
+            ] {
+                let ribbon = vec![
+                    egui::pos2(preview.left() + dx, preview.bottom()),
+                    egui::pos2(preview.left() + dx + 22.0, preview.bottom()),
+                    egui::pos2(preview.left() + dx + 52.0, preview.top()),
+                    egui::pos2(preview.left() + dx + 30.0, preview.top()),
+                ];
+                clip.add(egui::Shape::convex_polygon(ribbon, col, egui::Stroke::NONE));
+            }
             clip.circle_filled(
-                egui::pos2(preview.left() + preview.width() * 0.25, preview.top() + 10.0),
-                32.0,
-                tp.accent.linear_multiply(0.32),
+                egui::pos2(preview.left() + preview.width() * 0.28, preview.top() + 18.0),
+                26.0,
+                egui::Color32::from_rgba_unmultiplied(
+                    tp.accent.r(),
+                    tp.accent.g(),
+                    tp.accent.b(),
+                    108,
+                ),
             );
             clip.circle_filled(
-                egui::pos2(preview.right() - preview.width() * 0.18, preview.bottom() - 8.0),
-                30.0,
-                tp.accent_alt.linear_multiply(0.30),
+                egui::pos2(preview.right() - preview.width() * 0.22, preview.bottom() - 14.0),
+                24.0,
+                egui::Color32::from_rgba_unmultiplied(
+                    tp.accent_alt.r(),
+                    tp.accent_alt.g(),
+                    tp.accent_alt.b(),
+                    102,
+                ),
             );
+            // Low-alpha glass veil on top of simulated desktop
+            clip.rect_filled(preview, egui::Rounding::same(8.0), tp.bg);
+        } else {
+            painter.rect_filled(preview, egui::Rounding::same(8.0), tp.bg);
         }
         // Mini sidebar
         let mini_sb = egui::Rect::from_min_max(
@@ -1307,7 +1670,10 @@ impl SettingsApp {
                 egui::pos2(mini_sb.right(), preview.top()),
                 egui::pos2(mini_sb.right(), preview.bottom()),
             ],
-            egui::Stroke::new(1.0_f32, tp.border_subtle),
+            egui::Stroke::new(
+                1.0_f32,
+                if tp.is_glass { tp.border } else { tp.border_subtle },
+            ),
         );
         // Active sidebar pill
         let sb_pill = egui::Rect::from_min_size(
@@ -1338,19 +1704,28 @@ impl SettingsApp {
                 tp.surface,
                 egui::Stroke::new(1.0_f32, tp.border),
             );
+            if tp.is_glass {
+                clip.line_segment(
+                    [
+                        egui::pos2(cr.left() + 4.0, cr.top() + 1.0),
+                        egui::pos2(cr.right() - 4.0, cr.top() + 1.0),
+                    ],
+                    egui::Stroke::new(1.0_f32, tp.top_sheen),
+                );
+            }
             clip.line_segment(
                 [
                     egui::pos2(cr.left() + 6.0, cr.center().y - 3.0),
                     egui::pos2(cr.left() + cr.width() * 0.48, cr.center().y - 3.0),
                 ],
-                egui::Stroke::new(2.0_f32, tp.text.linear_multiply(0.8)),
+                egui::Stroke::new(2.0_f32, tp.text.linear_multiply(0.85)),
             );
             clip.line_segment(
                 [
                     egui::pos2(cr.left() + 6.0, cr.center().y + 4.0),
                     egui::pos2(cr.left() + cr.width() * 0.34, cr.center().y + 4.0),
                 ],
-                egui::Stroke::new(1.5_f32, tp.muted.linear_multiply(0.65)),
+                egui::Stroke::new(1.5_f32, tp.muted.linear_multiply(0.7)),
             );
         }
         // Accent toggle pill in card1
@@ -1363,6 +1738,11 @@ impl SettingsApp {
             egui::pos2(mini_sw.right() - 4.0, mini_sw.center().y),
             2.5,
             tp.cta_text,
+        );
+        painter.rect_stroke(
+            preview,
+            egui::Rounding::same(8.0),
+            egui::Stroke::new(1.0_f32, tp.border),
         );
 
         // Theme name below preview
@@ -1698,6 +2078,11 @@ impl SettingsApp {
             any = true;
         }
         let before = ui.cursor().top();
+        dirty |= self.ui_clock(ui, pal, query, dt, needs_repaint);
+        if ui.cursor().top() > before + 2.0 {
+            any = true;
+        }
+        let before = ui.cursor().top();
         dirty |= self.ui_library(ui, pal, query, dt, needs_repaint);
         if ui.cursor().top() > before + 2.0 {
             any = true;
@@ -1730,8 +2115,8 @@ impl SettingsApp {
                     ui.label(
                         egui::RichText::new(ui_tr_wrap(
                             lang,
-                            "Try searching for \"theme\", \"hyperglass\", \"oled\", \"wallpaper engine\", \"monitor\", or \"ripple\".",
-                            "جرب البحث عن \"ثيم\" أو \"هايبر جلاس\" أو \"أوليد\" أو \"شاشات\" أو \"مجلد\" أو \"انتقال\".",
+                            "Try searching for \"theme\", \"hyperglass\", \"clock\", \"oled\", \"wallpaper engine\", or \"ripple\".",
+                            "جرب البحث عن \"ثيم\" أو \"هايبر جلاس\" أو \"ساعة\" أو \"أوليد\" أو \"شاشات\" أو \"انتقال\".",
                             64,
                         ))
                         .size(12.5)
@@ -1778,7 +2163,7 @@ impl SettingsApp {
 
         if settings_card_matches(
             query,
-            "theme dark oled light hyperglass glass appearance studio color سمة ثيم داكن فاتح أوليد هايبر جلاس مظهر",
+            "theme dark oled light hyperglass glass acrylic mica clear opacity tint refraction material appearance studio color سمة ثيم داكن فاتح أوليد هايبر جلاس أكريليك ميكا زجاج شفافية مظهر",
         ) {
             Self::show_card(ui, pal, |ui| {
                 Self::card_header(
@@ -1788,8 +2173,8 @@ impl SettingsApp {
                     &ui_tr(lang, "Theme", "السمة"),
                     &ui_tr_wrap(
                         lang,
-                        "Switch instantly between Obsidian Dark, pitch-black OLED, crisp Light, and translucent Hyperglass.",
-                        "بدل فورا بين الداكن، أوليد الأسود النقي، الفاتح الهادئ، وهايبر جلاس الزجاجي الشفاف.",
+                        "Switch instantly between Obsidian Dark, pitch-black OLED, crisp Light, and live see-through Hyperglass.",
+                        "بدل فورا بين الداكن، أوليد الأسود النقي، الفاتح الهادئ، وهايبر جلاس الزجاجي الشفاف الحي.",
                         66,
                     ),
                 );
@@ -1812,6 +2197,76 @@ impl SettingsApp {
                         }
                     }
                 });
+
+                if self.cfg.settings_theme == SettingsTheme::Hyperglass {
+                    ui.add_space(6.0);
+                    egui::Frame::none()
+                        .fill(pal.well)
+                        .stroke(egui::Stroke::new(1.0_f32, pal.border))
+                        .rounding(egui::Rounding::same(12.0))
+                        .inner_margin(egui::Margin::same(14.0))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            Self::sub_label(
+                                ui,
+                                pal,
+                                lang,
+                                &ui_tr(lang, "Hyperglass Material", "مادة هايبر جلاس"),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                for &mat in HyperglassMaterial::ALL {
+                                    let lbl =
+                                        shape_ar_for_egui(hyperglass_material_label(lang, mat));
+                                    if Self::choice_chip(
+                                        ui,
+                                        pal,
+                                        self.cfg.hyperglass_material == mat,
+                                        &lbl,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.cfg.hyperglass_material = mat;
+                                        dirty = true;
+                                    }
+                                }
+                            });
+                            ui.add_space(4.0);
+                            let op_pct =
+                                format!("{}%", (self.cfg.hyperglass_opacity * 100.0).round() as i32);
+                            if Self::slider_row(
+                                ui,
+                                pal,
+                                lang,
+                                &ui_tr(lang, "Glass Tint / Opacity", "تعتيم وشفافية الزجاج"),
+                                &mut self.cfg.hyperglass_opacity,
+                                0.08,
+                                0.70,
+                                0.24,
+                                0.01,
+                                &op_pct,
+                            ) {
+                                dirty = true;
+                            }
+                            let ref_pct = format!(
+                                "{}%",
+                                (self.cfg.hyperglass_refraction * 100.0).round() as i32
+                            );
+                            if Self::slider_row(
+                                ui,
+                                pal,
+                                lang,
+                                &ui_tr(lang, "Edge Refraction", "انكسار ولمعة الحواف"),
+                                &mut self.cfg.hyperglass_refraction,
+                                0.0,
+                                1.0,
+                                0.68,
+                                0.01,
+                                &ref_pct,
+                            ) {
+                                dirty = true;
+                            }
+                        });
+                }
 
                 ui.add_space(6.0);
                 Self::sub_label(ui, pal, lang, &ui_tr(lang, "Spectral accent", "اللون الطيفي"));
@@ -1963,6 +2418,654 @@ impl SettingsApp {
                     needs_repaint,
                 ) {
                     self.cfg.show_picker_hints = hints_on;
+                    dirty = true;
+                }
+            });
+        }
+
+        dirty
+    }
+
+    fn clock_preset_tile(
+        &self,
+        ui: &mut egui::Ui,
+        pal: ThemePalette,
+        preset: ClockPreset,
+        selected: bool,
+        tile_w: f32,
+    ) -> bool {
+        let size = egui::vec2(tile_w, 92.0);
+        let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+        let hovered = resp.hovered();
+        let focused = resp.has_focus();
+
+        let bg = if selected {
+            pal.accent_soft
+        } else if hovered {
+            pal.surface_hover
+        } else {
+            pal.well
+        };
+        let border = if selected || focused {
+            egui::Stroke::new(1.5_f32, pal.accent)
+        } else if hovered {
+            egui::Stroke::new(1.0_f32, pal.accent.linear_multiply(0.65))
+        } else {
+            egui::Stroke::new(1.0_f32, pal.border)
+        };
+        let painter = ui.painter();
+        painter.rect(rect, egui::Rounding::same(12.0), bg, border);
+
+        let canvas = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 7.0, rect.top() + 7.0),
+            egui::pos2(rect.right() - 7.0, rect.bottom() - 28.0),
+        );
+        draw_clock_preset_mini(painter, canvas, pal, preset, selected);
+
+        painter.text(
+            egui::pos2(rect.center().x, rect.bottom() - 14.0),
+            egui::Align2::CENTER_CENTER,
+            shape_ar_for_egui(clock_preset_label(self.cfg.language, preset)),
+            egui::FontId::new(
+                12.2,
+                if selected {
+                    egui::FontFamily::Name("semibold".into())
+                } else {
+                    egui::FontFamily::Proportional
+                },
+            ),
+            if selected || hovered { pal.text } else { pal.muted },
+        );
+
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    }
+
+    fn ui_clock(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: ThemePalette,
+        query: &str,
+        dt: f32,
+        needs_repaint: &mut bool,
+    ) -> bool {
+        let mut dirty = false;
+        let lang = self.cfg.language;
+        if query.is_empty() {
+            Self::section_heading(
+                ui,
+                pal,
+                lang,
+                &ui_tr(lang, "Clock", "الساعة"),
+                &ui_tr_wrap(
+                    lang,
+                    "An adaptive Rainmeter-style desktop clock behind your windows. Uses 0 MB when off.",
+                    "ساعة تفاعلية أنيقة على سطح المكتب خلف النوافذ المفتوحة. تستهلك 0 ميجا عند الإيقاف.",
+                    68,
+                ),
+            );
+        }
+
+        // 1. Live Clock Preview Card
+        if settings_card_matches(
+            query,
+            "clock desktop enable widget preview live rainmeter mond ساعة سطح المكتب تفعيل معاينة",
+        ) {
+            Self::show_card(ui, pal, |ui| {
+                let mut enabled = self.cfg.clock.enabled;
+                if self.toggle_row(
+                    ui,
+                    pal,
+                    &ui_tr(lang, "Enable Desktop Clock", "تفعيل ساعة سطح المكتب"),
+                    &ui_tr(
+                        lang,
+                        "Show an adaptive desktop clock behind open windows. Uses 0 MB when off.",
+                        "عرض ساعة تفاعلية على سطح المكتب خلف النوافذ. تستهلك 0 ميجا عند الإيقاف.",
+                    ),
+                    &mut enabled,
+                    dt,
+                    needs_repaint,
+                ) {
+                    self.cfg.clock.enabled = enabled;
+                    dirty = true;
+                }
+
+                ui.add_space(4.0);
+                let avail_w = ui.available_width();
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(avail_w, 140.0), egui::Sense::hover());
+                draw_live_clock_canvas(ui.painter(), rect, pal, lang, &self.cfg.clock);
+                // Tick preview smoothly at 1 s when seconds are shown, or 15 s otherwise.
+                ui.ctx().request_repaint_after(Duration::from_millis(
+                    if self.cfg.clock.show_seconds { 1000 } else { 15_000 },
+                ));
+            });
+        }
+
+        // 2. Clock Style Presets Card
+        if settings_card_matches(
+            query,
+            "clock preset style mond classic editorial glass pill stacked bold minimal line ساعة تصميم ستايل موند كبسولة",
+        ) {
+            Self::show_card(ui, pal, |ui| {
+                Self::card_header(
+                    ui,
+                    pal,
+                    lang,
+                    &ui_tr(lang, "Clock Style Presets", "تصاميم الساعة"),
+                    &ui_tr_wrap(
+                        lang,
+                        "Pick a curated desktop clock silhouette inspired by Mond and modern editorial layouts.",
+                        "اختر تصميما منتقى لساعة سطح المكتب مستوحى من موند والتصاميم الحديثة.",
+                        66,
+                    ),
+                );
+                let cols = ClockPreset::ALL.len();
+                let gap = 8.0;
+                let tile_w = ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32)
+                    .max(96.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for &preset in ClockPreset::ALL {
+                        if self.clock_preset_tile(
+                            ui,
+                            pal,
+                            preset,
+                            self.cfg.clock.preset == preset,
+                            tile_w,
+                        ) {
+                            self.cfg.clock.preset = preset;
+                            dirty = true;
+                        }
+                    }
+                });
+            });
+        }
+
+        // 3. Content & Format Card
+        if settings_card_matches(
+            query,
+            "clock content format weekday date time 24h seconds language follow app english arabic ساعة يوم تاريخ وقت ثواني لغة",
+        ) {
+            Self::show_card(ui, pal, |ui| {
+                Self::card_header(
+                    ui,
+                    pal,
+                    lang,
+                    &ui_tr(lang, "Content & Format", "المحتوى والتنسيق"),
+                    &ui_tr_wrap(
+                        lang,
+                        "Choose which time elements appear and whether the clock follows your app language.",
+                        "اختر عناصر الوقت التي تظهر ولغة عرض اليوم والتاريخ.",
+                        66,
+                    ),
+                );
+                let mut show_wd = self.cfg.clock.show_weekday;
+                if self.toggle_row(
+                    ui,
+                    pal,
+                    &ui_tr(lang, "Show Weekday", "إظهار اسم اليوم"),
+                    &ui_tr(
+                        lang,
+                        "Display the current day of the week headline.",
+                        "عرض عنوان اسم اليوم الحالي.",
+                    ),
+                    &mut show_wd,
+                    dt,
+                    needs_repaint,
+                ) {
+                    self.cfg.clock.show_weekday = show_wd;
+                    if !self.cfg.clock.show_weekday
+                        && !self.cfg.clock.show_date
+                        && !self.cfg.clock.show_time
+                    {
+                        self.cfg.clock.show_time = true;
+                    }
+                    dirty = true;
+                }
+
+                let mut show_dt = self.cfg.clock.show_date;
+                if self.toggle_row(
+                    ui,
+                    pal,
+                    &ui_tr(lang, "Show Date", "إظهار التاريخ"),
+                    &ui_tr(
+                        lang,
+                        "Display the calendar day, month, and year.",
+                        "عرض اليوم والشهر والسنة.",
+                    ),
+                    &mut show_dt,
+                    dt,
+                    needs_repaint,
+                ) {
+                    self.cfg.clock.show_date = show_dt;
+                    if !self.cfg.clock.show_weekday
+                        && !self.cfg.clock.show_date
+                        && !self.cfg.clock.show_time
+                    {
+                        self.cfg.clock.show_time = true;
+                    }
+                    dirty = true;
+                }
+
+                let mut show_tm = self.cfg.clock.show_time;
+                if self.toggle_row(
+                    ui,
+                    pal,
+                    &ui_tr(lang, "Show Time", "إظهار الوقت"),
+                    &ui_tr(
+                        lang,
+                        "Display the live hours and minutes readout.",
+                        "عرض الساعات والدقائق بشكل مباشر.",
+                    ),
+                    &mut show_tm,
+                    dt,
+                    needs_repaint,
+                ) {
+                    self.cfg.clock.show_time = show_tm;
+                    if !self.cfg.clock.show_weekday
+                        && !self.cfg.clock.show_date
+                        && !self.cfg.clock.show_time
+                    {
+                        self.cfg.clock.show_weekday = true;
+                    }
+                    dirty = true;
+                }
+
+                let mut t24 = self.cfg.clock.time_24h;
+                if self.toggle_row(
+                    ui,
+                    pal,
+                    &ui_tr(lang, "24-Hour Time", "نظام 24 ساعة"),
+                    &ui_tr(
+                        lang,
+                        "Display 14:30 instead of 02:30 PM.",
+                        "عرض 14:30 بدلا من 02:30 م.",
+                    ),
+                    &mut t24,
+                    dt,
+                    needs_repaint,
+                ) {
+                    self.cfg.clock.time_24h = t24;
+                    dirty = true;
+                }
+
+                let mut secs = self.cfg.clock.show_seconds;
+                if self.toggle_row(
+                    ui,
+                    pal,
+                    &ui_tr(lang, "Show Seconds", "إظهار الثواني"),
+                    &ui_tr(
+                        lang,
+                        "Refresh every second (when off, wakes only once per minute).",
+                        "تحديث كل ثانية (عند الإيقاف يتحدث مرة واحدة كل دقيقة).",
+                    ),
+                    &mut secs,
+                    dt,
+                    needs_repaint,
+                ) {
+                    self.cfg.clock.show_seconds = secs;
+                    dirty = true;
+                }
+
+                ui.add_space(6.0);
+                Self::sub_label(ui, pal, lang, &ui_tr(lang, "Clock Language", "لغة الساعة"));
+                ui.horizontal_wrapped(|ui| {
+                    for &cl in ClockLanguage::ALL {
+                        let lbl = shape_ar_for_egui(clock_lang_label(lang, cl));
+                        if Self::choice_chip(ui, pal, self.cfg.clock.clock_lang == cl, &lbl)
+                            .clicked()
+                        {
+                            self.cfg.clock.clock_lang = cl;
+                            dirty = true;
+                        }
+                    }
+                });
+            });
+        }
+
+        // 4. Placement & Monitors Card
+        if settings_card_matches(
+            query,
+            "clock placement monitor display all primary specific alignment left center right lock position drag sync reset موقع شاشة محاذاة قفل",
+        ) {
+            Self::show_card(ui, pal, |ui| {
+                Self::card_header(
+                    ui,
+                    pal,
+                    lang,
+                    &ui_tr(lang, "Placement & Monitors", "الموقع والشاشات"),
+                    &ui_tr_wrap(
+                        lang,
+                        "Choose which displays host the clock. Drag the clock directly on your desktop when unlocked.",
+                        "اختر الشاشات التي تعرض الساعة. اسحب الساعة مباشرة على سطح المكتب عند فتح القفل.",
+                        66,
+                    ),
+                );
+                let mon_n = self.monitors.len().max(1);
+                Self::sub_label(
+                    ui,
+                    pal,
+                    lang,
+                    &ui_tr(
+                        lang,
+                        &format!("Displays ({mon_n} connected)"),
+                        &format!("الشاشات ({mon_n} متصلة)"),
+                    ),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    for &mode in ClockMonitorMode::ALL {
+                        let lbl = shape_ar_for_egui(clock_monitor_mode_label(lang, mode));
+                        if Self::choice_chip(ui, pal, self.cfg.clock.monitor_mode == mode, &lbl)
+                            .clicked()
+                        {
+                            self.cfg.clock.monitor_mode = mode;
+                            dirty = true;
+                        }
+                    }
+                });
+
+                if self.cfg.clock.monitor_mode == ClockMonitorMode::Specific {
+                    ui.add_space(4.0);
+                    Self::sub_label(
+                        ui,
+                        pal,
+                        lang,
+                        &ui_tr(lang, "Select Display", "اختر الشاشة"),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        for idx in 0..mon_n {
+                            let lbl = if let Some(&(mw, mh)) = self.monitors.get(idx) {
+                                format!("{} ({mw}×{mh})", idx + 1)
+                            } else {
+                                format!("{}", idx + 1)
+                            };
+                            if Self::choice_chip(
+                                ui,
+                                pal,
+                                self.cfg.clock.monitor_index == idx,
+                                &lbl,
+                            )
+                            .clicked()
+                            {
+                                self.cfg.clock.monitor_index = idx;
+                                dirty = true;
+                            }
+                        }
+                    });
+                }
+
+                ui.add_space(6.0);
+                Self::sub_label(ui, pal, lang, &ui_tr(lang, "Alignment", "المحاذاة"));
+                ui.horizontal_wrapped(|ui| {
+                    for &al in ClockAlign::ALL {
+                        let lbl = shape_ar_for_egui(clock_align_label(lang, al));
+                        if Self::choice_chip(ui, pal, self.cfg.clock.alignment == al, &lbl)
+                            .clicked()
+                        {
+                            self.cfg.clock.alignment = al;
+                            dirty = true;
+                        }
+                    }
+                });
+
+                ui.add_space(4.0);
+                let mut locked = self.cfg.clock.locked;
+                if self.toggle_row(
+                    ui,
+                    pal,
+                    &ui_tr(lang, "Lock Position", "قفل الموقع"),
+                    &ui_tr(
+                        lang,
+                        "Disable dragging so clicks pass straight through to desktop icons.",
+                        "قفل الموقع لتمرير النقرات لأيقونات سطح المكتب.",
+                    ),
+                    &mut locked,
+                    dt,
+                    needs_repaint,
+                ) {
+                    self.cfg.clock.locked = locked;
+                    dirty = true;
+                }
+
+                if self.monitors.len() > 1 {
+                    let mut sync_pos = self.cfg.clock.sync_positions;
+                    if self.toggle_row(
+                        ui,
+                        pal,
+                        &ui_tr(lang, "Sync Position Across Monitors", "مزامنة الموقع بين الشاشات"),
+                        &ui_tr(
+                            lang,
+                            "Mirror the same clock position across every display.",
+                            "تطبيق نفس موقع الساعة تلقائيا على كل الشاشات.",
+                        ),
+                        &mut sync_pos,
+                        dt,
+                        needs_repaint,
+                    ) {
+                        self.cfg.clock.sync_positions = sync_pos;
+                        dirty = true;
+                    }
+                }
+
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if Self::action_button(
+                        ui,
+                        pal,
+                        &ui_tr(lang, "Reset Position to Center", "إعادة الموقع للمنتصف"),
+                        192.0,
+                    )
+                    .clicked()
+                    {
+                        self.cfg.clock.offset_x = 0;
+                        self.cfg.clock.offset_y = -140;
+                        self.cfg.clock.per_monitor_offsets.clear();
+                        dirty = true;
+                    }
+                    ui.label(
+                        egui::RichText::new(ui_tr(
+                            lang,
+                            &format!(
+                                "Offset: X {} · Y {}",
+                                self.cfg.clock.offset_x, self.cfg.clock.offset_y
+                            ),
+                            &format!(
+                                "الإزاحة: X {} · Y {}",
+                                self.cfg.clock.offset_x, self.cfg.clock.offset_y
+                            ),
+                        ))
+                        .size(12.0)
+                        .color(pal.muted),
+                    );
+                });
+            });
+        }
+
+        // 5. Typography & Color Card
+        if settings_card_matches(
+            query,
+            "clock typography font anurati segoe quicksand bahnschrift consolas georgia scale size letter spacing opacity shadow color hex adaptive white ivory highlight first letter mond خط حجم تباعد شفافية ظل لون",
+        ) {
+            Self::show_card(ui, pal, |ui| {
+                Self::card_header(
+                    ui,
+                    pal,
+                    lang,
+                    &ui_tr(lang, "Typography & Color", "الخطوط والألوان"),
+                    &ui_tr_wrap(
+                        lang,
+                        "Fine-tune typeface, scale, tracking, opacity, shadow depth, and adaptive accent tinting.",
+                        "اضبط الخط والحجم وتباعد الأحرف والشفافية والظل ولون التمييز التفاعلي.",
+                        66,
+                    ),
+                );
+                Self::sub_label(ui, pal, lang, &ui_tr(lang, "Font Family", "نوع الخط"));
+                ui.horizontal_wrapped(|ui| {
+                    for font_name in [
+                        "Auto",
+                        "Anurati",
+                        "Segoe UI Light",
+                        "Quicksand",
+                        "Bahnschrift",
+                        "Consolas",
+                        "Georgia",
+                    ] {
+                        let lbl = if font_name == "Auto" {
+                            ui_tr(lang, "Auto", "تلقائي")
+                        } else {
+                            font_name.to_string()
+                        };
+                        let selected = self.cfg.clock.font_family.eq_ignore_ascii_case(font_name);
+                        if Self::choice_chip(ui, pal, selected, &lbl).clicked() {
+                            self.cfg.clock.font_family = font_name.to_string();
+                            dirty = true;
+                        }
+                    }
+                });
+                let font_w = ui.available_width().min(360.0);
+                if Self::text_field(
+                    ui,
+                    &mut self.cfg.clock.font_family,
+                    &ui_tr(
+                        lang,
+                        "Or type any installed Windows font name...",
+                        "أو اكتب اسم أي خط مثبت في ويندوز...",
+                    ),
+                    font_w,
+                )
+                .changed()
+                {
+                    dirty = true;
+                }
+
+                ui.add_space(6.0);
+                let scale_pct = format!("{}%", (self.cfg.clock.scale * 100.0).round() as i32);
+                if Self::slider_row(
+                    ui,
+                    pal,
+                    lang,
+                    &ui_tr(lang, "Size Scale", "حجم الساعة"),
+                    &mut self.cfg.clock.scale,
+                    0.60,
+                    1.80,
+                    1.00,
+                    0.02,
+                    &scale_pct,
+                ) {
+                    dirty = true;
+                }
+                let spacing_pct =
+                    format!("{}%", (self.cfg.clock.letter_spacing * 100.0).round() as i32);
+                if Self::slider_row(
+                    ui,
+                    pal,
+                    lang,
+                    &ui_tr(lang, "Letter Spacing", "تباعد الأحرف"),
+                    &mut self.cfg.clock.letter_spacing,
+                    0.00,
+                    2.00,
+                    1.00,
+                    0.05,
+                    &spacing_pct,
+                ) {
+                    dirty = true;
+                }
+                let opacity_pct = format!("{}%", (self.cfg.clock.opacity * 100.0).round() as i32);
+                if Self::slider_row(
+                    ui,
+                    pal,
+                    lang,
+                    &ui_tr(lang, "Opacity", "الشفافية"),
+                    &mut self.cfg.clock.opacity,
+                    0.30,
+                    1.00,
+                    0.94,
+                    0.01,
+                    &opacity_pct,
+                ) {
+                    dirty = true;
+                }
+                let shadow_pct =
+                    format!("{}%", (self.cfg.clock.shadow_strength * 100.0).round() as i32);
+                if Self::slider_row(
+                    ui,
+                    pal,
+                    lang,
+                    &ui_tr(lang, "Shadow Strength", "قوة الظل"),
+                    &mut self.cfg.clock.shadow_strength,
+                    0.00,
+                    1.00,
+                    0.65,
+                    0.01,
+                    &shadow_pct,
+                ) {
+                    dirty = true;
+                }
+
+                ui.add_space(6.0);
+                Self::sub_label(ui, pal, lang, &ui_tr(lang, "Color Mode", "وضع اللون"));
+                ui.horizontal_wrapped(|ui| {
+                    for &cm in ClockColorMode::ALL {
+                        let lbl = shape_ar_for_egui(clock_color_mode_label(lang, cm));
+                        if Self::choice_chip(ui, pal, self.cfg.clock.color_mode == cm, &lbl)
+                            .clicked()
+                        {
+                            self.cfg.clock.color_mode = cm;
+                            dirty = true;
+                        }
+                    }
+                });
+
+                if self.cfg.clock.color_mode == ClockColorMode::Custom {
+                    ui.add_space(4.0);
+                    let parsed = parse_hex_color(&self.cfg.clock.custom_color_hex);
+                    ui.horizontal(|ui| {
+                        let (sw_rect, _) = ui
+                            .allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
+                        ui.painter().rect(
+                            sw_rect,
+                            egui::Rounding::same(8.0),
+                            parsed.unwrap_or(egui::Color32::WHITE),
+                            egui::Stroke::new(1.2_f32, pal.border),
+                        );
+                        if Self::text_field(
+                            ui,
+                            &mut self.cfg.clock.custom_color_hex,
+                            "#FFFFFF",
+                            148.0,
+                        )
+                        .changed()
+                        {
+                            dirty = true;
+                        }
+                        ui.label(
+                            egui::RichText::new(if parsed.is_some() {
+                                ui_tr(lang, "Valid", "صالح")
+                            } else {
+                                ui_tr(lang, "Use #RRGGBB", "استخدم #RRGGBB")
+                            })
+                            .size(12.2)
+                            .color(if parsed.is_some() { pal.ok } else { pal.err }),
+                        );
+                    });
+                }
+
+                ui.add_space(4.0);
+                let mut acc_first = self.cfg.clock.accent_first_letter;
+                if self.toggle_row(
+                    ui,
+                    pal,
+                    &ui_tr(lang, "Highlight First Letter", "تمييز الحرف الأول"),
+                    &ui_tr(
+                        lang,
+                        "Mond-inspired spectral accent on the first weekday character.",
+                        "تمييز الحرف الأول من اليوم باللون الطيفي بأسلوب موند.",
+                    ),
+                    &mut acc_first,
+                    dt,
+                    needs_repaint,
+                ) {
+                    self.cfg.clock.accent_first_letter = acc_first;
                     dirty = true;
                 }
             });
@@ -3504,7 +4607,8 @@ impl SettingsApp {
 }
 
 /// Paints the window background canvas: crisp flat OLED/Light, subtle obsidian top aura on Dark,
-/// or layered spectral liquid-glass aurora fields for Hyperglass (pure vector GPU shapes, 0 MB RAM).
+/// or a genuinely see-through low-alpha translucent veil + 2 ultra-soft spectral light pools on
+/// Hyperglass so Windows 11's live blurred Acrylic / Mica Alt desktop shines right through!
 fn paint_window_backdrop(
     painter: &egui::Painter,
     rect: egui::Rect,
@@ -3526,36 +4630,36 @@ fn paint_window_backdrop(
             }
         }
         SettingsTheme::Hyperglass => {
-            // Deep diagonal base mesh + soft layered spectral light pools behind frosted glass panels
-            let mut mesh = egui::Mesh::default();
-            let top_l = egui::Color32::from_rgb(12, 18, 36);
-            let top_r = egui::Color32::from_rgb(16, 22, 46);
-            let bot_l = egui::Color32::from_rgb(8, 11, 22);
-            let bot_r = egui::Color32::from_rgb(12, 14, 30);
-            mesh.colored_vertex(rect.left_top(), top_l);
-            mesh.colored_vertex(rect.right_top(), top_r);
-            mesh.colored_vertex(rect.right_bottom(), bot_r);
-            mesh.colored_vertex(rect.left_bottom(), bot_l);
-            mesh.add_triangle(0, 1, 2);
-            mesh.add_triangle(0, 2, 3);
-            painter.add(egui::Shape::mesh(mesh));
-
-            let p1 = egui::pos2(rect.left() + rect.width() * 0.22, rect.top() + rect.height() * 0.18);
-            let p2 = egui::pos2(rect.right() - rect.width() * 0.16, rect.top() + rect.height() * 0.26);
-            let p3 = egui::pos2(rect.center().x + rect.width() * 0.08, rect.bottom() - rect.height() * 0.14);
-            for (center, col, rad, alpha) in [
-                (p1, pal.accent, 290.0_f32, 18u8),
-                (p1, pal.accent, 180.0, 22),
-                (p2, pal.accent_alt, 310.0, 16),
-                (p2, pal.accent_alt, 190.0, 22),
-                (p3, pal.accent, 280.0, 14),
-            ] {
-                painter.circle_filled(
-                    center,
-                    rad,
-                    egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), alpha),
-                );
-            }
+            // Never paint an opaque canvas here — keep the OpenGL alpha transparent so DWM's
+            // live blurred desktop/windows shine through, accented by 2 whisper-soft light pools.
+            let p1 = egui::pos2(
+                rect.left() + rect.width() * 0.24,
+                rect.top() + rect.height() * 0.18,
+            );
+            let p2 = egui::pos2(
+                rect.right() - rect.width() * 0.16,
+                rect.bottom() - rect.height() * 0.18,
+            );
+            painter.circle_filled(
+                p1,
+                260.0,
+                egui::Color32::from_rgba_unmultiplied(
+                    pal.accent.r(),
+                    pal.accent.g(),
+                    pal.accent.b(),
+                    14,
+                ),
+            );
+            painter.circle_filled(
+                p2,
+                280.0,
+                egui::Color32::from_rgba_unmultiplied(
+                    pal.accent_alt.r(),
+                    pal.accent_alt.g(),
+                    pal.accent_alt.b(),
+                    12,
+                ),
+            );
         }
     }
 }
@@ -3676,6 +4780,15 @@ fn draw_tab_icon(painter: &egui::Painter, tab: Tab, r: egui::Rect, col: egui::Co
             ];
             painter.add(egui::Shape::closed_line(pts, stroke));
             painter.circle_filled(c, 2.0, col);
+        }
+        Tab::Clock => {
+            // Clean minimalist analog clock glyph
+            let c = r.center();
+            let rad = r.width() * 0.43;
+            painter.circle_stroke(c, rad, stroke);
+            painter.line_segment([c, egui::pos2(c.x, c.y - rad * 0.56)], stroke);
+            painter.line_segment([c, egui::pos2(c.x + rad * 0.46, c.y + rad * 0.18)], stroke);
+            painter.circle_filled(c, 1.3, col);
         }
         Tab::Library => {
             let outer = r.shrink(1.0);
@@ -4003,6 +5116,730 @@ fn draw_style_preview(
     }
 }
 
+fn parse_hex_color(raw: &str) -> Option<egui::Color32> {
+    let hex = raw.trim().trim_start_matches('#');
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some(egui::Color32::from_rgb(r, g, b))
+}
+
+fn with_alpha(c: egui::Color32, alpha: f32) -> egui::Color32 {
+    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_shadowed(
+    painter: &egui::Painter,
+    pos: egui::Pos2,
+    align: egui::Align2,
+    text: &str,
+    font: egui::FontId,
+    col: egui::Color32,
+    shadow_col: egui::Color32,
+    shadow_dy: f32,
+) {
+    if shadow_col.a() > 2 {
+        painter.text(
+            egui::pos2(pos.x, pos.y + shadow_dy),
+            align,
+            text,
+            font.clone(),
+            shadow_col,
+        );
+    }
+    painter.text(pos, align, text, font, col);
+}
+
+struct LiveClockParts {
+    weekday: String,
+    date: String,
+    time: String,
+    is_arabic: bool,
+}
+
+fn format_live_clock_parts(app_lang: AppLanguage, clk: &DesktopClockConfig) -> LiveClockParts {
+    let st = unsafe { GetLocalTime() };
+    let lang = clk.clock_lang.resolve(app_lang);
+    let is_arabic = lang.is_arabic();
+
+    let weekday_raw = if is_arabic {
+        match st.wDayOfWeek {
+            0 => "الأحد",
+            1 => "الإثنين",
+            2 => "الثلاثاء",
+            3 => "الأربعاء",
+            4 => "الخميس",
+            5 => "الجمعة",
+            _ => "السبت",
+        }
+    } else {
+        match st.wDayOfWeek {
+            0 => "SUNDAY",
+            1 => "MONDAY",
+            2 => "TUESDAY",
+            3 => "WEDNESDAY",
+            4 => "THURSDAY",
+            5 => "FRIDAY",
+            _ => "SATURDAY",
+        }
+    };
+
+    let weekday = if is_arabic {
+        shape_ar_for_egui(weekday_raw)
+    } else {
+        let gap = if clk.letter_spacing >= 1.35 {
+            "  "
+        } else if clk.letter_spacing >= 0.35 {
+            " "
+        } else {
+            ""
+        };
+        if gap.is_empty() {
+            weekday_raw.to_string()
+        } else {
+            let mut spaced = String::with_capacity(weekday_raw.len() * (1 + gap.len()));
+            for (idx, ch) in weekday_raw.chars().enumerate() {
+                if idx > 0 {
+                    spaced.push_str(gap);
+                }
+                spaced.push(ch);
+            }
+            spaced
+        }
+    };
+
+    let month = if is_arabic {
+        match st.wMonth {
+            1 => "يناير",
+            2 => "فبراير",
+            3 => "مارس",
+            4 => "أبريل",
+            5 => "مايو",
+            6 => "يونيو",
+            7 => "يوليو",
+            8 => "أغسطس",
+            9 => "سبتمبر",
+            10 => "أكتوبر",
+            11 => "نوفمبر",
+            _ => "ديسمبر",
+        }
+    } else {
+        match st.wMonth {
+            1 => "JAN",
+            2 => "FEB",
+            3 => "MAR",
+            4 => "APR",
+            5 => "MAY",
+            6 => "JUN",
+            7 => "JUL",
+            8 => "AUG",
+            9 => "SEP",
+            10 => "OCT",
+            11 => "NOV",
+            _ => "DEC",
+        }
+    };
+    let date = shape_ar_for_egui(&format!("{:02} {} {}", st.wDay, month, st.wYear));
+
+    let sec_part = if clk.show_seconds {
+        format!(":{:02}", st.wSecond)
+    } else {
+        String::new()
+    };
+    let time = if clk.time_24h {
+        format!("{:02}:{:02}{sec_part}", st.wHour, st.wMinute)
+    } else {
+        let (h12, ampm) = match st.wHour {
+            0 => (12, if is_arabic { "ص" } else { "AM" }),
+            1..=11 => (st.wHour, if is_arabic { "ص" } else { "AM" }),
+            12 => (12, if is_arabic { "م" } else { "PM" }),
+            _ => (st.wHour - 12, if is_arabic { "م" } else { "PM" }),
+        };
+        shape_ar_for_egui(&format!("{h12:02}:{:02}{sec_part} {ampm}", st.wMinute))
+    };
+
+    LiveClockParts {
+        weekday,
+        date,
+        time,
+        is_arabic,
+    }
+}
+
+fn draw_live_clock_canvas(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    pal: ThemePalette,
+    app_lang: AppLanguage,
+    clk: &DesktopClockConfig,
+) {
+    // Simulated atmospheric desktop wallpaper + taskbar strip
+    let clip = painter.with_clip_rect(rect);
+    let mut bg_mesh = egui::Mesh::default();
+    bg_mesh.colored_vertex(rect.left_top(), egui::Color32::from_rgb(12, 18, 36));
+    bg_mesh.colored_vertex(rect.right_top(), egui::Color32::from_rgb(20, 28, 54));
+    bg_mesh.colored_vertex(rect.right_bottom(), egui::Color32::from_rgb(11, 20, 38));
+    bg_mesh.colored_vertex(rect.left_bottom(), egui::Color32::from_rgb(9, 13, 24));
+    bg_mesh.add_triangle(0, 1, 2);
+    bg_mesh.add_triangle(0, 2, 3);
+    clip.add(egui::Shape::mesh(bg_mesh));
+
+    // Soft wallpaper horizon aurora glow
+    clip.circle_filled(
+        egui::pos2(rect.left() + rect.width() * 0.24, rect.top() + rect.height() * 0.25),
+        84.0,
+        egui::Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 30),
+    );
+    clip.circle_filled(
+        egui::pos2(rect.right() - rect.width() * 0.22, rect.bottom() - 26.0),
+        78.0,
+        egui::Color32::from_rgba_unmultiplied(
+            pal.accent_alt.r(),
+            pal.accent_alt.g(),
+            pal.accent_alt.b(),
+            26,
+        ),
+    );
+    // Subtle minimalist dual-peak horizon silhouette (two clean convex triangles)
+    let hill_left = vec![
+        egui::pos2(rect.left(), rect.bottom() - 12.0),
+        egui::pos2(rect.left() + rect.width() * 0.24, rect.bottom() - 36.0),
+        egui::pos2(rect.left() + rect.width() * 0.56, rect.bottom() - 12.0),
+    ];
+    let hill_right = vec![
+        egui::pos2(rect.left() + rect.width() * 0.42, rect.bottom() - 12.0),
+        egui::pos2(rect.left() + rect.width() * 0.76, rect.bottom() - 42.0),
+        egui::pos2(rect.right(), rect.bottom() - 12.0),
+    ];
+    clip.add(egui::Shape::convex_polygon(
+        hill_left,
+        egui::Color32::from_rgba_unmultiplied(8, 12, 22, 130),
+        egui::Stroke::NONE,
+    ));
+    clip.add(egui::Shape::convex_polygon(
+        hill_right,
+        egui::Color32::from_rgba_unmultiplied(6, 10, 19, 155),
+        egui::Stroke::NONE,
+    ));
+
+    // Sleek Windows 11 translucent taskbar strip at bottom
+    let tb = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 1.0, rect.bottom() - 13.0),
+        egui::pos2(rect.right() - 1.0, rect.bottom() - 1.0),
+    );
+    clip.rect_filled(
+        tb,
+        egui::Rounding::ZERO,
+        egui::Color32::from_rgba_unmultiplied(8, 10, 18, 220),
+    );
+    clip.line_segment(
+        [egui::pos2(tb.left(), tb.top()), egui::pos2(tb.right(), tb.top())],
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 26)),
+    );
+    for k in -2i32..=2 {
+        let icon_r = egui::Rect::from_center_size(
+            egui::pos2(tb.center().x + k as f32 * 10.0, tb.center().y),
+            egui::vec2(5.5, 5.5),
+        );
+        let col = if k == 0 {
+            pal.accent
+        } else {
+            egui::Color32::from_rgba_unmultiplied(210, 222, 245, 115)
+        };
+        clip.rect_filled(icon_r, egui::Rounding::same(1.5), col);
+    }
+
+    // Live clock rendering stage
+    let stage = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 26.0, rect.top() + 24.0),
+        egui::pos2(rect.right() - 26.0, rect.bottom() - 18.0),
+    );
+    let parts = format_live_clock_parts(app_lang, clk);
+    let op = clk.opacity.clamp(0.30, 1.0);
+    let sh = clk.shadow_strength.clamp(0.0, 1.0);
+    let (base_rgb, accent_rgb) = match clk.color_mode {
+        ClockColorMode::AdaptiveAccent => (egui::Color32::from_rgb(244, 248, 255), pal.accent),
+        ClockColorMode::PureWhite => (egui::Color32::WHITE, pal.accent),
+        ClockColorMode::WarmIvory => (
+            egui::Color32::from_rgb(252, 244, 226),
+            egui::Color32::from_rgb(246, 198, 134),
+        ),
+        ClockColorMode::Custom => (
+            parse_hex_color(&clk.custom_color_hex).unwrap_or(egui::Color32::WHITE),
+            pal.accent,
+        ),
+    };
+    let main_col = with_alpha(base_rgb, op);
+    let sub_col = with_alpha(base_rgb, op * 0.80);
+    let accent_col = with_alpha(accent_rgb, op);
+    let shadow_col = egui::Color32::from_rgba_unmultiplied(
+        0,
+        0,
+        0,
+        (sh * 195.0 * op).round().clamp(0.0, 210.0) as u8,
+    );
+    let shadow_dy = 1.2 + sh * 1.8;
+
+    let ps = 0.74 + ((clk.scale.clamp(0.60, 1.80) - 0.60) / 1.20) * 0.44;
+    let (anchor_x, align2) = match clk.alignment {
+        ClockAlign::Left => (stage.left() + 6.0, egui::Align2::LEFT_CENTER),
+        ClockAlign::Center => (stage.center().x, egui::Align2::CENTER_CENTER),
+        ClockAlign::Right => (stage.right() - 6.0, egui::Align2::RIGHT_CENTER),
+    };
+    let cy = stage.center().y;
+
+    let draw_weekday_mond = |y: f32, font_sz: f32| {
+        let font = egui::FontId::new(font_sz, egui::FontFamily::Name("semibold".into()));
+        if clk.accent_first_letter && !parts.is_arabic {
+            let mut chars = parts.weekday.chars();
+            if let Some(first_ch) = chars.next() {
+                let g1 = clip.layout_no_wrap(first_ch.to_string(), font.clone(), accent_col);
+                let g2 = clip.layout_no_wrap(chars.as_str().to_string(), font, main_col);
+                let g1_w = g1.size().x;
+                let total_w = g1_w + g2.size().x;
+                let max_h = g1.size().y.max(g2.size().y);
+                let x0 = match clk.alignment {
+                    ClockAlign::Left => anchor_x,
+                    ClockAlign::Center => anchor_x - total_w * 0.5,
+                    ClockAlign::Right => anchor_x - total_w,
+                };
+                let y0 = y - max_h * 0.5;
+                if shadow_col.a() > 2 {
+                    clip.galley_with_override_text_color(
+                        egui::pos2(x0, y0 + shadow_dy),
+                        g1.clone(),
+                        shadow_col,
+                    );
+                    clip.galley_with_override_text_color(
+                        egui::pos2(x0 + g1_w, y0 + shadow_dy),
+                        g2.clone(),
+                        shadow_col,
+                    );
+                }
+                clip.galley(egui::pos2(x0, y0), g1, accent_col);
+                clip.galley(egui::pos2(x0 + g1_w, y0), g2, main_col);
+                return;
+            }
+        }
+        draw_text_shadowed(
+            &clip,
+            egui::pos2(anchor_x, y),
+            align2,
+            &parts.weekday,
+            font,
+            main_col,
+            shadow_col,
+            shadow_dy,
+        );
+        if clk.accent_first_letter && parts.is_arabic {
+            let g = clip.layout_no_wrap(
+                parts.weekday.clone(),
+                egui::FontId::new(font_sz, egui::FontFamily::Name("semibold".into())),
+                main_col,
+            );
+            let dot_x = match clk.alignment {
+                ClockAlign::Left => anchor_x + g.size().x + 8.0,
+                ClockAlign::Center => anchor_x + g.size().x * 0.5 + 8.0,
+                ClockAlign::Right => anchor_x + 6.0,
+            };
+            clip.circle_filled(egui::pos2(dot_x, y), 3.0, accent_col);
+        }
+    };
+
+    match clk.preset {
+        ClockPreset::MondClassic => {
+            let mut y = cy
+                - match (clk.show_weekday, clk.show_date, clk.show_time) {
+                    (true, true, true) => 24.0 * ps,
+                    (true, true, false) | (true, false, true) | (false, true, true) => 12.0 * ps,
+                    _ => 0.0,
+                };
+            if clk.show_weekday {
+                draw_weekday_mond(y, 21.0 * ps);
+                y += 23.0 * ps;
+            }
+            if clk.show_date {
+                draw_text_shadowed(
+                    &clip,
+                    egui::pos2(anchor_x, y),
+                    align2,
+                    &parts.date,
+                    egui::FontId::proportional(10.8 * ps),
+                    sub_col,
+                    shadow_col,
+                    shadow_dy,
+                );
+                y += 18.0 * ps;
+            }
+            if clk.show_time {
+                let decorated = format!("·  {}  ·", parts.time);
+                draw_text_shadowed(
+                    &clip,
+                    egui::pos2(anchor_x, y),
+                    align2,
+                    &decorated,
+                    egui::FontId::proportional(12.2 * ps),
+                    main_col,
+                    shadow_col,
+                    shadow_dy,
+                );
+            }
+        }
+        ClockPreset::Editorial => {
+            if clk.show_weekday {
+                draw_text_shadowed(
+                    &clip,
+                    egui::pos2(anchor_x, cy - 26.0 * ps),
+                    align2,
+                    &parts.weekday,
+                    egui::FontId::proportional(10.2 * ps),
+                    if clk.accent_first_letter {
+                        accent_col
+                    } else {
+                        sub_col
+                    },
+                    shadow_col,
+                    shadow_dy,
+                );
+            }
+            if clk.show_time {
+                draw_text_shadowed(
+                    &clip,
+                    egui::pos2(anchor_x, cy - 2.0 * ps),
+                    align2,
+                    &parts.time,
+                    egui::FontId::proportional(26.0 * ps),
+                    main_col,
+                    shadow_col,
+                    shadow_dy,
+                );
+            }
+            // Editorial accent divider hairline
+            let rule_w = 42.0 * ps;
+            let rule_x0 = match clk.alignment {
+                ClockAlign::Left => anchor_x,
+                ClockAlign::Center => anchor_x - rule_w * 0.5,
+                ClockAlign::Right => anchor_x - rule_w,
+            };
+            clip.line_segment(
+                [
+                    egui::pos2(rule_x0, cy + 16.0 * ps),
+                    egui::pos2(rule_x0 + rule_w, cy + 16.0 * ps),
+                ],
+                egui::Stroke::new(1.5_f32, accent_col),
+            );
+            if clk.show_date {
+                draw_text_shadowed(
+                    &clip,
+                    egui::pos2(anchor_x, cy + 27.0 * ps),
+                    align2,
+                    &parts.date,
+                    egui::FontId::proportional(10.4 * ps),
+                    sub_col,
+                    shadow_col,
+                    shadow_dy,
+                );
+            }
+        }
+        ClockPreset::GlassPill => {
+            let pill_w = (232.0 * ps).min(stage.width() - 8.0);
+            let pill_h = (64.0 * ps).min(stage.height() - 8.0);
+            let pill_x0 = match clk.alignment {
+                ClockAlign::Left => stage.left() + 4.0,
+                ClockAlign::Center => stage.center().x - pill_w * 0.5,
+                ClockAlign::Right => stage.right() - pill_w - 4.0,
+            };
+            let pill_r = egui::Rect::from_min_size(
+                egui::pos2(pill_x0, cy - pill_h * 0.5),
+                egui::vec2(pill_w, pill_h),
+            );
+            clip.rect(
+                pill_r,
+                egui::Rounding::same(pill_h * 0.48),
+                egui::Color32::from_rgba_unmultiplied(18, 28, 52, (118.0 * op) as u8),
+                egui::Stroke::new(
+                    1.1_f32,
+                    egui::Color32::from_rgba_unmultiplied(220, 236, 255, (92.0 * op) as u8),
+                ),
+            );
+            clip.line_segment(
+                [
+                    egui::pos2(pill_r.left() + 22.0, pill_r.top() + 1.0),
+                    egui::pos2(pill_r.right() - 22.0, pill_r.top() + 1.0),
+                ],
+                egui::Stroke::new(
+                    1.0_f32,
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, (110.0 * op) as u8),
+                ),
+            );
+            let tx = pill_r.center().x;
+            if clk.show_time {
+                draw_text_shadowed(
+                    &clip,
+                    egui::pos2(tx, pill_r.center().y - if clk.show_weekday || clk.show_date { 9.0 * ps } else { 0.0 }),
+                    egui::Align2::CENTER_CENTER,
+                    &parts.time,
+                    egui::FontId::new(20.0 * ps, egui::FontFamily::Name("semibold".into())),
+                    main_col,
+                    shadow_col,
+                    shadow_dy,
+                );
+            }
+            let meta = match (clk.show_weekday, clk.show_date) {
+                (true, true) => format!("{}  ·  {}", parts.weekday, parts.date),
+                (true, false) => parts.weekday.clone(),
+                (false, true) => parts.date.clone(),
+                (false, false) => String::new(),
+            };
+            if !meta.is_empty() {
+                draw_text_shadowed(
+                    &clip,
+                    egui::pos2(tx, pill_r.center().y + if clk.show_time { 12.5 * ps } else { 0.0 }),
+                    egui::Align2::CENTER_CENTER,
+                    &meta,
+                    egui::FontId::proportional(10.0 * ps),
+                    if clk.accent_first_letter {
+                        with_alpha(mix_opaque(base_rgb, accent_rgb, 0.32), op)
+                    } else {
+                        sub_col
+                    },
+                    shadow_col,
+                    shadow_dy,
+                );
+            }
+        }
+        ClockPreset::StackedBold => {
+            if clk.show_time {
+                draw_text_shadowed(
+                    &clip,
+                    egui::pos2(anchor_x, cy - 10.0 * ps),
+                    align2,
+                    &parts.time,
+                    egui::FontId::new(29.0 * ps, egui::FontFamily::Name("semibold".into())),
+                    main_col,
+                    shadow_col,
+                    shadow_dy,
+                );
+            }
+            let sub = match (clk.show_weekday, clk.show_date) {
+                (true, true) => format!("{}  ·  {}", parts.weekday, parts.date),
+                (true, false) => parts.weekday.clone(),
+                (false, true) => parts.date.clone(),
+                (false, false) => String::new(),
+            };
+            if !sub.is_empty() {
+                draw_text_shadowed(
+                    &clip,
+                    egui::pos2(anchor_x, cy + 19.0 * ps),
+                    align2,
+                    &sub,
+                    egui::FontId::new(11.0 * ps, egui::FontFamily::Name("semibold".into())),
+                    if clk.accent_first_letter {
+                        accent_col
+                    } else {
+                        sub_col
+                    },
+                    shadow_col,
+                    shadow_dy,
+                );
+            }
+        }
+        ClockPreset::MinimalLine => {
+            let mut segs: Vec<String> = Vec::new();
+            if clk.show_weekday {
+                segs.push(parts.weekday.clone());
+            }
+            if clk.show_date {
+                segs.push(parts.date.clone());
+            }
+            if clk.show_time {
+                segs.push(parts.time.clone());
+            }
+            let line = segs.join("   ·   ");
+            draw_text_shadowed(
+                &clip,
+                egui::pos2(anchor_x, cy),
+                align2,
+                &line,
+                egui::FontId::proportional(14.0 * ps),
+                main_col,
+                shadow_col,
+                shadow_dy,
+            );
+            if clk.accent_first_letter {
+                let bar_w = 54.0 * ps;
+                let bx0 = match clk.alignment {
+                    ClockAlign::Left => anchor_x,
+                    ClockAlign::Center => anchor_x - bar_w * 0.5,
+                    ClockAlign::Right => anchor_x - bar_w,
+                };
+                clip.line_segment(
+                    [egui::pos2(bx0, cy + 13.0 * ps), egui::pos2(bx0 + bar_w, cy + 13.0 * ps)],
+                    egui::Stroke::new(1.6_f32, accent_col),
+                );
+            }
+        }
+    }
+
+    // Status indicator pill in top-left corner of preview canvas
+    let status_lbl = if clk.enabled {
+        ui_tr(
+            app_lang,
+            &format!("Active · {}", clk.preset.name()),
+            &format!("مفعل · {}", clock_preset_label(app_lang, clk.preset)),
+        )
+    } else {
+        ui_tr(
+            app_lang,
+            &format!("Off · {}", clk.preset.name()),
+            &format!("متوقف · {}", clock_preset_label(app_lang, clk.preset)),
+        )
+    };
+    let dot_col = if clk.enabled { pal.ok } else { pal.muted };
+    painter.circle_filled(egui::pos2(rect.left() + 14.0, rect.top() + 14.0), 3.5, dot_col);
+    painter.text(
+        egui::pos2(rect.left() + 24.0, rect.top() + 14.0),
+        egui::Align2::LEFT_CENTER,
+        status_lbl,
+        egui::FontId::proportional(11.0),
+        egui::Color32::from_rgb(194, 206, 228),
+    );
+
+    painter.rect_stroke(
+        rect,
+        egui::Rounding::same(12.0),
+        egui::Stroke::new(1.0_f32, pal.border),
+    );
+}
+
+fn draw_clock_preset_mini(
+    painter: &egui::Painter,
+    canvas: egui::Rect,
+    pal: ThemePalette,
+    preset: ClockPreset,
+    selected: bool,
+) {
+    let bg = if pal.is_light {
+        egui::Color32::from_rgb(28, 34, 48)
+    } else {
+        egui::Color32::from_rgb(12, 16, 28)
+    };
+    painter.rect_filled(canvas, egui::Rounding::same(7.0), bg);
+    let clip = painter.with_clip_rect(canvas);
+    let c = canvas.center();
+    let fg = egui::Color32::from_rgb(236, 242, 255);
+    let sub = egui::Color32::from_rgb(154, 168, 196);
+    let hi = if selected {
+        pal.accent
+    } else {
+        pal.accent.linear_multiply(0.85)
+    };
+
+    match preset {
+        ClockPreset::MondClassic => {
+            // Spaced headline with accent first char + short date + dot time
+            let y1 = c.y - 11.0;
+            clip.line_segment(
+                [egui::pos2(c.x - 24.0, y1), egui::pos2(c.x - 18.0, y1)],
+                egui::Stroke::new(2.8_f32, hi),
+            );
+            clip.line_segment(
+                [egui::pos2(c.x - 14.0, y1), egui::pos2(c.x + 24.0, y1)],
+                egui::Stroke::new(2.2_f32, fg),
+            );
+            clip.line_segment(
+                [egui::pos2(c.x - 15.0, c.y + 1.0), egui::pos2(c.x + 15.0, c.y + 1.0)],
+                egui::Stroke::new(1.4_f32, sub),
+            );
+            clip.text(
+                egui::pos2(c.x, c.y + 12.0),
+                egui::Align2::CENTER_CENTER,
+                "· 10:42 ·",
+                egui::FontId::proportional(8.8),
+                fg.linear_multiply(0.88),
+            );
+        }
+        ClockPreset::Editorial => {
+            clip.line_segment(
+                [egui::pos2(c.x - 16.0, c.y - 14.0), egui::pos2(c.x + 16.0, c.y - 14.0)],
+                egui::Stroke::new(1.2_f32, hi),
+            );
+            clip.text(
+                egui::pos2(c.x, c.y - 1.0),
+                egui::Align2::CENTER_CENTER,
+                "10:42",
+                egui::FontId::proportional(14.5),
+                fg,
+            );
+            clip.line_segment(
+                [egui::pos2(c.x - 12.0, c.y + 10.0), egui::pos2(c.x + 12.0, c.y + 10.0)],
+                egui::Stroke::new(1.2_f32, hi),
+            );
+            clip.line_segment(
+                [egui::pos2(c.x - 18.0, c.y + 16.0), egui::pos2(c.x + 18.0, c.y + 16.0)],
+                egui::Stroke::new(1.1_f32, sub),
+            );
+        }
+        ClockPreset::GlassPill => {
+            let pill = egui::Rect::from_center_size(c, egui::vec2(canvas.width() * 0.78, 28.0));
+            clip.rect(
+                pill,
+                egui::Rounding::same(14.0),
+                egui::Color32::from_rgba_unmultiplied(40, 56, 92, 130),
+                egui::Stroke::new(1.0_f32, hi.linear_multiply(0.85)),
+            );
+            clip.text(
+                egui::pos2(c.x, c.y - 4.0),
+                egui::Align2::CENTER_CENTER,
+                "10:42",
+                egui::FontId::new(11.0, egui::FontFamily::Name("semibold".into())),
+                fg,
+            );
+            clip.line_segment(
+                [egui::pos2(c.x - 16.0, c.y + 6.5), egui::pos2(c.x + 16.0, c.y + 6.5)],
+                egui::Stroke::new(1.2_f32, sub),
+            );
+        }
+        ClockPreset::StackedBold => {
+            clip.text(
+                egui::pos2(c.x, c.y - 5.0),
+                egui::Align2::CENTER_CENTER,
+                "10:42",
+                egui::FontId::new(16.0, egui::FontFamily::Name("semibold".into())),
+                fg,
+            );
+            clip.line_segment(
+                [egui::pos2(c.x - 20.0, c.y + 11.0), egui::pos2(c.x + 20.0, c.y + 11.0)],
+                egui::Stroke::new(2.0_f32, hi),
+            );
+        }
+        ClockPreset::MinimalLine => {
+            clip.text(
+                egui::pos2(c.x, c.y - 1.0),
+                egui::Align2::CENTER_CENTER,
+                "SAT · 10:42",
+                egui::FontId::proportional(9.5),
+                fg,
+            );
+            clip.line_segment(
+                [egui::pos2(c.x - 18.0, c.y + 9.0), egui::pos2(c.x + 18.0, c.y + 9.0)],
+                egui::Stroke::new(1.4_f32, hi),
+            );
+        }
+    }
+
+    painter.rect_stroke(
+        canvas,
+        egui::Rounding::same(7.0),
+        egui::Stroke::new(1.0_f32, pal.border_subtle),
+    );
+}
+
 fn open_in_explorer(path: &str) {
     if !path.is_empty() {
         let p = Path::new(path);
@@ -4028,25 +5865,73 @@ mod tests {
 
     #[test]
     fn tab_cycle_wraps_cleanly() {
-        assert_eq!(Tab::Appearance.next(), Tab::Library);
+        assert_eq!(Tab::ALL.len(), 5);
+        assert_eq!(Tab::Appearance.next(), Tab::Clock);
+        assert_eq!(Tab::Clock.next(), Tab::Library);
         assert_eq!(Tab::Library.next(), Tab::Transitions);
         assert_eq!(Tab::Transitions.next(), Tab::General);
         assert_eq!(Tab::General.next(), Tab::Appearance);
         assert_eq!(Tab::Appearance.prev(), Tab::General);
+        assert_eq!(Tab::Clock.prev(), Tab::Appearance);
     }
 
     #[test]
     fn all_four_themes_build_distinct_palettes() {
-        let dark = ThemePalette::from_config(SettingsTheme::Dark, AccentPreset::SpectralIndigo);
-        let oled = ThemePalette::from_config(SettingsTheme::OledDark, AccentPreset::SpectralIndigo);
-        let light = ThemePalette::from_config(SettingsTheme::Light, AccentPreset::SpectralIndigo);
-        let glass =
-            ThemePalette::from_config(SettingsTheme::Hyperglass, AccentPreset::SpectralIndigo);
+        let dark = ThemePalette::from_config(
+            SettingsTheme::Dark,
+            AccentPreset::SpectralIndigo,
+            0.24,
+            0.68,
+            HyperglassMaterial::Acrylic,
+        );
+        let oled = ThemePalette::from_config(
+            SettingsTheme::OledDark,
+            AccentPreset::SpectralIndigo,
+            0.24,
+            0.68,
+            HyperglassMaterial::Acrylic,
+        );
+        let light = ThemePalette::from_config(
+            SettingsTheme::Light,
+            AccentPreset::SpectralIndigo,
+            0.24,
+            0.68,
+            HyperglassMaterial::Acrylic,
+        );
+        let glass = ThemePalette::from_config(
+            SettingsTheme::Hyperglass,
+            AccentPreset::SpectralIndigo,
+            0.24,
+            0.68,
+            HyperglassMaterial::Acrylic,
+        );
+        let clear_glass = ThemePalette::from_config(
+            SettingsTheme::Hyperglass,
+            AccentPreset::SpectralIndigo,
+            0.24,
+            0.68,
+            HyperglassMaterial::ClearGlass,
+        );
 
         assert_eq!(oled.bg, egui::Color32::from_rgb(0, 0, 0));
         assert!(light.is_light && !dark.is_light);
-        assert!(glass.is_glass && glass.surface.a() < 255);
+        assert!(glass.is_glass);
+        assert!(glass.bg.a() < 120, "Hyperglass bg must stay translucent: {}", glass.bg.a());
+        assert!(
+            glass.surface.a() < 160,
+            "Hyperglass surface must stay translucent: {}",
+            glass.surface.a()
+        );
+        assert!(clear_glass.surface.a() < glass.surface.a());
         assert_ne!(dark.bg, oled.bg);
         assert_ne!(dark.bg, light.bg);
+    }
+
+    #[test]
+    fn parse_hex_color_validates_six_digit_rgb() {
+        assert_eq!(parse_hex_color("#7AA2F7"), Some(egui::Color32::from_rgb(0x7A, 0xA2, 0xF7)));
+        assert_eq!(parse_hex_color("ffffff"), Some(egui::Color32::WHITE));
+        assert_eq!(parse_hex_color("#FFF"), None);
+        assert_eq!(parse_hex_color("#ZZZZZZ"), None);
     }
 }

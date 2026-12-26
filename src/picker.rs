@@ -13,11 +13,11 @@ use crate::motion::{
 };
 use crate::shaders::get_shader_bytecodes;
 use crate::transition::{
-    cancel_active_transition, create_d3d11_device, create_texture_srv, park_warm_d3d11,
-    release_warm_d3d11_now, spawn_expand_desktop_handoff, spawn_random_transition_async,
-    spawn_transition_fast_async, spawn_we_live_reveal_async, take_or_create_d3d11,
-    uv_scale_uniform_to_fill, CardOriginSpec, ExpandHandoffRequest, PredecodedTransition,
-    TransitionCB,
+    abort_expand_preview_to_old, create_d3d11_device, create_texture_srv,
+    get_recent_visual_wallpaper, park_warm_d3d11, spawn_expand_desktop_handoff,
+    spawn_random_transition_async, spawn_transition_fast_async, spawn_we_live_reveal_async,
+    take_or_create_d3d11, uv_scale_uniform_to_fill, CardOriginSpec, ExpandHandoffRequest,
+    PredecodedTransition, TransitionCB,
 };
 use crate::wallhaven::{
     download_bytes, download_preview_bytes, download_to_folder_with_progress,
@@ -27,12 +27,11 @@ use crate::wallpaper_engine::{
     detect_active_we_wallpaper_id, is_wallpaper_engine_running, scan_wallpaper_engine, WeEntry,
 };
 use crate::win_util::{
-    blur_wallpaper_for_backdrop, current_memory_mb, decode_image_bytes_wic, decode_image_file_wic,
-    enum_monitors, expected_prepared_wallpaper_path, extract_vibrant_accent,
-    get_desktop_wallpaper_position, get_wallpaper_for_monitor, init_dpi_and_com,
-    list_local_wallpapers, monitor_at_cursor, play_ui_sound, to_wide_null,
-    transcoded_wallpaper_path, window_dpi_scale, ComGuard, DesktopWallpaperPosition, MonitorRect,
-    RgbaImage, UiSound, WicDecoderSession, DEFAULT_ACCENT,
+    blur_wallpaper_for_backdrop, decode_image_bytes_wic, decode_image_file_wic, enum_monitors,
+    expected_prepared_wallpaper_path, extract_vibrant_accent, get_desktop_wallpaper_position,
+    get_wallpaper_for_monitor, init_dpi_and_com, list_local_wallpapers, monitor_at_cursor,
+    play_ui_sound, to_wide_null, transcoded_wallpaper_path, window_dpi_scale, ComGuard,
+    DesktopWallpaperPosition, MonitorRect, RgbaImage, UiSound, WicDecoderSession,
 };
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -910,7 +909,6 @@ enum PickerEvent {
 struct SharedEvents {
     queue: Mutex<Vec<PickerEvent>>,
     opened_at: Instant,
-    last_input_at: Mutex<Option<Instant>>,
     hover_clickable: AtomicBool,
 }
 
@@ -1403,9 +1401,6 @@ unsafe extern "system" fn picker_wndproc(
             }
             WM_MOUSEWHEEL => {
                 let delta = ((wparam.0 >> 16) as i16) as i32;
-                if let Ok(mut li) = evs.last_input_at.lock() {
-                    *li = Some(Instant::now());
-                }
                 if let Ok(mut q) = evs.queue.lock() {
                     q.push(PickerEvent::Wheel(delta));
                 }
@@ -1414,18 +1409,12 @@ unsafe extern "system" fn picker_wndproc(
             WM_KEYDOWN => {
                 let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
                 let is_repeat = (lparam.0 & (1 << 30)) != 0;
-                if let Ok(mut li) = evs.last_input_at.lock() {
-                    *li = Some(Instant::now());
-                }
                 if let Ok(mut q) = evs.queue.lock() {
                     q.push(PickerEvent::KeyDown(wparam.0 as u32, shift, is_repeat));
                 }
                 return LRESULT(0);
             }
             WM_KEYUP => {
-                if let Ok(mut li) = evs.last_input_at.lock() {
-                    *li = Some(Instant::now());
-                }
                 if let Ok(mut q) = evs.queue.lock() {
                     q.push(PickerEvent::KeyUp(wparam.0 as u32));
                 }
@@ -1492,13 +1481,9 @@ unsafe extern "system" fn picker_wndproc(
 }
 
 pub fn run_picker() {
-    let entry_time = Instant::now();
     if PICKER_ACTIVE.swap(true, Ordering::AcqRel) {
         return;
     }
-    // Preempt any lingering previous Explorer fade-wait overlay immediately so rapid
-    // Alt+W -> Pick -> Alt+W -> Pick cycles NEVER contend on TransitionGuard!
-    let _ = cancel_active_transition();
     init_dpi_and_com();
 
     let mut cfg = AppConfig::load();
@@ -1509,7 +1494,7 @@ pub fn run_picker() {
         return;
     }
     let mon = monitor_at_cursor(&monitors);
-    let action = run_picker_loop(&mut cfg, &mut baseline_cfg, mon, &monitors, entry_time);
+    let action = run_picker_loop(&mut cfg, &mut baseline_cfg, mon, &monitors);
     PICKER_ACTIVE.store(false, Ordering::Release);
 
     match action {
@@ -1815,9 +1800,7 @@ fn run_picker_loop(
     baseline_cfg: &mut AppConfig,
     mon: MonitorRect,
     all_monitors: &[MonitorRect],
-    entry_time: Instant,
 ) -> PickerExitAction {
-    let perf_log_path = std::env::var("WALLFLOW_PERF_LOG").ok().filter(|s| !s.is_empty());
     let mon_count = all_monitors.len();
     // Strictly bound the topmost Picker window to `mon.work` so it NEVER draws a single pixel
     // over the taskbar at any frame! Behind a transparent taskbar, the synchronized Progman
@@ -1921,7 +1904,6 @@ fn run_picker_loop(
         let shared = Arc::new(SharedEvents {
             queue: Mutex::new(Vec::new()),
             opened_at: Instant::now(),
-            last_input_at: Mutex::new(None),
             hover_clickable: AtomicBool::new(false),
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Arc::as_ptr(&shared) as isize);
@@ -2116,7 +2098,6 @@ fn run_picker_loop(
             ctx.OMSetRenderTargets(None, None);
             let _ = swap.Present(0, DXGI_PRESENT(0));
         }
-        let perf_first_present_ms_val = entry_time.elapsed().as_secs_f64() * 1000.0;
         let _ = SetForegroundWindow(hwnd);
         SetCursor(arrow);
 
@@ -2144,9 +2125,15 @@ fn run_picker_loop(
         let mon_saved_wp = cfg.last_wallpapers_by_monitor.get(&mon_key).cloned();
 
         // Ultra-fast (< 0.5 ms) synchronous active wallpaper identity check BEFORE workers return,
-        // eliminating the race condition where Frame 1 selected item #0 before `sharp_rx` arrived!
-        let we_running_on_open = is_wallpaper_engine_running();
-        let live_wp_on_open = get_wallpaper_for_monitor(mon.bounds);
+        // checking DesktopStage's in-memory visual wallpaper FIRST so rapid Alt+W right after
+        // switching to B immediately selects B with zero stale A flash!
+        let recent_visual_on_open = get_recent_visual_wallpaper(mon.bounds);
+        let we_running_on_open =
+            is_wallpaper_engine_running() && recent_visual_on_open.is_none();
+        let live_wp_on_open = recent_visual_on_open
+            .as_ref()
+            .map(|(p, _)| p.clone())
+            .or_else(|| get_wallpaper_for_monitor(mon.bounds));
         let mut active_we_id_on_open = if cfg.source_mode == SourceMode::WallpaperEngine || we_running_on_open {
             detect_active_we_wallpaper_id(&cfg.we_exe_path, active_mon_idx.unwrap_or(0))
         } else {
@@ -2205,6 +2192,14 @@ fn run_picker_loop(
                     }
                 }
                 for r in ordered_rects {
+                    if let Some((p, arc_img)) = get_recent_visual_wallpaper(r) {
+                        if active_idx_for_blur.is_none() {
+                            let _ = sharp_tx.send((Arc::clone(&arc_img), Some(p), pos_mode));
+                            active_idx_for_blur = Some(decoded.len());
+                        }
+                        decoded.push((r, arc_img));
+                        continue;
+                    }
                     if let Some(p) = get_wallpaper_for_monitor(r) {
                         let decode_w = if active_idx_for_blur.is_none() {
                             backdrop_decode_w
@@ -2585,11 +2580,6 @@ fn run_picker_loop(
         };
 
         let mut device_lost = false;
-        let mut perf_frame_deltas: Vec<f64> = Vec::new();
-        let mut perf_render_ms: Vec<f64> = Vec::new();
-        let mut perf_input_to_present_ms: Vec<f64> = Vec::new();
-        let mut perf_last_present: Option<Instant> = None;
-        let mut perf_d2d_err_count: u32 = 0;
         let mut cached_meta: Option<(String, IDWriteTextLayout)> = None;
         let mut last_evict_center: Option<usize> = None;
         let mut frames_rendered: u32 = 0;
@@ -2631,7 +2621,6 @@ fn run_picker_loop(
                 }
                 false
             };
-            let frame_work_start = if perf_log_path.is_some() { Some(Instant::now()) } else { None };
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -3225,14 +3214,14 @@ fn run_picker_loop(
                     let mut instant_abort_to_carousel = false;
                     match ev {
                         PickerEvent::CloseRequested => {
-                            // User pressed Alt+W while transitioning: cancel transition and immediately
+                            // User pressed Alt+W while transitioning: abort preview cleanly and immediately
                             // restore the interactive carousel instead of freezing or closing!
-                            let _ = cancel_active_transition();
+                            abort_expand_preview_to_old();
                             instant_abort_to_carousel = true;
                         }
                         PickerEvent::KeyDown(vk, _, _) => match vk {
                             0x1B => {
-                                let _ = cancel_active_transition();
+                                abort_expand_preview_to_old();
                                 if smooth_rev {
                                     let cur_b = expand_bezier(exp.progress_t);
                                     exp.phase = ExpandPhase::Reversing;
@@ -3243,7 +3232,7 @@ fn run_picker_loop(
                                 }
                             }
                             0x27 | 0x28 | 0x44 => {
-                                let _ = cancel_active_transition();
+                                abort_expand_preview_to_old();
                                 if smooth_rev {
                                     let cur_b = expand_bezier(exp.progress_t);
                                     exp.phase = ExpandPhase::Reversing;
@@ -3257,7 +3246,7 @@ fn run_picker_loop(
                                 }
                             }
                             0x25 | 0x26 | 0x41 => {
-                                let _ = cancel_active_transition();
+                                abort_expand_preview_to_old();
                                 if smooth_rev {
                                     let cur_b = expand_bezier(exp.progress_t);
                                     exp.phase = ExpandPhase::Reversing;
@@ -3273,7 +3262,7 @@ fn run_picker_loop(
                             _ => {}
                         },
                         PickerEvent::Wheel(delta) => {
-                            let _ = cancel_active_transition();
+                            abort_expand_preview_to_old();
                             if smooth_rev {
                                 let cur_b = expand_bezier(exp.progress_t);
                                 exp.phase = ExpandPhase::Reversing;
@@ -3288,7 +3277,7 @@ fn run_picker_loop(
                             }
                         }
                         PickerEvent::MouseDown(_, _) => {
-                            let _ = cancel_active_transition();
+                            abort_expand_preview_to_old();
                             if smooth_rev {
                                 let cur_b = expand_bezier(exp.progress_t);
                                 exp.phase = ExpandPhase::Reversing;
@@ -4687,7 +4676,7 @@ fn run_picker_loop(
                 || any_hover_active;
             if scene_active {
                 last_active_at = now;
-            } else if perf_log_path.is_none() && last_active_at.elapsed() >= Duration::from_millis(180) {
+            } else if last_active_at.elapsed() >= Duration::from_millis(180) {
                 was_idle_sleeping = true;
                 continue;
             }
@@ -4778,11 +4767,11 @@ fn run_picker_loop(
                 match exp.phase {
                     ExpandPhase::Growing => {
                         exp.progress_t = (exp.started_at.elapsed().as_secs_f32() / exp.duration_secs).clamp(0.0, 1.0);
-                        // Spawn synchronized Progman desktop-layer transition right after the brief
-                        // cancel window (~18%) so the area BEHIND the transparent taskbar transforms
-                        // in 100% real-time lockstep with the work-area Picker overlay!
-                        if !exp.handoff_spawned && exp.progress_t >= 0.18 {
-                            let pre_old = predecoded_old_slot.lock().ok().and_then(|mut g| g.take());
+                        // Spawn synchronized Progman desktop-layer transition IMMEDIATELY on Frame 0
+                        // (t = 0.0) so the area BEHIND the transparent taskbar transforms in 100%
+                        // pixel-perfect lockstep with the work-area Picker overlay!
+                        if !exp.handoff_spawned {
+                            let pre_old = predecoded_old_slot.lock().ok().and_then(|g| g.as_ref().cloned());
                             exp.desktop_ready = spawn_expand_desktop_handoff(ExpandHandoffRequest {
                                 active_monitor: mon,
                                 all_monitors: all_monitors.to_vec(),
@@ -4818,7 +4807,7 @@ fn run_picker_loop(
                     ExpandPhase::WaitDesktop => {
                         exp.reveal_new.store(true, Ordering::Release);
                         if !exp.handoff_spawned {
-                            let pre_old = predecoded_old_slot.lock().ok().and_then(|mut g| g.take());
+                            let pre_old = predecoded_old_slot.lock().ok().and_then(|g| g.as_ref().cloned());
                             exp.desktop_ready = spawn_expand_desktop_handoff(ExpandHandoffRequest {
                                 active_monitor: mon,
                                 all_monitors: all_monitors.to_vec(),
@@ -6573,7 +6562,6 @@ fn run_picker_loop(
             }
 
             if d2d_rt.EndDraw(None, None).is_err() {
-                perf_d2d_err_count += 1;
                 if let Ok(new_rt) = d2d_factory.CreateDxgiSurfaceRenderTarget(&dxgi_surface, &rt_props) {
                     if let Some((s, b, t, m, a, af, sh, hf_b, st)) = make_brushes(&new_rt) {
                         d2d_rt = new_rt;
@@ -6591,59 +6579,9 @@ fn run_picker_loop(
             }
             } // end if chrome_alpha > 0.01
             let hr = swap.Present(0, DXGI_PRESENT(0));
-            if perf_log_path.is_some() {
-                let t_now = Instant::now();
-                if let Some(prev) = perf_last_present {
-                    perf_frame_deltas.push((t_now - prev).as_secs_f64() * 1000.0);
-                }
-                perf_last_present = Some(t_now);
-                if let Some(fs) = frame_work_start {
-                    perf_render_ms.push((t_now - fs).as_secs_f64() * 1000.0);
-                }
-                if let Ok(mut li) = shared.last_input_at.lock() {
-                    if let Some(inp_t) = li.take() {
-                        perf_input_to_present_ms.push((t_now - inp_t).as_secs_f64() * 1000.0);
-                    }
-                }
-            }
             if hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET {
                 device_lost = true;
                 running = false;
-            }
-        }
-
-        if let Some(ref ppath) = perf_log_path {
-            let pct = |vals: &[f64], p: f64| -> f64 {
-                if vals.is_empty() { return 0.0; }
-                let mut s = vals.to_vec();
-                s.sort_by(|a, b| a.total_cmp(b));
-                let idx = (((s.len() - 1) as f64) * p).round() as usize;
-                s[idx.min(s.len() - 1)]
-            };
-            // Drop threshold at 180 Hz (5.56 ms) = 1.65x frame period (~9.2 ms)
-            let p50 = pct(&perf_frame_deltas, 0.50);
-            let drop_thresh = (p50 * 1.65).max(8.5);
-            let dropped = perf_frame_deltas.iter().filter(|&&d| d > drop_thresh).count();
-            let line = format!(
-                "was_warm={} first_present_ms={:.2} frames={} dt_p50={:.2} dt_p95={:.2} dt_p99={:.2} dt_max={:.2} dropped={} cpu_p95={:.2} cpu_max={:.2} inp_n={} inp_p50={:.2} inp_max={:.2} d2d_err={}\n",
-                was_warm,
-                perf_first_present_ms_val,
-                perf_frame_deltas.len(),
-                p50,
-                pct(&perf_frame_deltas, 0.95),
-                pct(&perf_frame_deltas, 0.99),
-                pct(&perf_frame_deltas, 1.00),
-                dropped,
-                pct(&perf_render_ms, 0.95),
-                pct(&perf_render_ms, 1.00),
-                perf_input_to_present_ms.len(),
-                pct(&perf_input_to_present_ms, 0.50),
-                pct(&perf_input_to_present_ms, 1.00),
-                perf_d2d_err_count,
-            );
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(ppath) {
-                use std::io::Write as _;
-                let _ = f.write_all(line.as_bytes());
             }
         }
 
@@ -6744,349 +6682,6 @@ fn run_picker_loop(
             }
         }
     }
-}
-
-pub struct PickerOpenBench {
-    pub cold_median_ms: f64,
-    pub cold_runs: Vec<f64>,
-    pub cold_breakdown: String,
-    pub warm_median_ms: f64,
-    pub warm_runs: Vec<f64>,
-    pub warm_breakdown: String,
-    pub initial_ram_mb: (f64, f64),
-    pub warm_ram_mb: (f64, f64),
-    pub released_ram_mb: (f64, f64),
-}
-
-/// Measures real monitor-sized Picker open latency & idle RAM in BOTH states:
-/// - Cold / Released (no cached D3D11 device; fresh creation)
-/// - Warm (reusing the 5-minute parked D3D11 device)
-///
-/// Uses an offscreen hidden popup at the real active monitor's dimensions so nothing flashes or changes settings.
-pub fn bench_picker_open_states() -> Result<PickerOpenBench, String> {
-    let mons = enum_monitors();
-    let mon = mons.first().copied().ok_or("No monitor detected")?;
-    let w = (mon.work.right - mon.work.left).max(320) as u32;
-    let h = (mon.work.bottom - mon.work.top).max(240) as u32;
-    let wf = w as f32;
-    let hf = h as f32;
-
-    // Ensure shader disk cache is warmed (as daemon does at boot) and start cleanly cold.
-    let _ = get_shader_bytecodes()?;
-    release_warm_d3d11_now();
-    let initial_ram_mb = current_memory_mb();
-
-    let run_once = |keep_warm: bool| -> Result<(f64, String, bool), String> {
-        let t0 = Instant::now();
-        let ((dev, ctx, factory), was_warm) =
-            take_or_create_d3d11().ok_or("D3D11 device failed")?;
-        let t_d3d = t0.elapsed().as_secs_f64() * 1000.0;
-        let shaders = get_shader_bytecodes()?;
-
-        let (elapsed_ms, breakdown) = unsafe {
-            let mut vs: Option<ID3D11VertexShader> = None;
-            let mut ps: Option<ID3D11PixelShader> = None;
-            dev.CreateVertexShader(&shaders.picker_vs, None, Some(&mut vs))
-                .map_err(|e| format!("VS: {e}"))?;
-            dev.CreatePixelShader(&shaders.picker_ps, None, Some(&mut ps))
-                .map_err(|e| format!("PS: {e}"))?;
-            let (vs, ps) = (vs.unwrap(), ps.unwrap());
-
-            let samp_desc = D3D11_SAMPLER_DESC {
-                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
-                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
-                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
-                ..Default::default()
-            };
-            let mut sampler: Option<ID3D11SamplerState> = None;
-            dev.CreateSamplerState(&samp_desc, Some(&mut sampler))
-                .map_err(|e| format!("Sampler: {e}"))?;
-            let sampler = sampler.unwrap();
-
-            let blend_desc = D3D11_BLEND_DESC {
-                RenderTarget: [D3D11_RENDER_TARGET_BLEND_DESC {
-                    BlendEnable: true.into(),
-                    SrcBlend: D3D11_BLEND_ONE,
-                    DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
-                    BlendOp: D3D11_BLEND_OP_ADD,
-                    SrcBlendAlpha: D3D11_BLEND_ONE,
-                    DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
-                    BlendOpAlpha: D3D11_BLEND_OP_ADD,
-                    RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
-                }; 8],
-                ..Default::default()
-            };
-            let mut blend: Option<ID3D11BlendState> = None;
-            dev.CreateBlendState(&blend_desc, Some(&mut blend))
-                .map_err(|e| format!("Blend: {e}"))?;
-            let blend = blend.unwrap();
-
-            let cb_desc = D3D11_BUFFER_DESC {
-                ByteWidth: std::mem::size_of::<CardCB>() as u32,
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-                ..Default::default()
-            };
-            let mut cb: Option<ID3D11Buffer> = None;
-            dev.CreateBuffer(&cb_desc, None, Some(&mut cb))
-                .map_err(|e| format!("CB: {e}"))?;
-            let cb = cb.unwrap();
-
-            let dummy = RgbaImage { width: 1, height: 1, orig_width: 1, orig_height: 1, pixels: vec![23, 25, 30, 255] };
-            let dummy_srv = create_texture_srv(&dev, &dummy).ok_or("dummy SRV")?;
-
-            let cls = to_wide_null("WallFlowRustBenchPicker");
-            let hinst = GetModuleHandleW(None).unwrap_or_default();
-            let arrow = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
-            let wc = WNDCLASSW {
-                lpfnWndProc: Some(picker_wndproc),
-                hInstance: hinst.into(),
-                hCursor: arrow,
-                lpszClassName: PCWSTR(cls.as_ptr()),
-                ..Default::default()
-            };
-            let _ = RegisterClassW(&wc);
-            let hwnd = CreateWindowExW(
-                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW,
-                PCWSTR(cls.as_ptr()),
-                PCWSTR::null(),
-                WS_POPUP,
-                -32000,
-                -32000,
-                w as i32,
-                h as i32,
-                None,
-                None,
-                hinst,
-                None,
-            )
-            .map_err(|e| format!("HWND: {e}"))?;
-
-            let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: w,
-                Height: h,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
-                Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                ..Default::default()
-            };
-            let swap = factory
-                .CreateSwapChainForComposition(&dev, &sc_desc, None)
-                .map_err(|e| { let _ = DestroyWindow(hwnd); format!("Swap: {e}") })?;
-            let dxgi_dev: IDXGIDevice = dev.cast().map_err(|e| format!("DXGIDev: {e}"))?;
-            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi_dev).map_err(|e| format!("DComp: {e}"))?;
-            let target = dcomp.CreateTargetForHwnd(hwnd, true).map_err(|e| format!("Target: {e}"))?;
-            let visual = dcomp.CreateVisual().map_err(|e| format!("Visual: {e}"))?;
-            let _ = visual.SetContent(&swap);
-            let _ = target.SetRoot(&visual);
-            let _ = dcomp.Commit();
-            let t_swap_dcomp = t0.elapsed().as_secs_f64() * 1000.0 - t_d3d;
-
-            let back: ID3D11Texture2D = swap.GetBuffer(0).map_err(|e| format!("Back: {e}"))?;
-            let mut rtv: Option<ID3D11RenderTargetView> = None;
-            dev.CreateRenderTargetView(&back, None, Some(&mut rtv)).map_err(|e| format!("RTV: {e}"))?;
-            let rtv = rtv.unwrap();
-
-            let d2d_factory: ID2D1Factory =
-                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).map_err(|e| format!("D2D: {e}"))?;
-            let dxgi_surface: IDXGISurface = back.cast().map_err(|e| format!("Surf: {e}"))?;
-            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-                ..Default::default()
-            };
-            let d2d_rt: ID2D1RenderTarget = d2d_factory
-                .CreateDxgiSurfaceRenderTarget(&dxgi_surface, &rt_props)
-                .map_err(|e| format!("D2DRT: {e}"))?;
-            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).map_err(|e| format!("DW: {e}"))?;
-            let font_w = to_wide_null("Segoe UI");
-            let loc = to_wide_null("");
-            let fmt = dwrite
-                .CreateTextFormat(
-                    PCWSTR(font_w.as_ptr()),
-                    None,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    14.0,
-                    PCWSTR(loc.as_ptr()),
-                )
-                .map_err(|e| format!("Fmt: {e}"))?;
-            let brush = d2d_rt
-                .CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.92, g: 0.93, b: 0.95, a: 1.0 }, None)
-                .map_err(|e| format!("Brush: {e}"))?;
-            let t_d2d = t0.elapsed().as_secs_f64() * 1000.0 - t_d3d - t_swap_dcomp;
-
-            // Render Frame 0 (backdrop + 11 cards + D2D text) and Present.
-            let clear = [0.0f32; 4];
-            ctx.ClearRenderTargetView(&rtv, &clear);
-            let vp = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: wf, Height: hf, MinDepth: 0.0, MaxDepth: 1.0 };
-            ctx.RSSetViewports(Some(&[vp]));
-            ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
-            ctx.OMSetBlendState(&blend, None, 0xFFFFFFFF);
-            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-            ctx.VSSetShader(&vs, None);
-            ctx.PSSetShader(&ps, None);
-            ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
-            ctx.VSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
-            ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
-            let bg_cb = CardCB {
-                viewport_size: [wf, hf],
-                center_px: [wf * 0.5, hf * 0.5],
-                half_size_px: [wf * 0.5, hf * 0.5],
-                uv_scale: [1.0, 1.0],
-                rotation_rad: 0.0,
-                skew_x: 0.0,
-                tilt_y: 0.0,
-                corner_rad_px: 0.0,
-                opacity: 0.28,
-                border_px: 0.0,
-                depth_dim: 1.0,
-                shadow_strength: 0.0,
-                border_color: [0.0; 4],
-                pass_mode: 1.0,
-                backdrop_dim: 0.0,
-                uv_offset: [0.0, 0.0],
-                wp_pos_mode: 0.0,
-                light_pos_norm: [0.0, 0.0],
-                            sheen_strength: 0.0,
-            };
-            ctx.UpdateSubresource(&cb, 0, None, &bg_cb as *const _ as *const _, 0, 0);
-            ctx.PSSetShaderResources(0, Some(&[Some(dummy_srv.clone())]));
-            ctx.Draw(4, 0);
-            for s in 0..11 {
-                let rel = slot_to_rel_step(s) as f32;
-                let p = compute_style_pose(PickerStyle::Coverflow, CardEdges::Clean, rel, wf * 0.5, hf * 0.54, wf, hf * 0.65, 1.0, 16.0);
-                let c = CardCB {
-                    viewport_size: [wf, hf],
-                    center_px: [p.x, p.y],
-                    half_size_px: [p.w * p.scale * 0.5, p.h * p.scale * 0.5],
-                    uv_scale: [1.0, 1.0],
-                    rotation_rad: 0.0,
-                    skew_x: p.skew_x,
-                    tilt_y: 0.0,
-                    corner_rad_px: p.corner_rad,
-                    opacity: p.opacity,
-                    border_px: p.border_px,
-                    depth_dim: p.depth_dim,
-                    shadow_strength: 0.18,
-                    border_color: DEFAULT_ACCENT,
-                    pass_mode: 0.0,
-                    backdrop_dim: 0.0,
-                    uv_offset: [0.0, 0.0],
-                    wp_pos_mode: 0.0,
-                    light_pos_norm: [0.0, 0.0],
-                            sheen_strength: 0.0,
-                };
-                ctx.UpdateSubresource(&cb, 0, None, &c as *const _ as *const _, 0, 0);
-                ctx.PSSetShaderResources(0, Some(&[Some(dummy_srv.clone())]));
-                ctx.Draw(4, 0);
-            }
-            ctx.OMSetRenderTargets(None, None);
-            ctx.Flush();
-            d2d_rt.BeginDraw();
-            let txt: Vec<u16> = "Search wallpapers...".encode_utf16().collect();
-            d2d_rt.DrawText(
-                &txt,
-                &fmt,
-                &D2D_RECT_F { left: wf * 0.5 - 120.0, top: 80.0, right: wf * 0.5 + 120.0, bottom: 112.0 },
-                &brush,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
-            let _ = d2d_rt.EndDraw(None, None);
-            let _ = swap.Present(0, DXGI_PRESENT(0));
-            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let t_frame0 = elapsed_ms - t_d3d - t_swap_dcomp - t_d2d;
-            let breakdown = format!(
-                "d3d_init={t_d3d:.1}ms, swap_dcomp={t_swap_dcomp:.1}ms, d2d_dwrite={t_d2d:.1}ms, frame0={t_frame0:.1}ms"
-            );
-
-            let _ = DestroyWindow(hwnd);
-            drop(brush);
-            drop(fmt);
-            drop(dwrite);
-            drop(d2d_rt);
-            drop(dxgi_surface);
-            drop(d2d_factory);
-            drop(rtv);
-            drop(back);
-            drop(visual);
-            drop(target);
-            drop(dcomp);
-            drop(swap);
-            drop(dummy_srv);
-            drop(cb);
-            drop(blend);
-            drop(sampler);
-            drop(ps);
-            drop(vs);
-            (elapsed_ms, breakdown)
-        };
-
-        if keep_warm {
-            park_warm_d3d11(dev, ctx, factory);
-        } else {
-            drop(dev);
-            drop(ctx);
-            drop(factory);
-        }
-        Ok((elapsed_ms, breakdown, was_warm))
-    };
-
-    // 1. Cold state (3 runs, releasing D3D11 each time)
-    let mut cold_runs = Vec::with_capacity(3);
-    let mut cold_breakdown = String::new();
-    for _ in 0..3 {
-        let (ms, bd, _) = run_once(false)?;
-        cold_runs.push(ms);
-        cold_breakdown = bd;
-    }
-
-    // 2. Warm the cache with one open/close, then measure 3 warm opens & warm idle RAM.
-    let _ = run_once(true)?;
-    let mut warm_runs = Vec::with_capacity(3);
-    let mut warm_breakdown = String::new();
-    for _ in 0..3 {
-        let (ms, bd, was_warm) = run_once(true)?;
-        if !was_warm {
-            return Err("Warm benchmark run unexpectedly created a cold device".into());
-        }
-        warm_runs.push(ms);
-        warm_breakdown = bd;
-    }
-    let warm_ram_mb = current_memory_mb();
-
-    // 3. Release warm D3D11 device (as happens after 5 min idle) & measure released idle RAM.
-    release_warm_d3d11_now();
-    let released_ram_mb = current_memory_mb();
-
-    let mut cold_sorted = cold_runs.clone();
-    cold_sorted.sort_by(|a, b| a.total_cmp(b));
-    let mut warm_sorted = warm_runs.clone();
-    warm_sorted.sort_by(|a, b| a.total_cmp(b));
-
-    Ok(PickerOpenBench {
-        cold_median_ms: cold_sorted[cold_sorted.len() / 2],
-        cold_runs,
-        cold_breakdown,
-        warm_median_ms: warm_sorted[warm_sorted.len() / 2],
-        warm_runs,
-        warm_breakdown,
-        initial_ram_mb,
-        warm_ram_mb,
-        released_ram_mb,
-    })
 }
 
 fn wrap_mod(val: i32, m: usize) -> usize {
@@ -8080,250 +7675,10 @@ pub fn self_test_directcomposition() -> Result<[u8; 4], String> {
     }
 }
 
-/// Verifies Arabic keyboard shortcuts (physical VK codes on Arabic HKL if installed) and
-/// Arabic filename pipeline (UTF-8 listing, WIC decode, thumb cache, search filter, DirectWrite render).
-pub fn verify_arabic_shortcuts_and_filenames() -> Result<String, String> {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetKeyboardLayoutList, MapVirtualKeyExW, ToUnicodeEx, HKL, MAPVK_VSC_TO_VK,
-    };
-
-    let mut details = Vec::new();
-
-    // 1. Read-only check of installed Windows keyboard layouts (never modifies system layouts).
-    let mut hkls = [HKL::default(); 32];
-    let n_layouts = unsafe { GetKeyboardLayoutList(Some(&mut hkls)) }.max(0) as usize;
-    let ar_hkl = hkls[..n_layouts]
-        .iter()
-        .copied()
-        .find(|h| ((h.0 as usize) & 0x3FF) == 0x01);
-
-    // Physical AT scan codes and expected Win32 VK codes used by WallFlow shortcuts.
-    let shortcut_map: [(&str, u32, u32); 12] = [
-        ("W (Picker/Source)", 0x11, 0x57),
-        ("S (Style)", 0x1F, 0x53),
-        ("T (Transition)", 0x14, 0x54),
-        ("B (Blur)", 0x30, 0x42),
-        ("C (Settings)", 0x2E, 0x43),
-        ("V (Favorite)", 0x2F, 0x56),
-        ("Q (Favorites filter)", 0x10, 0x51),
-        ("R (Random)", 0x13, 0x52),
-        ("M (Monitor)", 0x32, 0x4D),
-        ("A (Left)", 0x1E, 0x41),
-        ("D (Right)", 0x20, 0x44),
-        ("/ (Search)", 0x35, 0xBF),
-    ];
-
-    if let Some(hkl) = ar_hkl {
-        let mut mapped_chars = Vec::new();
-        for (label, sc, expected_vk) in shortcut_map {
-            let vk = unsafe { MapVirtualKeyExW(sc, MAPVK_VSC_TO_VK, hkl) };
-            if vk != expected_vk {
-                return Err(format!(
-                    "Arabic HKL 0x{:x}: scan 0x{:x} ({label}) mapped to VK 0x{:x}, expected 0x{:x}",
-                    hkl.0 as usize, sc, vk, expected_vk
-                ));
-            }
-            let ks = [0u8; 256];
-            let mut u16buf = [0u16; 8];
-            let cnt = unsafe { ToUnicodeEx(vk, sc, &ks, &mut u16buf, 0, hkl) };
-            if cnt > 0 {
-                let s = String::from_utf16_lossy(&u16buf[..cnt as usize]);
-                mapped_chars.push(format!("{}=0x{:X}('{}')", label.split(' ').next().unwrap_or(""), vk, s));
-            }
-        }
-        details.push(format!(
-            "ARABIC_HKL=FOUND (0x{:08x}, all 12 physical VKs verified: {})",
-            hkl.0 as usize,
-            mapped_chars.join(", ")
-        ));
-    } else {
-        details.push(format!(
-            "ARABIC_HKL=NOT_INSTALLED (installed_layouts={n_layouts}; all 12 shortcuts use layout-independent Win32 VK codes)"
-        ));
-    }
-
-    // 2. End-to-end Arabic filename pipeline in isolated temp folder (create real BMP images -> list -> WIC decode -> thumb cache -> search -> DirectWrite + D2D render).
-    let tmp_dir = crate::config::AppConfig::cache_dir().join("verify_arabic_tmp");
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    let pipeline_res: Result<String, String> = (|| {
-        std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("mkdir: {e}"))?;
-
-        // Build a valid 32x18 uncompressed 24-bpp BMP (zero external crate needed)
-        let mut bmp = Vec::with_capacity(54 + 32 * 18 * 3);
-        let pixel_bytes = (32 * 18 * 3) as u32;
-        let file_size = 54 + pixel_bytes;
-        bmp.extend_from_slice(b"BM");
-        bmp.extend_from_slice(&file_size.to_le_bytes());
-        bmp.extend_from_slice(&0u32.to_le_bytes());
-        bmp.extend_from_slice(&54u32.to_le_bytes());
-        bmp.extend_from_slice(&40u32.to_le_bytes());
-        bmp.extend_from_slice(&32i32.to_le_bytes());
-        bmp.extend_from_slice(&18i32.to_le_bytes());
-        bmp.extend_from_slice(&1u16.to_le_bytes());
-        bmp.extend_from_slice(&24u16.to_le_bytes());
-        bmp.extend_from_slice(&0u32.to_le_bytes());
-        bmp.extend_from_slice(&pixel_bytes.to_le_bytes());
-        bmp.extend_from_slice(&[0u8; 16]);
-        for _ in 0..(32 * 18) {
-            bmp.extend_from_slice(&[247, 162, 122]);
-        }
-
-        let name1 = "خلفية_جبال_الغروب";
-        let name2 = "سماء_الليل_١";
-        let p1 = tmp_dir.join(format!("{name1}.bmp"));
-        let p2 = tmp_dir.join(format!("{name2}.bmp"));
-        std::fs::write(&p1, &bmp).map_err(|e| format!("write p1: {e}"))?;
-        std::fs::write(&p2, &bmp).map_err(|e| format!("write p2: {e}"))?;
-
-        let listed = list_local_wallpapers(&tmp_dir.to_string_lossy());
-        if listed.len() != 2 {
-            return Err(format!("Expected 2 Arabic files listed, got {}", listed.len()));
-        }
-        let stems: Vec<String> = listed
-            .iter()
-            .map(|p| p.file_stem().unwrap_or_default().to_string_lossy().into_owned())
-            .collect();
-        if !stems.iter().any(|s| s == name1) || !stems.iter().any(|s| s == name2) {
-            return Err(format!("Arabic stems corrupted: {stems:?}"));
-        }
-
-        // Decode via WIC using UTF-16 path
-        let img = decode_image_file_wic(&p1, 960).ok_or("WIC decode failed for Arabic path")?;
-        if img.width != 32 || img.height != 18 {
-            return Err(format!("Unexpected decoded Arabic image size {}x{}", img.width, img.height));
-        }
-
-        // Arabic substring search matching
-        let matched: Vec<&String> = stems
-            .iter()
-            .filter(|s| s.to_lowercase().contains("جبال"))
-            .collect();
-        if matched.len() != 1 || matched[0] != name1 {
-            return Err(format!("Arabic search filter failed: {matched:?}"));
-        }
-
-        // DirectWrite + Direct2D real glyph layout & rasterization test with Segoe UI
-        let (dev, ctx, _) = create_d3d11_device().ok_or("D3D11 device failed")?;
-        let (dw_width, lit_pixels) = unsafe {
-            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
-                .map_err(|e| format!("DWrite: {e}"))?;
-            let font_w = to_wide_null("Segoe UI");
-            let loc = to_wide_null("");
-            let fmt = dwrite
-                .CreateTextFormat(
-                    PCWSTR(font_w.as_ptr()),
-                    None,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    18.0,
-                    PCWSTR(loc.as_ptr()),
-                )
-                .map_err(|e| format!("CreateTextFormat: {e}"))?;
-            let sample = format!("★ {name1}   ·   1 / 2   ·   32 × 18");
-            let (layout, metrics) = create_text_layout(&dwrite, &fmt, &sample, 480.0, 40.0, false)
-                .ok_or("DirectWrite layout failed for Arabic string")?;
-            if metrics.width < 40.0 || metrics.height < 10.0 {
-                return Err(format!("Arabic text metrics too small: {:.1}x{:.1}", metrics.width, metrics.height));
-            }
-
-            // Render Arabic text onto an offscreen D3D11/D2D surface and count visible non-zero pixels
-            let rt_desc = D3D11_TEXTURE2D_DESC {
-                Width: 480,
-                Height: 48,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-                ..Default::default()
-            };
-            let mut tex: Option<ID3D11Texture2D> = None;
-            dev.CreateTexture2D(&rt_desc, None, Some(&mut tex))
-                .map_err(|e| format!("Arabic RT: {e}"))?;
-            let tex = tex.ok_or("null Arabic RT")?;
-            let mut rtv: Option<ID3D11RenderTargetView> = None;
-            dev.CreateRenderTargetView(&tex, None, Some(&mut rtv))
-                .map_err(|e| format!("Arabic RTV: {e}"))?;
-            let rtv = rtv.ok_or("null Arabic RTV")?;
-            ctx.ClearRenderTargetView(&rtv, &[0.0f32; 4]);
-            drop(rtv);
-
-            let d2d_factory: ID2D1Factory =
-                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
-                    .map_err(|e| format!("D2D: {e}"))?;
-            let surf: IDXGISurface = tex.cast().map_err(|e| format!("Surf: {e}"))?;
-            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-                ..Default::default()
-            };
-            let d2d_rt = d2d_factory
-                .CreateDxgiSurfaceRenderTarget(&surf, &rt_props)
-                .map_err(|e| format!("D2DRT: {e}"))?;
-            let brush = d2d_rt
-                .CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)
-                .map_err(|e| format!("Brush: {e}"))?;
-            d2d_rt.BeginDraw();
-            d2d_rt.DrawTextLayout(
-                D2D_POINT_2F { x: 8.0, y: 8.0 },
-                &layout,
-                &brush,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-            );
-            d2d_rt.EndDraw(None, None).map_err(|e| format!("EndDraw: {e}"))?;
-
-            let st_desc = D3D11_TEXTURE2D_DESC {
-                Usage: D3D11_USAGE_STAGING,
-                BindFlags: 0,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                ..rt_desc
-            };
-            let mut staging: Option<ID3D11Texture2D> = None;
-            dev.CreateTexture2D(&st_desc, None, Some(&mut staging))
-                .map_err(|e| format!("Staging: {e}"))?;
-            let staging = staging.ok_or("null staging")?;
-            ctx.CopyResource(&staging, &tex);
-
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                .map_err(|e| format!("Map: {e}"))?;
-            let pitch = mapped.RowPitch as usize;
-            let ptr = mapped.pData as *const u8;
-            let mut lit = 0usize;
-            for y in 0..48usize {
-                let row = ptr.add(y * pitch);
-                for x in 0..480usize {
-                    if *row.add(x * 4 + 3) > 64 {
-                        lit += 1;
-                    }
-                }
-            }
-            ctx.Unmap(&staging, 0);
-            (metrics.width, lit)
-        };
-        if lit_pixels < 120 {
-            return Err(format!("Arabic DirectWrite rasterized too few pixels ({lit_pixels})"));
-        }
-
-        Ok(format!(
-            "ARABIC_FILENAMES=OK (2/2 listed, WIC 32x18 OK, search match OK, DirectWrite Segoe UI width={dw_width:.1}px, lit_px={lit_pixels})"
-        ))
-    })();
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    details.push(pipeline_res?);
-    Ok(details.join("\n"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::win_util::DEFAULT_ACCENT;
 
     fn dummy_img(w: u32, h: u32) -> Arc<RgbaImage> {
         Arc::new(RgbaImage {
@@ -8509,5 +7864,23 @@ mod tests {
             find_matching_we_item(&we_items, &[0, 1], None, r"C:/Steam/431960/3275519832/project.json"),
             Some(1)
         );
+    }
+
+    #[test]
+    fn arabic_filename_substring_filtering_works() {
+        let stems = ["خلفية_جبال_الغروب", "سماء_الليل_١", "sunset_mountains"];
+        let q = "جبال".trim().to_lowercase();
+        let matched: Vec<&&str> = stems
+            .iter()
+            .filter(|s| s.to_lowercase().contains(&q))
+            .collect();
+        assert_eq!(matched, vec![&"خلفية_جبال_الغروب"]);
+
+        let q_num = "الليل".to_lowercase();
+        let matched_night: Vec<&&str> = stems
+            .iter()
+            .filter(|s| s.to_lowercase().contains(&q_num))
+            .collect();
+        assert_eq!(matched_night, vec![&"سماء_الليل_١"]);
     }
 }

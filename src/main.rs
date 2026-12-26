@@ -3,6 +3,7 @@
 mod brand_icon;
 mod config;
 mod daemon;
+mod desktop_clock;
 mod i18n;
 mod motion;
 mod picker;
@@ -28,6 +29,10 @@ fn main() {
             }
             "--settings" => {
                 settings_ui::run_settings_window();
+                return;
+            }
+            "--clock" => {
+                desktop_clock::run_desktop_clock();
                 return;
             }
             "--random" => {
@@ -127,30 +132,6 @@ fn main() {
             "--self-test" => {
                 let report_path = args.get(2).cloned();
                 run_self_test(report_path.as_deref());
-                return;
-            }
-            "--bench" => {
-                let report_path = args.get(2).cloned();
-                run_benchmark(report_path.as_deref());
-                return;
-            }
-            "--verify-round2" => {
-                let report_path = args.get(2).cloned();
-                run_verify_round2(report_path.as_deref());
-                return;
-            }
-            "--verify-accent" => {
-                let res = win_util::verify_accent_roundtrip_live();
-                let text = match &res {
-                    Ok(m) => m.clone(),
-                    Err(e) => format!("ACCENT_LIVE_ROUNDTRIP=FAIL ({e})"),
-                };
-                if let Some(p) = args.get(2) {
-                    let _ = std::fs::write(p, text);
-                }
-                if res.is_err() {
-                    std::process::exit(1);
-                }
                 return;
             }
             _ => {}
@@ -358,201 +339,21 @@ fn run_self_test(out_path: Option<&str>) {
         }
     }
 
+    // 17. Verify Adaptive Desktop Clock offscreen Direct2D/DirectWrite premultiplied-alpha rendering.
+    match desktop_clock::self_test_desktop_clock() {
+        Ok(()) => lines.push("DESKTOP_CLOCK_D2D_RENDER=OK (5 presets, EN+AR)".into()),
+        Err(e) => {
+            lines.push(format!("DESKTOP_CLOCK_D2D_RENDER=FAIL ({e})"));
+            ok = false;
+        }
+    }
+
     lines.push(format!("RESULT={}", if ok { "PASS" } else { "FAIL" }));
     let report = lines.join("\n");
     if let Some(p) = out_path {
         let _ = std::fs::write(p, &report);
     } else {
         let p = config::AppConfig::cache_dir().join("selftest.txt");
-        if let Some(parent) = p.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(p, &report);
-    }
-    if !ok {
-        std::process::exit(1);
-    }
-}
-
-fn run_benchmark(out_path: Option<&str>) {
-    let mut lines = Vec::new();
-    let cfg = config::AppConfig::load();
-    let (start_ws, start_priv) = win_util::current_memory_mb();
-    lines.push(format!(
-        "STARTUP_IDLE_RAM_MB=WS:{start_ws:.2} Private:{start_priv:.2}"
-    ));
-
-    match picker::bench_picker_open_states() {
-        Ok(b) => {
-            lines.push(format!(
-                "IDLE_RAM_INITIAL_TRIMMED_MB=WS:{:.2} Private:{:.2}",
-                b.initial_ram_mb.0, b.initial_ram_mb.1
-            ));
-            lines.push(format!(
-                "PICKER_OPEN_COLD_MS_MEDIAN={:.2} (runs={:.2}, {:.2}, {:.2})",
-                b.cold_median_ms,
-                b.cold_runs.first().copied().unwrap_or(0.0),
-                b.cold_runs.get(1).copied().unwrap_or(0.0),
-                b.cold_runs.get(2).copied().unwrap_or(0.0)
-            ));
-            lines.push(format!("PICKER_OPEN_COLD_BREAKDOWN={}", b.cold_breakdown));
-            lines.push(format!(
-                "PICKER_OPEN_WARM_MS_MEDIAN={:.2} (runs={:.2}, {:.2}, {:.2})",
-                b.warm_median_ms,
-                b.warm_runs.first().copied().unwrap_or(0.0),
-                b.warm_runs.get(1).copied().unwrap_or(0.0),
-                b.warm_runs.get(2).copied().unwrap_or(0.0)
-            ));
-            lines.push(format!("PICKER_OPEN_WARM_BREAKDOWN={}", b.warm_breakdown));
-            let speedup = if b.warm_median_ms > 0.01 {
-                b.cold_median_ms / b.warm_median_ms
-            } else {
-                0.0
-            };
-            lines.push(format!("PICKER_OPEN_WARM_SPEEDUP={speedup:.2}x"));
-            lines.push(format!(
-                "IDLE_RAM_WARM_5MIN_MB=WS:{:.2} Private:{:.2}",
-                b.warm_ram_mb.0, b.warm_ram_mb.1
-            ));
-            lines.push(format!(
-                "IDLE_RAM_RELEASED_POST_5MIN_MB=WS:{:.2} Private:{:.2}",
-                b.released_ram_mb.0, b.released_ram_mb.1
-            ));
-        }
-        Err(e) => lines.push(format!("PICKER_OPEN_BENCH=ERR ({e})")),
-    }
-
-    match transition::bench_click_to_first_frame(&cfg) {
-        Ok((before_ms, after_ms, desc)) => {
-            let speedup = if after_ms > 0.01 { before_ms / after_ms } else { 0.0 };
-            lines.push(format!("BENCH_IMAGE={desc}"));
-            lines.push(format!("CLICK_TO_FIRST_FRAME_BEFORE_MS={before_ms:.2}"));
-            lines.push(format!("CLICK_TO_FIRST_FRAME_AFTER_MS={after_ms:.2}"));
-            lines.push(format!("CLICK_TO_FIRST_FRAME_SPEEDUP={speedup:.2}x"));
-        }
-        Err(e) => lines.push(format!("CLICK_TO_FIRST_FRAME=ERR ({e})")),
-    }
-
-    transition::release_warm_d3d11_now();
-    let (end_ws, end_priv) = win_util::current_memory_mb();
-    lines.push(format!(
-        "POST_BENCH_RELEASED_RAM_MB=WS:{end_ws:.2} Private:{end_priv:.2}"
-    ));
-
-    let report = lines.join("\n");
-    if let Some(p) = out_path {
-        let _ = std::fs::write(p, &report);
-    } else {
-        let p = config::AppConfig::cache_dir().join("bench.txt");
-        if let Some(parent) = p.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(p, &report);
-    }
-}
-
-fn run_verify_round2(out_path: Option<&str>) {
-    let mut lines = Vec::new();
-    let mut ok = true;
-
-    // 1. Live Wallhaven SFW search & download (strictly empty API key)
-    let tmp_wh = config::AppConfig::cache_dir().join("verify_wh_tmp");
-    let _ = std::fs::remove_dir_all(&tmp_wh);
-    let wh_res: Result<String, String> = (|| {
-        let t0 = std::time::Instant::now();
-        let entries = wallhaven::search_wallhaven("", "toplist", "111", "100", "", 1)?;
-        let search_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let first = entries.first().ok_or("Wallhaven returned 0 entries")?;
-
-        let thumb_bytes = wallhaven::download_bytes(&first.thumb_url)?;
-        let thumb_img = win_util::decode_image_bytes_wic(&thumb_bytes, 800)
-            .ok_or("Failed to WIC-decode Wallhaven thumbnail")?;
-
-        let mut progress_calls = 0usize;
-        let mut last_bytes = 0u64;
-        let mut total_hdr = None;
-        let t_dl = std::time::Instant::now();
-        let saved = wallhaven::download_to_folder_with_progress(
-            &first.id,
-            &first.full_url,
-            &tmp_wh.to_string_lossy(),
-            |got, tot| {
-                progress_calls += 1;
-                last_bytes = got;
-                total_hdr = tot;
-            },
-        )?;
-        let dl_ms = t_dl.elapsed().as_secs_f64() * 1000.0;
-
-        let meta = std::fs::metadata(&saved).map_err(|e| format!("stat downloaded: {e}"))?;
-        if meta.len() < 10_000 {
-            return Err(format!("Downloaded file unexpectedly small ({} bytes)", meta.len()));
-        }
-        let full_img = win_util::decode_image_file_wic(&saved, 0)
-            .ok_or("Failed to WIC-decode full downloaded Wallhaven image")?;
-        if full_img.orig_width < 1280 || full_img.orig_height < 720 {
-            return Err(format!(
-                "Downloaded image resolution too small ({}x{})",
-                full_img.orig_width, full_img.orig_height
-            ));
-        }
-
-        Ok(format!(
-            "WALLHAVEN_SFW_LIVE=OK (results={}, id={}, search={search_ms:.0}ms, thumb={}x{}, full={}x{}, size={}KB, dl={dl_ms:.0}ms, progress_ticks={}, hdr_total={:?}, api_key=NONE)",
-            entries.len(),
-            first.id,
-            thumb_img.width,
-            thumb_img.height,
-            full_img.orig_width,
-            full_img.orig_height,
-            meta.len() / 1024,
-            progress_calls,
-            total_hdr
-        ))
-    })();
-    let _ = std::fs::remove_dir_all(&tmp_wh);
-    match wh_res {
-        Ok(msg) => lines.push(msg),
-        Err(e) => {
-            lines.push(format!("WALLHAVEN_SFW_LIVE=FAIL ({e})"));
-            ok = false;
-        }
-    }
-
-    // 2. Live monitor enumeration & per-monitor wallpaper query
-    let mons = win_util::enum_monitors();
-    lines.push(format!("ACTIVE_MONITORS={}", mons.len()));
-    for (i, m) in mons.iter().enumerate() {
-        let wp = win_util::get_wallpaper_for_monitor(m.bounds)
-            .map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned())
-            .unwrap_or_else(|| "NONE".into());
-        lines.push(format!(
-            "  MON{}: {}x{} @ ({},{}) primary={} wallpaper={}",
-            i + 1,
-            m.width(),
-            m.height(),
-            m.bounds.left,
-            m.bounds.top,
-            m.is_primary,
-            wp
-        ));
-    }
-
-    // 3. Arabic keyboard shortcuts & Arabic filenames end-to-end
-    match picker::verify_arabic_shortcuts_and_filenames() {
-        Ok(msg) => lines.push(msg),
-        Err(e) => {
-            lines.push(format!("ARABIC_VERIFY=FAIL ({e})"));
-            ok = false;
-        }
-    }
-
-    lines.push(format!("VERIFY_ROUND2_RESULT={}", if ok { "PASS" } else { "FAIL" }));
-    let report = lines.join("\n");
-    if let Some(p) = out_path {
-        let _ = std::fs::write(p, &report);
-    } else {
-        let p = config::AppConfig::cache_dir().join("verify_round2.txt");
         if let Some(parent) = p.parent() {
             let _ = std::fs::create_dir_all(parent);
         }

@@ -1,5 +1,6 @@
 use crate::config::{
-    AccentPreset, AppLanguage, BackdropMode, CardEdges, OriginKind, PickerStyle, SettingsTheme,
+    AccentPreset, AppLanguage, BackdropMode, CardEdges, ClockAlign, ClockColorMode, ClockLanguage,
+    ClockMonitorMode, ClockPreset, HyperglassMaterial, OriginKind, PickerStyle, SettingsTheme,
     TransitionKind, WeMonitorMode,
 };
 
@@ -119,6 +120,63 @@ pub fn accent_preset_label(lang: AppLanguage, preset: AccentPreset) -> &'static 
         AccentPreset::EmeraldGlow => "زمردي",
     };
     tr(lang, preset.name(), ar)
+}
+
+pub fn hyperglass_material_label(lang: AppLanguage, mat: HyperglassMaterial) -> &'static str {
+    let ar = match mat {
+        HyperglassMaterial::Acrylic => "أكريليك حي",
+        HyperglassMaterial::MicaAlt => "ميكا عميق",
+        HyperglassMaterial::ClearGlass => "زجاج صافي",
+    };
+    tr(lang, mat.name(), ar)
+}
+
+pub fn clock_preset_label(lang: AppLanguage, preset: ClockPreset) -> &'static str {
+    let ar = match preset {
+        ClockPreset::MondClassic => "موند كلاسيك",
+        ClockPreset::Editorial => "تحريري أنيق",
+        ClockPreset::GlassPill => "كبسولة زجاجية",
+        ClockPreset::StackedBold => "عريض متدرج",
+        ClockPreset::MinimalLine => "خط بسيط",
+    };
+    tr(lang, preset.name(), ar)
+}
+
+pub fn clock_align_label(lang: AppLanguage, align: ClockAlign) -> &'static str {
+    let ar = match align {
+        ClockAlign::Left => "يسار",
+        ClockAlign::Center => "وسط",
+        ClockAlign::Right => "يمين",
+    };
+    tr(lang, align.name(), ar)
+}
+
+pub fn clock_monitor_mode_label(lang: AppLanguage, mode: ClockMonitorMode) -> &'static str {
+    let ar = match mode {
+        ClockMonitorMode::All => "كل الشاشات",
+        ClockMonitorMode::Primary => "الشاشة الرئيسية",
+        ClockMonitorMode::Specific => "شاشة محددة",
+    };
+    tr(lang, mode.name(), ar)
+}
+
+pub fn clock_color_mode_label(lang: AppLanguage, mode: ClockColorMode) -> &'static str {
+    let ar = match mode {
+        ClockColorMode::AdaptiveAccent => "لون الخلفية",
+        ClockColorMode::PureWhite => "أبيض نقي",
+        ClockColorMode::WarmIvory => "عاجي دافئ",
+        ClockColorMode::Custom => "لون مخصص",
+    };
+    tr(lang, mode.name(), ar)
+}
+
+pub fn clock_lang_label(lang: AppLanguage, cl: ClockLanguage) -> &'static str {
+    let ar = match cl {
+        ClockLanguage::FollowApp => "حسب التطبيق",
+        ClockLanguage::English => "إنجليزي",
+        ClockLanguage::Arabic => "عربي",
+    };
+    tr(lang, cl.name(), ar)
 }
 
 pub fn wh_sort_label(lang: AppLanguage, sort: &str) -> &'static str {

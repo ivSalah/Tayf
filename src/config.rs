@@ -411,6 +411,304 @@ impl<'de> Deserialize<'de> for SettingsTheme {
     }
 }
 
+/// Native Windows 11 DWM backdrop material used when `SettingsTheme::Hyperglass` is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum HyperglassMaterial {
+    Acrylic,
+    MicaAlt,
+    ClearGlass,
+}
+
+impl HyperglassMaterial {
+    pub const ALL: &'static [HyperglassMaterial] = &[
+        Self::Acrylic,
+        Self::MicaAlt,
+        Self::ClearGlass,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Acrylic => "Acrylic",
+            Self::MicaAlt => "Mica Alt",
+            Self::ClearGlass => "Clear Glass",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for HyperglassMaterial {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let val = serde_json::Value::deserialize(deserializer)?;
+        Ok(match val.as_str() {
+            Some("Acrylic") => Self::Acrylic,
+            Some("MicaAlt") => Self::MicaAlt,
+            Some("ClearGlass") => Self::ClearGlass,
+            _ => Self::Acrylic,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum ClockPreset {
+    MondClassic,
+    Editorial,
+    GlassPill,
+    StackedBold,
+    MinimalLine,
+}
+
+impl ClockPreset {
+    pub const ALL: &'static [ClockPreset] = &[
+        Self::MondClassic,
+        Self::Editorial,
+        Self::GlassPill,
+        Self::StackedBold,
+        Self::MinimalLine,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::MondClassic => "Mond Classic",
+            Self::Editorial => "Editorial",
+            Self::GlassPill => "Glass Pill",
+            Self::StackedBold => "Stacked Bold",
+            Self::MinimalLine => "Minimal Line",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ClockPreset {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let val = serde_json::Value::deserialize(deserializer)?;
+        Ok(match val.as_str() {
+            Some("MondClassic") => Self::MondClassic,
+            Some("Editorial") => Self::Editorial,
+            Some("GlassPill") => Self::GlassPill,
+            Some("StackedBold") => Self::StackedBold,
+            Some("MinimalLine") => Self::MinimalLine,
+            _ => Self::MondClassic,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum ClockAlign {
+    Left,
+    Center,
+    Right,
+}
+
+impl ClockAlign {
+    pub const ALL: &'static [ClockAlign] = &[Self::Left, Self::Center, Self::Right];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Left => "Left",
+            Self::Center => "Center",
+            Self::Right => "Right",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ClockAlign {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let val = serde_json::Value::deserialize(deserializer)?;
+        Ok(match val.as_str() {
+            Some("Left") => Self::Left,
+            Some("Right") => Self::Right,
+            _ => Self::Center,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum ClockMonitorMode {
+    All,
+    Primary,
+    Specific,
+}
+
+impl ClockMonitorMode {
+    pub const ALL: &'static [ClockMonitorMode] = &[Self::All, Self::Primary, Self::Specific];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::All => "All Displays",
+            Self::Primary => "Primary Only",
+            Self::Specific => "Specific Display",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ClockMonitorMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let val = serde_json::Value::deserialize(deserializer)?;
+        Ok(match val.as_str() {
+            Some("Primary") => Self::Primary,
+            Some("Specific") => Self::Specific,
+            _ => Self::All,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum ClockColorMode {
+    AdaptiveAccent,
+    PureWhite,
+    WarmIvory,
+    Custom,
+}
+
+impl ClockColorMode {
+    pub const ALL: &'static [ClockColorMode] = &[
+        Self::AdaptiveAccent,
+        Self::PureWhite,
+        Self::WarmIvory,
+        Self::Custom,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::AdaptiveAccent => "Adaptive Accent",
+            Self::PureWhite => "Pure White",
+            Self::WarmIvory => "Warm Ivory",
+            Self::Custom => "Custom Hex",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ClockColorMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let val = serde_json::Value::deserialize(deserializer)?;
+        Ok(match val.as_str() {
+            Some("PureWhite") => Self::PureWhite,
+            Some("WarmIvory") => Self::WarmIvory,
+            Some("Custom") => Self::Custom,
+            _ => Self::AdaptiveAccent,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum ClockLanguage {
+    FollowApp,
+    English,
+    Arabic,
+}
+
+impl ClockLanguage {
+    pub const ALL: &'static [ClockLanguage] = &[Self::FollowApp, Self::English, Self::Arabic];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::FollowApp => "Follow App",
+            Self::English => "English",
+            Self::Arabic => "Arabic",
+        }
+    }
+
+    pub fn resolve(self, app_lang: AppLanguage) -> AppLanguage {
+        match self {
+            Self::FollowApp => app_lang,
+            Self::English => AppLanguage::English,
+            Self::Arabic => AppLanguage::Arabic,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ClockLanguage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let val = serde_json::Value::deserialize(deserializer)?;
+        Ok(match val.as_str() {
+            Some("English") => Self::English,
+            Some("Arabic") => Self::Arabic,
+            _ => Self::FollowApp,
+        })
+    }
+}
+
+/// Optional ultra-lightweight Adaptive Desktop Clock widget (0 MB / 0% CPU when disabled).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopClockConfig {
+    pub enabled: bool,
+    pub preset: ClockPreset,
+    pub alignment: ClockAlign,
+    pub monitor_mode: ClockMonitorMode,
+    pub monitor_index: usize,
+    pub sync_positions: bool,
+    pub locked: bool,
+    /// Shared position offset in DIPs from monitor center.
+    pub offset_x: i32,
+    pub offset_y: i32,
+    /// Per-monitor offsets in DIPs keyed by stable monitor key (`"left,top"`).
+    pub per_monitor_offsets: BTreeMap<String, [i32; 2]>,
+    pub show_weekday: bool,
+    pub show_date: bool,
+    pub show_time: bool,
+    pub time_24h: bool,
+    pub show_seconds: bool,
+    pub clock_lang: ClockLanguage,
+    /// `"Auto"` picks the preset's curated typeface (e.g. Anurati / Segoe UI Light), or any installed font name.
+    pub font_family: String,
+    pub scale: f32,
+    pub letter_spacing: f32,
+    pub opacity: f32,
+    pub shadow_strength: f32,
+    pub color_mode: ClockColorMode,
+    pub custom_color_hex: String,
+    /// Signature Mond-inspired accent highlight on the first letter of the weekday.
+    pub accent_first_letter: bool,
+}
+
+impl Default for DesktopClockConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preset: ClockPreset::MondClassic,
+            alignment: ClockAlign::Center,
+            monitor_mode: ClockMonitorMode::All,
+            monitor_index: 0,
+            sync_positions: true,
+            locked: false,
+            offset_x: 0,
+            offset_y: -140,
+            per_monitor_offsets: BTreeMap::new(),
+            show_weekday: true,
+            show_date: true,
+            show_time: true,
+            time_24h: false,
+            show_seconds: false,
+            clock_lang: ClockLanguage::FollowApp,
+            font_family: "Auto".into(),
+            scale: 1.0,
+            letter_spacing: 1.0,
+            opacity: 0.94,
+            shadow_strength: 0.65,
+            color_mode: ClockColorMode::AdaptiveAccent,
+            custom_color_hex: "#FFFFFF".into(),
+            accent_first_letter: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum AccentPreset {
     SpectralIndigo,
@@ -490,6 +788,9 @@ impl<'de> Deserialize<'de> for AccentPreset {
 #[serde(default)]
 pub struct WallFlowPreset {
     pub settings_theme: SettingsTheme,
+    pub hyperglass_material: HyperglassMaterial,
+    pub hyperglass_opacity: f32,
+    pub hyperglass_refraction: f32,
     pub accent_preset: AccentPreset,
     pub picker_style: PickerStyle,
     pub card_edges: CardEdges,
@@ -514,6 +815,9 @@ impl WallFlowPreset {
     pub fn from_config(cfg: &AppConfig) -> Self {
         Self {
             settings_theme: cfg.settings_theme,
+            hyperglass_material: cfg.hyperglass_material,
+            hyperglass_opacity: cfg.hyperglass_opacity,
+            hyperglass_refraction: cfg.hyperglass_refraction,
             accent_preset: cfg.accent_preset,
             picker_style: cfg.picker_style,
             card_edges: cfg.card_edges,
@@ -531,6 +835,9 @@ impl WallFlowPreset {
 
     pub fn apply_to(&self, cfg: &mut AppConfig) {
         cfg.settings_theme = self.settings_theme;
+        cfg.hyperglass_material = self.hyperglass_material;
+        cfg.hyperglass_opacity = self.hyperglass_opacity.clamp(0.08, 0.70);
+        cfg.hyperglass_refraction = self.hyperglass_refraction.clamp(0.0, 1.0);
         cfg.accent_preset = self.accent_preset;
         cfg.picker_style = self.picker_style;
         cfg.card_edges = self.card_edges;
@@ -563,7 +870,11 @@ pub struct SavedWindowsAccent {
 pub struct AppConfig {
     pub language: AppLanguage,
     pub settings_theme: SettingsTheme,
+    pub hyperglass_material: HyperglassMaterial,
+    pub hyperglass_opacity: f32,
+    pub hyperglass_refraction: f32,
     pub accent_preset: AccentPreset,
+    pub clock: DesktopClockConfig,
     pub wallpaper_folder: String,
     pub saved_folders: Vec<String>,
     pub source_mode: SourceMode,
@@ -663,7 +974,11 @@ impl Default for AppConfig {
         Self {
             language: AppLanguage::English,
             settings_theme: SettingsTheme::Dark,
+            hyperglass_material: HyperglassMaterial::Acrylic,
+            hyperglass_opacity: 0.24,
+            hyperglass_refraction: 0.68,
             accent_preset: AccentPreset::SpectralIndigo,
+            clock: DesktopClockConfig::default(),
             wallpaper_folder: default_local.to_string_lossy().into_owned(),
             saved_folders: vec![default_local.to_string_lossy().into_owned()],
             source_mode: SourceMode::Local,

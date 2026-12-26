@@ -1644,32 +1644,6 @@ pub fn self_test_accent_color_conversion() -> Result<(), String> {
     Ok(())
 }
 
-/// Live round trip for manual verification (`--verify-accent`): snapshot -> apply -> read back
-/// -> restore -> compare. Always restores the snapshot before returning.
-pub fn verify_accent_roundtrip_live() -> Result<String, String> {
-    let original = read_windows_accent();
-    let test_rgb = [122.0 / 255.0, 162.0 / 255.0, 247.0 / 255.0, 1.0];
-    apply_windows_accent_rgb(test_rgb);
-    let applied = read_windows_accent();
-    restore_windows_accent(&original);
-    let restored = read_windows_accent();
-    let (abgr, _, argb, pal) = accent_registry_values(test_rgb);
-    let applied_ok = applied.dwm_accent_color == Some(abgr)
-        && applied.dwm_colorization_color == Some(argb)
-        && applied.explorer_accent_color_menu == Some(abgr)
-        && applied.explorer_accent_palette.as_deref() == Some(&pal[..]);
-    if !applied_ok {
-        return Err("Applied accent values did not read back correctly".into());
-    }
-    if restored != original {
-        return Err("Restored accent differs from original snapshot".into());
-    }
-    Ok(format!(
-        "ACCENT_LIVE_ROUNDTRIP=OK (applied=#{:06X}, restored_exact=true)",
-        argb & 0x00FF_FFFF
-    ))
-}
-
 // ---- Procedural Whisper-Quiet UI Micro-Sounds (OFF by default, zero crates, 0 cost when off) ----
 
 #[derive(Clone, Copy)]
@@ -1857,14 +1831,113 @@ pub fn parse_hotkey_spec(spec: &str) -> Option<(u32, u32)> {
     Some((mods, key))
 }
 
-// ---- Windows 11 DWM Titlebar Theme Sync (Dark / OLED Black / Light / Hyperglass) ----
+// ---- Windows 11 DWM Titlebar & Real HyperGlass Backdrop Sync ----
 
-/// Synchronizes the native Windows 11 titlebar, caption fill, border hairline, and system
-/// backdrop on this process's Settings window so Dark, OLED Dark, Light, and Hyperglass feel
-/// seamlessly native from top frame to bottom edge (zero extra RAM / zero CPU).
-pub fn apply_settings_window_dwm_theme(theme: crate::config::SettingsTheme) {
+#[repr(C)]
+struct DwmMargins {
+    left: i32,
+    right: i32,
+    top: i32,
+    bottom: i32,
+}
+
+fn dwm_extend_frame_into_client_area(hwnd: HWND, margins: DwmMargins) {
+    use std::sync::OnceLock;
+    type DwmExtendFrameFn = unsafe extern "system" fn(HWND, *const DwmMargins) -> i32;
+    static EXTEND_FN: OnceLock<Option<DwmExtendFrameFn>> = OnceLock::new();
+
+    let Some(extend_fn) = *EXTEND_FN.get_or_init(|| unsafe {
+        let dll = to_wide_null("dwmapi.dll");
+        let hmod = LoadLibraryW(PCWSTR(dll.as_ptr())).ok()?;
+        let p = GetProcAddress(
+            hmod,
+            PCSTR(c"DwmExtendFrameIntoClientArea".as_ptr() as *const u8),
+        )?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            DwmExtendFrameFn,
+        >(p))
+    }) else {
+        return;
+    };
+
+    unsafe {
+        let _ = extend_fn(hwnd, &margins);
+    }
+}
+
+/// Fallback for Windows 10 / older builds where `DWMWA_SYSTEMBACKDROP_TYPE (38)` is unavailable.
+fn set_window_composition_acrylic(hwnd: HWND, enable: bool, clear_glass: bool) {
+    use std::sync::OnceLock;
+
+    #[repr(C)]
+    struct AccentPolicy {
+        accent_state: u32,
+        accent_flags: u32,
+        gradient_color: u32,
+        animation_id: u32,
+    }
+
+    #[repr(C)]
+    struct WindowCompositionAttribData {
+        attrib: u32,
+        pv_data: *mut std::ffi::c_void,
+        cb_data: usize,
+    }
+
+    type SwcaFn = unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
+    static SWCA_FN: OnceLock<Option<SwcaFn>> = OnceLock::new();
+
+    let Some(swca_fn) = *SWCA_FN.get_or_init(|| unsafe {
+        let dll = to_wide_null("user32.dll");
+        let hmod = LoadLibraryW(PCWSTR(dll.as_ptr())).ok()?;
+        let p = GetProcAddress(
+            hmod,
+            PCSTR(c"SetWindowCompositionAttribute".as_ptr() as *const u8),
+        )?;
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, SwcaFn>(p))
+    }) else {
+        return;
+    };
+
+    // WCA_ACCENT_POLICY = 19; ACCENT_DISABLED = 0; ACCENT_ENABLE_ACRYLICBLURBEHIND = 4
+    let mut policy = if enable {
+        AccentPolicy {
+            accent_state: 4,
+            accent_flags: 2,
+            // AABBGGRR subtle dark acrylic tint for Win10 host blur
+            gradient_color: if clear_glass { 0x1E18_0E08 } else { 0x4218_0E08 },
+            animation_id: 0,
+        }
+    } else {
+        AccentPolicy {
+            accent_state: 0,
+            accent_flags: 0,
+            gradient_color: 0,
+            animation_id: 0,
+        }
+    };
+    let mut data = WindowCompositionAttribData {
+        attrib: 19,
+        pv_data: &mut policy as *mut AccentPolicy as *mut std::ffi::c_void,
+        cb_data: std::mem::size_of::<AccentPolicy>(),
+    };
+    unsafe {
+        let _ = swca_fn(hwnd, &mut data);
+    }
+}
+
+/// Synchronizes the native Windows 11 titlebar, DWM client-area glass frame, caption fill,
+/// border hairline, and live Acrylic / Mica Alt system backdrop on this process's Settings window.
+/// Returns `true` when the visible Settings `HWND` was found and updated.
+pub fn apply_settings_window_dwm_theme(
+    theme: crate::config::SettingsTheme,
+    material: crate::config::HyperglassMaterial,
+) -> bool {
+    use crate::config::{HyperglassMaterial, SettingsTheme};
     use windows::Win32::Graphics::Dwm::{
-        DwmSetWindowAttribute, DWMWINDOWATTRIBUTE, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
+        DwmEnableBlurBehindWindow, DwmSetWindowAttribute, DWM_BB_ENABLE, DWM_BLURBEHIND,
+        DWMWINDOWATTRIBUTE, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
         DWMWA_USE_IMMERSIVE_DARK_MODE,
     };
     use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
@@ -1898,52 +1971,127 @@ pub fn apply_settings_window_dwm_theme(theme: crate::config::SettingsTheme) {
     unsafe {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
         if ctx.found.0.is_null() {
-            return;
+            return false;
         }
         let hwnd = ctx.found;
-        let is_dark: BOOL = BOOL(if matches!(theme, crate::config::SettingsTheme::Light) {
-            0
-        } else {
-            1
-        });
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &is_dark as *const _ as *const _,
-            std::mem::size_of::<BOOL>() as u32,
-        );
-
-        // Windows COLORREF is 0x00BBGGRR
+        // Windows COLORREF is 0x00BBGGRR; DWMWA_COLOR_DEFAULT (0xFFFFFFFF) restores system glass caption.
         let bgr = |r: u32, g: u32, b: u32| -> u32 { (b << 16) | (g << 8) | r };
-        let (caption_col, border_col) = match theme {
-            crate::config::SettingsTheme::Dark => (bgr(10, 11, 15), bgr(36, 41, 54)),
-            crate::config::SettingsTheme::OledDark => (bgr(0, 0, 0), bgr(27, 30, 40)),
-            crate::config::SettingsTheme::Light => (bgr(243, 245, 249), bgr(214, 222, 236)),
-            crate::config::SettingsTheme::Hyperglass => (bgr(10, 15, 30), bgr(92, 128, 210)),
+        const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
+        const DWMWA_SYSTEMBACKDROP_TYPE: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(38);
+
+        // Clear winit's legacy transparent DwmEnableBlurBehindWindow 1x1 region so Windows 11's
+        // DWMWA_SYSTEMBACKDROP_TYPE compositor (Acrylic / Mica Alt) renders cleanly across the window.
+        let bb_off = DWM_BLURBEHIND {
+            dwFlags: DWM_BB_ENABLE,
+            fEnable: BOOL(0),
+            ..Default::default()
         };
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_CAPTION_COLOR,
-            &caption_col as *const _ as *const _,
-            std::mem::size_of::<u32>() as u32,
-        );
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR,
-            &border_col as *const _ as *const _,
-            std::mem::size_of::<u32>() as u32,
-        );
-        // DWMWA_SYSTEMBACKDROP_TYPE = 38 (2 = MainWindow Mica, 3 = Transient Acrylic, 1 = None)
-        let backdrop_type: u32 = match theme {
-            crate::config::SettingsTheme::Hyperglass => 3,
-            _ => 1,
-        };
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWINDOWATTRIBUTE(38),
-            &backdrop_type as *const _ as *const _,
-            std::mem::size_of::<u32>() as u32,
-        );
+        let _ = DwmEnableBlurBehindWindow(hwnd, &bb_off);
+
+        if theme == SettingsTheme::Hyperglass {
+            // Extend DWM glass frame across the entire client area so live Acrylic/Mica shines through
+            dwm_extend_frame_into_client_area(
+                hwnd,
+                DwmMargins {
+                    left: -1,
+                    right: -1,
+                    top: -1,
+                    bottom: -1,
+                },
+            );
+            let is_dark = BOOL(1);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &is_dark as *const _ as *const _,
+                std::mem::size_of::<BOOL>() as u32,
+            );
+            let caption_default = DWMWA_COLOR_DEFAULT;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CAPTION_COLOR,
+                &caption_default as *const _ as *const _,
+                std::mem::size_of::<u32>() as u32,
+            );
+            let border_col = bgr(140, 178, 245);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                &border_col as *const _ as *const _,
+                std::mem::size_of::<u32>() as u32,
+            );
+            // 3 = DWMSBT_TRANSIENTWINDOW (live host Acrylic blur), 4 = DWMSBT_TABBEDWINDOW (deep Mica Alt)
+            let backdrop_type: u32 = match material {
+                HyperglassMaterial::Acrylic | HyperglassMaterial::ClearGlass => 3,
+                HyperglassMaterial::MicaAlt => 4,
+            };
+            if DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                &backdrop_type as *const _ as *const _,
+                std::mem::size_of::<u32>() as u32,
+            )
+            .is_err()
+            {
+                set_window_composition_acrylic(
+                    hwnd,
+                    true,
+                    material == HyperglassMaterial::ClearGlass,
+                );
+            }
+        } else {
+            // Restore crisp opaque frame for Dark / OLED Dark / Light
+            dwm_extend_frame_into_client_area(
+                hwnd,
+                DwmMargins {
+                    left: 0,
+                    right: 0,
+                    top: 0,
+                    bottom: 0,
+                },
+            );
+            let backdrop_none: u32 = 1; // DWMSBT_NONE
+            if DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                &backdrop_none as *const _ as *const _,
+                std::mem::size_of::<u32>() as u32,
+            )
+            .is_err()
+            {
+                set_window_composition_acrylic(hwnd, false, false);
+            }
+            let is_dark = BOOL(if matches!(theme, SettingsTheme::Light) {
+                0
+            } else {
+                1
+            });
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &is_dark as *const _ as *const _,
+                std::mem::size_of::<BOOL>() as u32,
+            );
+            let (caption_col, border_col) = match theme {
+                SettingsTheme::Dark => (bgr(10, 11, 15), bgr(36, 41, 54)),
+                SettingsTheme::OledDark => (bgr(0, 0, 0), bgr(27, 30, 40)),
+                SettingsTheme::Light => (bgr(243, 245, 249), bgr(214, 222, 236)),
+                SettingsTheme::Hyperglass => (DWMWA_COLOR_DEFAULT, bgr(140, 178, 245)),
+            };
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CAPTION_COLOR,
+                &caption_col as *const _ as *const _,
+                std::mem::size_of::<u32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                &border_col as *const _ as *const _,
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+        true
     }
 }
 

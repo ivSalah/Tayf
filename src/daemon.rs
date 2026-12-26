@@ -58,6 +58,7 @@ const CMD_SETTINGS: usize = 1003;
 const CMD_STARTUP: usize = 1004;
 const CMD_EXIT: usize = 1005;
 const CMD_STOP_WE: usize = 1006;
+const CMD_TOGGLE_CLOCK: usize = 1007;
 
 const AUTO_TIMER_ID: usize = 42;
 const SINGLE_MUTEX: &str = "Local\\WallFlow_Rust_Daemon_Mutex_v3";
@@ -384,6 +385,11 @@ pub fn run_daemon(start_silent: bool) {
         }
         let _ = SetTimer(hwnd, AUTO_TIMER_ID, 30_000, None);
 
+        // Start isolated Adaptive Desktop Clock ONLY if user opted in (0 MB / 0% CPU when disabled).
+        if AppConfig::load().clock.enabled {
+            crate::desktop_clock::sync_clock_process(true);
+        }
+
         // Only open the picker immediately on manual launch; boot launches pass `--silent`.
         if !start_silent {
             toggle_picker_process();
@@ -397,6 +403,7 @@ pub fn run_daemon(start_silent: bool) {
 
         SHUTDOWN.store(true, Ordering::Release);
         shutdown_gpu_helper();
+        crate::desktop_clock::shutdown_clock_process();
         if let Some(ev) = ipc_ev_handle {
             let _ = SetEvent(ev);
         }
@@ -523,6 +530,12 @@ unsafe extern "system" fn daemon_wndproc(
                         );
                     });
                 }
+                CMD_TOGGLE_CLOCK => {
+                    let updated = AppConfig::update_on_disk(|d| {
+                        d.clock.enabled = !d.clock.enabled;
+                    });
+                    crate::desktop_clock::sync_clock_process(updated.clock.enabled);
+                }
                 CMD_EXIT => PostQuitMessage(0),
                 _ => {}
             }
@@ -558,6 +571,12 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         MF_STRING,
     );
     add(CMD_SETTINGS, t("Settings...", "الإعدادات..."), MF_STRING);
+    let clock_flag = if cfg.clock.enabled {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING | MF_UNCHECKED
+    };
+    add(CMD_TOGGLE_CLOCK, t("Desktop Clock", "ساعة سطح المكتب"), clock_flag);
     if crate::wallpaper_engine::is_wallpaper_engine_running() {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         add(

@@ -2,6 +2,26 @@
 
 All notable changes to **Tayf (طيف)** will be documented in this file.
 
+## [0.7.0] - 2026-12-26
+
+### Zero-Glitch Rapid Wallpaper Switching & Transparent Taskbar Lockstep
+- **Persistent Single-Stage `DesktopStage` Compositor**: keeps Progman `WS_CHILD` desktop swapchains alive across rapid switch bursts (`A → B → C → D`) instead of tearing down and recreating windows between switches — eliminating every naked-desktop flash, old-wallpaper snap-back, and transparent-taskbar desync.
+- **GPU Live-Frame Continuity**: preempting a transition mid-flight captures the exact visible frame on the GPU in `<0.1 ms` (or zero-copy swaps the settled texture in `<0.01 ms`), morphing directly into the next wallpaper from the pixels already on screen.
+- **Debounced Coalescing Explorer Commit**: coalesces rapid bursts over a 220 ms settle window so Windows Explorer receives only one final `SetWallpaper` call instead of overlapping multi-second WorkerW fades, while `Alt+W` never tears down an active desktop shield and instantly syncs to `CURRENT_VISUAL_WALLPAPER`.
+- **Frame-0 Transparent Taskbar Sync**: launches the Progman desktop-layer transition at `t = 0.0` in lockstep with the Picker work-area animation (and cancels cleanly if dismissed with `Esc`).
+
+### Genuine Transparent HyperGlass Theme (Rusty Files Inspired)
+- **True See-Through Windows 11 Acrylic & Mica Alt**: enables transparent OpenGL framebuffer (`with_transparent(true)` + transparent `clear_color()`), extends DWM composition across the entire client area (`DwmExtendFrameIntoClientArea(-1)`), sets a native glass titlebar (`DWMWA_COLOR_NONE`), and layers low-alpha frosted panels with luminous specular refractive rims.
+- **Live HyperGlass Controls (`Settings → Appearance`)**: switch between `Acrylic`, `Mica Alt`, and `Clear Glass`, and dial in **Glass Tint** and **Edge Refraction** in real time.
+
+### Adaptive Desktop Clock Widget (`Settings → Clock`)
+- **Opt-In Zero-Idle Architecture**: runs in an isolated `--clock` process using `0 MB` RAM and `0%` CPU when turned off, and wakes once per minute (or second) on an exact boundary timer when enabled.
+- **Direct2D + DirectWrite Per-Pixel Alpha (`ULW_ALPHA`)**: studio-crisp anti-aliased typography with layered soft shadows (zero jagged color-key fringes), tabular fixed-width digits, full Arabic & English support, drag-to-position + position lock, per-monitor or synced placement, and automatic live wallpaper accent sync via `Local\Tayf.WallpaperChanged`.
+- **5 Curated Presets**: `Mond Classic` (Anurati/wide-tracked heading + first-letter spectral accent), `Editorial`, `Glass Pill`, `Stacked Bold`, and `Minimal Line`, complete with a live interactive preview canvas in Settings and quick Tray toggle.
+
+### Codebase Cleanup & Performance
+- Pruned ~900+ lines of unused legacy dev/benchmark scaffolding (`--bench`, `--verify-round2`, `--verify-accent`, and hot-loop `WALLFLOW_PERF_LOG` telemetry allocations) while preserving full unit tests and expanding `--self-test` to 17 checks.
+
 ## [0.6.0] - 2026-12-26
 
 ### Wallpaper Engine Multi-Monitor Sync
