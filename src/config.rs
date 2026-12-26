@@ -327,10 +327,170 @@ impl<'de> Deserialize<'de> for SourceMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum WeMonitorMode {
+    All,
+    FollowGlobal,
+    ActiveMonitor,
+    PrimaryOnly,
+}
+
+impl WeMonitorMode {
+    pub const ALL: &'static [WeMonitorMode] = &[
+        Self::All,
+        Self::FollowGlobal,
+        Self::ActiveMonitor,
+        Self::PrimaryOnly,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::All => "All Displays",
+            Self::FollowGlobal => "Match Target",
+            Self::ActiveMonitor => "Active Display",
+            Self::PrimaryOnly => "Primary Only",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for WeMonitorMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let val = serde_json::Value::deserialize(deserializer)?;
+        Ok(match val.as_str() {
+            Some("All") => Self::All,
+            Some("FollowGlobal") => Self::FollowGlobal,
+            Some("ActiveMonitor") => Self::ActiveMonitor,
+            Some("PrimaryOnly") => Self::PrimaryOnly,
+            _ => Self::All,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum SettingsTheme {
+    Dark,
+    OledDark,
+    Light,
+    Hyperglass,
+}
+
+impl SettingsTheme {
+    pub const ALL: &'static [SettingsTheme] = &[
+        Self::Dark,
+        Self::OledDark,
+        Self::Light,
+        Self::Hyperglass,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Dark => "Dark",
+            Self::OledDark => "OLED Dark",
+            Self::Light => "Light",
+            Self::Hyperglass => "Hyperglass",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SettingsTheme {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let val = serde_json::Value::deserialize(deserializer)?;
+        Ok(match val.as_str() {
+            Some("Dark") => Self::Dark,
+            Some("OledDark") => Self::OledDark,
+            Some("Light") => Self::Light,
+            Some("Hyperglass") => Self::Hyperglass,
+            _ => Self::Dark,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum AccentPreset {
+    SpectralIndigo,
+    AuroraTeal,
+    VioletPrism,
+    RoseSunset,
+    EmeraldGlow,
+}
+
+impl AccentPreset {
+    pub const ALL: &'static [AccentPreset] = &[
+        Self::SpectralIndigo,
+        Self::AuroraTeal,
+        Self::VioletPrism,
+        Self::RoseSunset,
+        Self::EmeraldGlow,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::SpectralIndigo => "Spectral Indigo",
+            Self::AuroraTeal => "Aurora Teal",
+            Self::VioletPrism => "Violet Prism",
+            Self::RoseSunset => "Rose Sunset",
+            Self::EmeraldGlow => "Emerald Glow",
+        }
+    }
+
+    /// Returns `(primary_rgb, secondary_gradient_rgb)` tuned for dark surfaces.
+    pub fn rgb_pair(self) -> ([u8; 3], [u8; 3]) {
+        match self {
+            Self::SpectralIndigo => ([122, 162, 247], [167, 139, 250]),
+            Self::AuroraTeal => ([56, 189, 248], [45, 212, 191]),
+            Self::VioletPrism => ([167, 139, 250], [244, 114, 182]),
+            Self::RoseSunset => ([251, 113, 133], [245, 158, 11]),
+            Self::EmeraldGlow => ([52, 211, 153], [56, 189, 248]),
+        }
+    }
+
+    /// Returns `(primary_rgb, secondary_gradient_rgb)` darkened slightly for WCAG AA contrast on Light theme.
+    pub fn rgb_pair_light(self) -> ([u8; 3], [u8; 3]) {
+        match self {
+            Self::SpectralIndigo => ([59, 108, 245], [116, 86, 232]),
+            Self::AuroraTeal => ([14, 134, 196], [13, 148, 136]),
+            Self::VioletPrism => ([124, 77, 232], [209, 63, 142]),
+            Self::RoseSunset => ([218, 62, 92], [217, 119, 6]),
+            Self::EmeraldGlow => ([16, 152, 104], [14, 134, 196]),
+        }
+    }
+
+    /// Normalized `[r, g, b, 1.0]` accent for Direct3D / Direct2D Picker fallback accent.
+    pub fn picker_rgba_f32(self) -> [f32; 4] {
+        let ([r, g, b], _) = self.rgb_pair();
+        [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
+    }
+}
+
+impl<'de> Deserialize<'de> for AccentPreset {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let val = serde_json::Value::deserialize(deserializer)?;
+        Ok(match val.as_str() {
+            Some("SpectralIndigo") => Self::SpectralIndigo,
+            Some("AuroraTeal") => Self::AuroraTeal,
+            Some("VioletPrism") => Self::VioletPrism,
+            Some("RoseSunset") => Self::RoseSunset,
+            Some("EmeraldGlow") => Self::EmeraldGlow,
+            _ => Self::SpectralIndigo,
+        })
+    }
+}
+
 /// Shareable look & motion preset (never contains API keys or personal folder paths).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WallFlowPreset {
+    pub settings_theme: SettingsTheme,
+    pub accent_preset: AccentPreset,
     pub picker_style: PickerStyle,
     pub card_edges: CardEdges,
     pub backdrop_mode: BackdropMode,
@@ -353,6 +513,8 @@ impl Default for WallFlowPreset {
 impl WallFlowPreset {
     pub fn from_config(cfg: &AppConfig) -> Self {
         Self {
+            settings_theme: cfg.settings_theme,
+            accent_preset: cfg.accent_preset,
             picker_style: cfg.picker_style,
             card_edges: cfg.card_edges,
             backdrop_mode: cfg.backdrop_mode,
@@ -368,6 +530,8 @@ impl WallFlowPreset {
     }
 
     pub fn apply_to(&self, cfg: &mut AppConfig) {
+        cfg.settings_theme = self.settings_theme;
+        cfg.accent_preset = self.accent_preset;
         cfg.picker_style = self.picker_style;
         cfg.card_edges = self.card_edges;
         cfg.backdrop_mode = self.backdrop_mode;
@@ -398,12 +562,15 @@ pub struct SavedWindowsAccent {
 #[serde(default)]
 pub struct AppConfig {
     pub language: AppLanguage,
+    pub settings_theme: SettingsTheme,
+    pub accent_preset: AccentPreset,
     pub wallpaper_folder: String,
     pub saved_folders: Vec<String>,
     pub source_mode: SourceMode,
 
     // Wallpaper Engine integration (0 RAM / 0 CPU when unused!)
     pub we_exe_path: String,
+    pub we_monitor_mode: WeMonitorMode,
     pub we_include_defaults: bool,
     /// When switching back to a static Local/Wallhaven wallpaper across all monitors,
     /// completely exit Wallpaper Engine so it uses 0 MB RAM and 0% CPU/GPU.
@@ -473,6 +640,10 @@ pub struct AppConfig {
     pub favorites: Vec<String>,
     pub last_wallpaper: String,
     pub previous_wallpaper: String,
+    pub last_we_wallpaper: String,
+    /// Original source wallpaper path keyed by monitor top-left `"left,top"` so Alt+W open sync
+    /// stays accurate per monitor even when Windows points to a transcoded `WallpaperCache` JPEG.
+    pub last_wallpapers_by_monitor: BTreeMap<String, String>,
 }
 
 impl Default for AppConfig {
@@ -491,10 +662,13 @@ impl Default for AppConfig {
 
         Self {
             language: AppLanguage::English,
+            settings_theme: SettingsTheme::Dark,
+            accent_preset: AccentPreset::SpectralIndigo,
             wallpaper_folder: default_local.to_string_lossy().into_owned(),
             saved_folders: vec![default_local.to_string_lossy().into_owned()],
             source_mode: SourceMode::Local,
             we_exe_path: String::new(),
+            we_monitor_mode: WeMonitorMode::All,
             we_include_defaults: false,
             we_quit_on_static: true,
             we_reveal_delay_ms: 350,
@@ -539,6 +713,8 @@ impl Default for AppConfig {
             favorites: Vec::new(),
             last_wallpaper: String::new(),
             previous_wallpaper: String::new(),
+            last_we_wallpaper: String::new(),
+            last_wallpapers_by_monitor: BTreeMap::new(),
         }
     }
 }

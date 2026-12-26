@@ -1,5 +1,6 @@
 use crate::config::{
-    AppLanguage, BackdropMode, CardEdges, OriginKind, PickerStyle, TransitionKind,
+    AccentPreset, AppLanguage, BackdropMode, CardEdges, OriginKind, PickerStyle, SettingsTheme,
+    TransitionKind, WeMonitorMode,
 };
 
 /// Zero-allocation bilingual text selector for native DirectWrite (Picker) & Win32 (Tray),
@@ -87,6 +88,37 @@ pub fn backdrop_label(lang: AppLanguage, mode: BackdropMode) -> &'static str {
         BackdropMode::Wallpaper => "الخلفية",
     };
     tr(lang, mode.name(), ar)
+}
+
+pub fn we_monitor_mode_label(lang: AppLanguage, mode: WeMonitorMode) -> &'static str {
+    let ar = match mode {
+        WeMonitorMode::All => "كل الشاشات",
+        WeMonitorMode::FollowGlobal => "حسب إعداد الشاشة",
+        WeMonitorMode::ActiveMonitor => "الشاشة النشطة",
+        WeMonitorMode::PrimaryOnly => "الشاشة الرئيسية",
+    };
+    tr(lang, mode.name(), ar)
+}
+
+pub fn settings_theme_label(lang: AppLanguage, theme: SettingsTheme) -> &'static str {
+    let ar = match theme {
+        SettingsTheme::Dark => "داكن",
+        SettingsTheme::OledDark => "أوليد أسود",
+        SettingsTheme::Light => "فاتح",
+        SettingsTheme::Hyperglass => "هايبر جلاس",
+    };
+    tr(lang, theme.name(), ar)
+}
+
+pub fn accent_preset_label(lang: AppLanguage, preset: AccentPreset) -> &'static str {
+    let ar = match preset {
+        AccentPreset::SpectralIndigo => "نيلي طيفي",
+        AccentPreset::AuroraTeal => "شفق فيروزي",
+        AccentPreset::VioletPrism => "بنفسجي",
+        AccentPreset::RoseSunset => "وردي غروب",
+        AccentPreset::EmeraldGlow => "زمردي",
+    };
+    tr(lang, preset.name(), ar)
 }
 
 pub fn wh_sort_label(lang: AppLanguage, sort: &str) -> &'static str {

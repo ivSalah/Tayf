@@ -521,6 +521,7 @@ struct AccentSyncOnExit {
     path: PathBuf,
     my_gen: u64,
     persist_last_wallpaper: bool,
+    target_monitor_keys: Vec<String>,
 }
 
 impl Drop for AccentSyncOnExit {
@@ -531,6 +532,7 @@ impl Drop for AccentSyncOnExit {
         let accent = self.accent;
         let path = self.path.clone();
         let persist = self.persist_last_wallpaper;
+        let mon_keys = std::mem::take(&mut self.target_monitor_keys);
         let my_gen = self.my_gen;
         std::thread::spawn(move || {
             if TRANSITION_CANCEL_GEN.load(Ordering::Acquire) != my_gen {
@@ -544,7 +546,11 @@ impl Drop for AccentSyncOnExit {
                     {
                         disk.previous_wallpaper = disk.last_wallpaper.clone();
                     }
-                    disk.last_wallpaper = new_path_str;
+                    disk.last_wallpaper = new_path_str.clone();
+                    for k in &mon_keys {
+                        disk.last_wallpapers_by_monitor
+                            .insert(k.clone(), new_path_str.clone());
+                    }
                 });
             }
             crate::win_util::emit_live_theme_ipc(&path, accent);
@@ -742,11 +748,16 @@ fn run_expand_desktop_handoff_inner(
     }
 
     // Theme IPC, `last_wallpaper` save, and opt-in Accent sync run asynchronously on exit (0ms Frame 0 cost).
+    let target_monitor_keys: Vec<String> = targets
+        .iter()
+        .map(|m| format!("{},{}", m.bounds.left, m.bounds.top))
+        .collect();
     let _accent_sync = AccentSyncOnExit {
         accent: crate::win_util::extract_vibrant_accent(&new_img),
         path: req.new_path.clone(),
         my_gen,
         persist_last_wallpaper: !is_we_live_reveal,
+        target_monitor_keys,
     };
 
     let Some((dev, ctx, factory)) = create_d3d11_device() else {
@@ -1473,11 +1484,16 @@ fn run_transition_fast_for_gen(
     cfg.last_wallpaper = new_path_str;
 
     // Theme IPC, `last_wallpaper` save, and opt-in Accent sync run asynchronously on exit (0ms Frame 0 cost).
+    let target_monitor_keys: Vec<String> = targets
+        .iter()
+        .map(|m| format!("{},{}", m.bounds.left, m.bounds.top))
+        .collect();
     let _accent_sync = AccentSyncOnExit {
         accent: crate::win_util::extract_vibrant_accent(&new_img),
         path: new_path.to_path_buf(),
         my_gen,
         persist_last_wallpaper: true,
+        target_monitor_keys,
     };
 
     let mut rng = rand::thread_rng();
@@ -2422,6 +2438,7 @@ pub fn spawn_we_live_reveal_async(
     cfg: AppConfig,
     we_exe: PathBuf,
     project_json: PathBuf,
+    active_mon_idx: Option<usize>,
     mon_override: Option<i32>,
     predecoded_old: Option<Vec<(RECT, Arc<RgbaImage>)>>,
 ) {
@@ -2431,26 +2448,50 @@ pub fn spawn_we_live_reveal_async(
             return;
         }
         let _com = crate::win_util::ComGuard::new();
-        let effective_target = mon_override.unwrap_or(cfg.target_monitor);
-        let we_mon = if effective_target >= 0 {
-            Some(effective_target)
-        } else {
-            None
-        };
+        let all_monitors = enum_monitors();
+        let target_indices = crate::wallpaper_engine::resolve_we_target_monitors(
+            cfg.we_monitor_mode,
+            cfg.target_monitor,
+            active_mon_idx,
+            mon_override,
+            &all_monitors,
+        );
 
-        // Case A: Wallpaper Engine is already running (WE -> WE switch). Let WE live-crossfade
-        // cleanly without flashing a stale static wallpaper over the active live scene!
+        // Remember active WE wallpaper asynchronously so pressing Alt+W auto-selects it cleanly!
+        let proj_str = project_json.to_string_lossy().into_owned();
+        AppConfig::update_on_disk(|disk| {
+            disk.last_we_wallpaper = proj_str;
+        });
+
+        // Case A: Wallpaper Engine is already running (WE -> WE switch). Apply across ALL resolved
+        // monitors (`-monitor 0`, `-monitor 1`, ...) cleanly without flashing a stale static image!
         if crate::wallpaper_engine::is_wallpaper_engine_running() {
-            let _ = crate::wallpaper_engine::apply_wallpaper_engine(&we_exe, &project_json, we_mon);
+            let _ = crate::wallpaper_engine::apply_wallpaper_engine_monitors(
+                &we_exe,
+                &project_json,
+                &target_indices,
+            );
             return;
         }
 
         // Case B: Static wallpaper -> Wallpaper Engine (True Live Reveal via DirectComposition cutout).
         let Some(_guard) = TransitionGuard::acquire_preempting_for_gen(my_gen) else {
-            let _ = crate::wallpaper_engine::apply_wallpaper_engine(&we_exe, &project_json, we_mon);
+            let _ = crate::wallpaper_engine::apply_wallpaper_engine_monitors(
+                &we_exe,
+                &project_json,
+                &target_indices,
+            );
             return;
         };
-        run_we_live_reveal_inner(&cfg, &we_exe, &project_json, effective_target, we_mon, predecoded_old, my_gen);
+        run_we_live_reveal_inner(
+            &cfg,
+            &we_exe,
+            &project_json,
+            &all_monitors,
+            &target_indices,
+            predecoded_old,
+            my_gen,
+        );
     });
     store_active_transition_handle(handle);
 }
@@ -2473,23 +2514,29 @@ fn run_we_live_reveal_inner(
     cfg: &AppConfig,
     we_exe: &Path,
     project_json: &Path,
-    effective_target: i32,
-    we_mon: Option<i32>,
+    all_monitors: &[MonitorRect],
+    target_indices: &[usize],
     predecoded_old: Option<Vec<(RECT, Arc<RgbaImage>)>>,
     my_gen: u64,
 ) {
     let is_canceled = || TRANSITION_CANCEL_GEN.load(Ordering::Acquire) != my_gen;
-    let all_monitors = enum_monitors();
     if all_monitors.is_empty() {
-        let _ = crate::wallpaper_engine::apply_wallpaper_engine(we_exe, project_json, we_mon);
+        let _ = crate::wallpaper_engine::apply_wallpaper_engine_monitors(
+            we_exe,
+            project_json,
+            target_indices,
+        );
         return;
     }
-    let targets: Vec<MonitorRect> =
-        if effective_target >= 0 && (effective_target as usize) < all_monitors.len() {
-            vec![all_monitors[effective_target as usize]]
-        } else {
-            all_monitors.clone()
-        };
+    let targets: Vec<MonitorRect> = target_indices
+        .iter()
+        .filter_map(|&idx| all_monitors.get(idx).copied())
+        .collect();
+    let targets = if targets.is_empty() {
+        all_monitors.to_vec()
+    } else {
+        targets
+    };
     let max_w = targets
         .iter()
         .map(|m| m.width() as u32)
@@ -2499,21 +2546,37 @@ fn run_we_live_reveal_inner(
     let cursor = cursor_pos();
 
     let Some((dev, ctx, factory)) = create_d3d11_device() else {
-        let _ = crate::wallpaper_engine::apply_wallpaper_engine(we_exe, project_json, we_mon);
+        let _ = crate::wallpaper_engine::apply_wallpaper_engine_monitors(
+            we_exe,
+            project_json,
+            target_indices,
+        );
         return;
     };
     let Ok(shaders) = get_shader_bytecodes() else {
-        let _ = crate::wallpaper_engine::apply_wallpaper_engine(we_exe, project_json, we_mon);
+        let _ = crate::wallpaper_engine::apply_wallpaper_engine_monitors(
+            we_exe,
+            project_json,
+            target_indices,
+        );
         return;
     };
 
     unsafe {
         let Ok(dxgi_dev) = dev.cast::<IDXGIDevice>() else {
-            let _ = crate::wallpaper_engine::apply_wallpaper_engine(we_exe, project_json, we_mon);
+            let _ = crate::wallpaper_engine::apply_wallpaper_engine_monitors(
+                we_exe,
+                project_json,
+                target_indices,
+            );
             return;
         };
         let Ok(dcomp): Result<IDCompositionDevice, _> = DCompositionCreateDevice(&dxgi_dev) else {
-            let _ = crate::wallpaper_engine::apply_wallpaper_engine(we_exe, project_json, we_mon);
+            let _ = crate::wallpaper_engine::apply_wallpaper_engine_monitors(
+                we_exe,
+                project_json,
+                target_indices,
+            );
             return;
         };
 
@@ -2522,7 +2585,11 @@ fn run_we_live_reveal_inner(
         if dev.CreateVertexShader(&shaders.trans_vs, None, Some(&mut vs)).is_err()
             || dev.CreatePixelShader(&shaders.trans_ps, None, Some(&mut ps)).is_err()
         {
-            let _ = crate::wallpaper_engine::apply_wallpaper_engine(we_exe, project_json, we_mon);
+            let _ = crate::wallpaper_engine::apply_wallpaper_engine_monitors(
+                we_exe,
+                project_json,
+                target_indices,
+            );
             return;
         }
         let (vs, ps) = (vs.unwrap(), ps.unwrap());
@@ -2545,7 +2612,11 @@ fn run_we_live_reveal_inner(
         if dev.CreateSamplerState(&samp_desc, Some(&mut sampler)).is_err()
             || dev.CreateBuffer(&cb_desc, None, Some(&mut cb)).is_err()
         {
-            let _ = crate::wallpaper_engine::apply_wallpaper_engine(we_exe, project_json, we_mon);
+            let _ = crate::wallpaper_engine::apply_wallpaper_engine_monitors(
+                we_exe,
+                project_json,
+                target_indices,
+            );
             return;
         }
         let (sampler, cb) = (sampler.unwrap(), cb.unwrap());
@@ -2558,7 +2629,11 @@ fn run_we_live_reveal_inner(
             pixels: vec![0, 0, 0, 0],
         };
         let Some(dummy_srv) = create_texture_srv(&dev, &dummy_img) else {
-            let _ = crate::wallpaper_engine::apply_wallpaper_engine(we_exe, project_json, we_mon);
+            let _ = crate::wallpaper_engine::apply_wallpaper_engine_monitors(
+                we_exe,
+                project_json,
+                target_indices,
+            );
             return;
         };
 
@@ -2742,7 +2817,11 @@ fn run_we_live_reveal_inner(
                 let _ = DestroyWindow(ov.hwnd);
             }
             if !is_canceled() {
-                let _ = crate::wallpaper_engine::apply_wallpaper_engine(we_exe, project_json, we_mon);
+                let _ = crate::wallpaper_engine::apply_wallpaper_engine_monitors(
+                    we_exe,
+                    project_json,
+                    target_indices,
+                );
             }
             return;
         }
@@ -2835,29 +2914,50 @@ fn run_we_live_reveal_inner(
         pin_behind_defview(true);
         let _ = DwmFlush();
 
-        // Now launch Wallpaper Engine HIDDEN behind our opaque `oldTex` overlay!
-        let _ = crate::wallpaper_engine::apply_wallpaper_engine(we_exe, project_json, we_mon);
+        // Now launch Wallpaper Engine HIDDEN behind our opaque `oldTex` overlays on ALL targeted monitors!
+        // Run the multi-monitor dispatch on a short helper thread so this loop keeps pumping Win32
+        // messages & pinning Z-order behind desktop icons while secondary monitors bind!
+        let we_dispatch_done = Arc::new(AtomicBool::new(false));
+        {
+            let exe_bg = we_exe.to_path_buf();
+            let proj_bg = project_json.to_path_buf();
+            let indices_bg = target_indices.to_vec();
+            let done_bg = we_dispatch_done.clone();
+            std::thread::spawn(move || {
+                let _ = crate::wallpaper_engine::apply_wallpaper_engine_monitors(
+                    &exe_bg,
+                    &proj_bg,
+                    &indices_bg,
+                );
+                done_bg.store(true, Ordering::Release);
+            });
+        }
 
-        // Wait cleanly for Wallpaper Engine to spawn its live WorkerW / render window + settle beat,
-        // keeping our `oldTex` overlay pinned behind icons so the cold boot is 100% invisible!
+        // Wait cleanly for Wallpaper Engine to spawn its live WorkerW / render window across ALL
+        // target monitors + settle beat, keeping our `oldTex` overlays pinned behind icons so
+        // the cold boot is 100% invisible!
         let mut msg = MSG::default();
         let boot_start = Instant::now();
         let settle_ms = u64::from(cfg.we_reveal_delay_ms.clamp(180, 900));
+        let max_boot_ms = if target_indices.len() > 1 { 2200 } else { 1600 };
         let mut we_window_seen_at: Option<Instant> = None;
-        while !is_canceled() && boot_start.elapsed() < Duration::from_millis(1600) {
+        while !is_canceled() && boot_start.elapsed() < Duration::from_millis(max_boot_ms) {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
             pin_behind_defview(false);
-            if we_window_seen_at.is_none() {
+            if we_window_seen_at.is_none() && we_dispatch_done.load(Ordering::Acquire) {
                 let saw_new_workerw = match desktop_host {
                     Some(DesktopHost::ProgmanRaised { progman, .. }) => progman_workerw_children(progman)
                         .iter()
                         .any(|w| !initial_workerws.contains(w) && !overlays.iter().any(|ov| ov.hwnd == *w)),
                     _ => false,
                 };
-                if saw_new_workerw || (crate::wallpaper_engine::is_wallpaper_engine_running() && boot_start.elapsed() >= Duration::from_millis(550)) {
+                if saw_new_workerw
+                    || (crate::wallpaper_engine::is_wallpaper_engine_running()
+                        && boot_start.elapsed() >= Duration::from_millis(550))
+                {
                     we_window_seen_at = Some(Instant::now());
                 }
             }

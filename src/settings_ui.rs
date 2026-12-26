@@ -1,17 +1,20 @@
 use crate::brand_icon::generate_brand_icon_rgba;
 use crate::config::{
-    AppConfig, AppLanguage, BackdropMode, CardEdges, OriginKind, PickerStyle, TransitionKind,
-    WallFlowPreset,
+    AccentPreset, AppConfig, AppLanguage, BackdropMode, CardEdges, OriginKind, PickerStyle,
+    SettingsTheme, TransitionKind, WallFlowPreset, WeMonitorMode,
 };
 use crate::daemon::{notify_daemon_reload_hotkeys, spawn_self};
 use crate::i18n::{
-    backdrop_label, card_edges_label, origin_label, shape_ar_for_egui, style_label,
-    transition_label, ui_tr, ui_tr_wrap, wh_sort_label,
+    accent_preset_label, backdrop_label, card_edges_label, origin_label, settings_theme_label,
+    shape_ar_for_egui, style_label, transition_label, ui_tr, ui_tr_wrap, we_monitor_mode_label,
+    wh_sort_label,
 };
 use crate::motion::ease_out_cubic;
 use crate::updater::{check_github_update, UpdateCheckResult, APP_VERSION};
 use crate::wallhaven::search_wallhaven;
-use crate::win_util::{enum_monitors, is_startup_enabled, set_startup_enabled};
+use crate::win_util::{
+    apply_settings_window_dwm_theme, enum_monitors, is_startup_enabled, set_startup_enabled,
+};
 use eframe::egui;
 use std::collections::HashMap;
 use std::fs;
@@ -21,37 +24,155 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::Instant;
 
-// Calm Precision Fluent palette (existing WallFlow tokens + quiet sidebar tier)
-const COL_BG: egui::Color32 = egui::Color32::from_rgb(11, 12, 15);           // #0B0C0F
-const COL_SIDEBAR: egui::Color32 = egui::Color32::from_rgb(16, 18, 22);      // #101216
-const COL_SURFACE: egui::Color32 = egui::Color32::from_rgb(23, 25, 30);      // #17191E
-const COL_SURFACE_HOVER: egui::Color32 = egui::Color32::from_rgb(30, 33, 40);// #1E2128
-const COL_BORDER: egui::Color32 = egui::Color32::from_rgb(38, 42, 50);       // #262A32
-const COL_BORDER_SUBTLE: egui::Color32 = egui::Color32::from_rgb(31, 35, 42);
-const COL_TEXT: egui::Color32 = egui::Color32::from_rgb(236, 238, 242);      // #ECEEF2
-const COL_MUTED: egui::Color32 = egui::Color32::from_rgb(154, 161, 173);     // #9AA1AD
-const COL_ACCENT: egui::Color32 = egui::Color32::from_rgb(122, 162, 247);    // #7AA2F7
-const COL_ACCENT_SOFT: egui::Color32 = egui::Color32::from_rgb(29, 38, 56);
-const COL_OK: egui::Color32 = egui::Color32::from_rgb(142, 208, 162);
-const COL_ERR: egui::Color32 = egui::Color32::from_rgb(235, 132, 148);
-
 const CARD_RADIUS: f32 = 16.0;
 const CONTROL_RADIUS: f32 = 10.0;
 const BTN_MIN_H: f32 = 44.0;
 const PAGE_TRANSITION_SECS: f32 = 0.14;
 
+/// Semantic design tokens for the 4 Settings Studio themes (`Dark`, `OLED Dark`, `Light`, `Hyperglass`)
+/// paired dynamically with the user's chosen `AccentPreset`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ThemePalette {
+    is_light: bool,
+    is_glass: bool,
+    bg: egui::Color32,
+    sidebar: egui::Color32,
+    surface: egui::Color32,
+    surface_hover: egui::Color32,
+    well: egui::Color32,
+    border: egui::Color32,
+    border_subtle: egui::Color32,
+    top_sheen: egui::Color32,
+    text: egui::Color32,
+    muted: egui::Color32,
+    accent: egui::Color32,
+    accent_alt: egui::Color32,
+    accent_soft: egui::Color32,
+    cta_text: egui::Color32,
+    keycap_bg: egui::Color32,
+    keycap_border: egui::Color32,
+    ok: egui::Color32,
+    err: egui::Color32,
+}
+
+impl ThemePalette {
+    fn from_config(theme: SettingsTheme, preset: AccentPreset) -> Self {
+        let is_light = theme == SettingsTheme::Light;
+        let ([ar, ag, ab], [br, bg_c, bb]) = if is_light {
+            preset.rgb_pair_light()
+        } else {
+            preset.rgb_pair()
+        };
+        let accent = egui::Color32::from_rgb(ar, ag, ab);
+        let accent_alt = egui::Color32::from_rgb(br, bg_c, bb);
+
+        match theme {
+            SettingsTheme::Dark => Self {
+                is_light: false,
+                is_glass: false,
+                bg: egui::Color32::from_rgb(10, 11, 15),
+                sidebar: egui::Color32::from_rgb(15, 17, 23),
+                surface: egui::Color32::from_rgb(21, 24, 33),
+                surface_hover: egui::Color32::from_rgb(29, 33, 45),
+                well: egui::Color32::from_rgb(13, 15, 20),
+                border: egui::Color32::from_rgb(38, 43, 56),
+                border_subtle: egui::Color32::from_rgb(29, 33, 44),
+                top_sheen: egui::Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+                text: egui::Color32::from_rgb(241, 243, 248),
+                muted: egui::Color32::from_rgb(144, 153, 170),
+                accent,
+                accent_alt,
+                accent_soft: mix_opaque(egui::Color32::from_rgb(21, 24, 33), accent, 0.20),
+                cta_text: egui::Color32::from_rgb(10, 12, 18),
+                keycap_bg: egui::Color32::from_rgb(24, 27, 36),
+                keycap_border: egui::Color32::from_rgb(46, 52, 68),
+                ok: egui::Color32::from_rgb(118, 214, 154),
+                err: egui::Color32::from_rgb(242, 124, 142),
+            },
+            SettingsTheme::OledDark => Self {
+                is_light: false,
+                is_glass: false,
+                bg: egui::Color32::from_rgb(0, 0, 0),
+                sidebar: egui::Color32::from_rgb(4, 5, 7),
+                surface: egui::Color32::from_rgb(10, 11, 15),
+                surface_hover: egui::Color32::from_rgb(19, 22, 30),
+                well: egui::Color32::from_rgb(0, 0, 0),
+                border: egui::Color32::from_rgb(28, 32, 43),
+                border_subtle: egui::Color32::from_rgb(20, 23, 31),
+                top_sheen: egui::Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                text: egui::Color32::from_rgb(248, 249, 252),
+                muted: egui::Color32::from_rgb(142, 150, 166),
+                accent,
+                accent_alt,
+                accent_soft: mix_opaque(egui::Color32::from_rgb(8, 9, 13), accent, 0.22),
+                cta_text: egui::Color32::from_rgb(0, 0, 0),
+                keycap_bg: egui::Color32::from_rgb(14, 16, 22),
+                keycap_border: egui::Color32::from_rgb(34, 39, 52),
+                ok: egui::Color32::from_rgb(112, 224, 156),
+                err: egui::Color32::from_rgb(248, 118, 138),
+            },
+            SettingsTheme::Light => Self {
+                is_light: true,
+                is_glass: false,
+                bg: egui::Color32::from_rgb(242, 244, 249),
+                sidebar: egui::Color32::from_rgb(233, 238, 246),
+                surface: egui::Color32::from_rgb(255, 255, 255),
+                surface_hover: egui::Color32::from_rgb(244, 247, 252),
+                well: egui::Color32::from_rgb(245, 247, 251),
+                border: egui::Color32::from_rgb(214, 222, 236),
+                border_subtle: egui::Color32::from_rgb(224, 230, 242),
+                top_sheen: egui::Color32::from_rgba_unmultiplied(255, 255, 255, 190),
+                text: egui::Color32::from_rgb(20, 24, 36),
+                muted: egui::Color32::from_rgb(92, 102, 122),
+                accent,
+                accent_alt,
+                accent_soft: mix_opaque(egui::Color32::from_rgb(255, 255, 255), accent, 0.13),
+                cta_text: egui::Color32::from_rgb(255, 255, 255),
+                keycap_bg: egui::Color32::from_rgb(246, 248, 252),
+                keycap_border: egui::Color32::from_rgb(204, 213, 228),
+                ok: egui::Color32::from_rgb(20, 138, 86),
+                err: egui::Color32::from_rgb(206, 54, 78),
+            },
+            SettingsTheme::Hyperglass => Self {
+                is_light: false,
+                is_glass: true,
+                bg: egui::Color32::from_rgb(9, 13, 26),
+                sidebar: egui::Color32::from_rgba_unmultiplied(15, 21, 40, 196),
+                surface: egui::Color32::from_rgba_unmultiplied(21, 30, 54, 174),
+                surface_hover: egui::Color32::from_rgba_unmultiplied(32, 46, 78, 204),
+                well: egui::Color32::from_rgba_unmultiplied(11, 16, 32, 185),
+                border: egui::Color32::from_rgba_unmultiplied(168, 198, 255, 48),
+                border_subtle: egui::Color32::from_rgba_unmultiplied(150, 185, 255, 34),
+                top_sheen: egui::Color32::from_rgba_unmultiplied(235, 245, 255, 58),
+                text: egui::Color32::from_rgb(244, 247, 255),
+                muted: egui::Color32::from_rgb(162, 178, 208),
+                accent,
+                accent_alt,
+                accent_soft: egui::Color32::from_rgba_unmultiplied(ar, ag, ab, 44),
+                cta_text: egui::Color32::from_rgb(8, 12, 24),
+                keycap_bg: egui::Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                keycap_border: egui::Color32::from_rgba_unmultiplied(210, 228, 255, 44),
+                ok: egui::Color32::from_rgb(110, 231, 183),
+                err: egui::Color32::from_rgb(251, 132, 152),
+            },
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum Tab {
+    Appearance,
     Library,
     Transitions,
     General,
 }
 
 impl Tab {
-    const ALL: [Tab; 3] = [Tab::Library, Tab::Transitions, Tab::General];
+    const ALL: [Tab; 4] = [Tab::Appearance, Tab::Library, Tab::Transitions, Tab::General];
 
     fn label(self, lang: AppLanguage) -> String {
         match self {
+            Tab::Appearance => ui_tr(lang, "Appearance", "المظهر"),
             Tab::Library => ui_tr(lang, "Library", "المكتبة"),
             Tab::Transitions => ui_tr(lang, "Transitions", "الانتقالات"),
             Tab::General => ui_tr(lang, "General", "عام"),
@@ -60,15 +181,17 @@ impl Tab {
 
     fn next(self) -> Tab {
         match self {
+            Tab::Appearance => Tab::Library,
             Tab::Library => Tab::Transitions,
             Tab::Transitions => Tab::General,
-            Tab::General => Tab::Library,
+            Tab::General => Tab::Appearance,
         }
     }
 
     fn prev(self) -> Tab {
         match self {
-            Tab::Library => Tab::General,
+            Tab::Appearance => Tab::General,
+            Tab::Library => Tab::Appearance,
             Tab::Transitions => Tab::Library,
             Tab::General => Tab::Transitions,
         }
@@ -85,6 +208,9 @@ struct SettingsApp {
     startup: bool,
     monitors: Vec<(u32, u32)>,
     brand_tex: egui::TextureHandle,
+    applied_theme_key: Option<(SettingsTheme, AccentPreset)>,
+    dwm_synced_theme: Option<SettingsTheme>,
+    frames_seen: u32,
     api_status: String,
     api_ok: Option<bool>,
     api_testing: bool,
@@ -97,12 +223,9 @@ struct SettingsApp {
     cache_status: String,
     accent_status: String,
     last_saved_at: Option<Instant>,
-    /// Cached Wallpaper Engine executable detection so Library tab never polls Registry/VDF per frame.
     we_detected_key: String,
     we_detected_exe: Option<std::path::PathBuf>,
-    /// Tracks hover start time per tile ID so previews animate ONLY while hovered (0% idle cost).
     tile_hover_started: HashMap<u64, Instant>,
-    /// Smooth non-bouncy pill toggle positions (keyed by label hash).
     toggle_anim: HashMap<u64, f32>,
     last_frame_time: Instant,
 }
@@ -128,8 +251,8 @@ pub fn run_settings_window() {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([940.0, 660.0])
-            .with_min_inner_size([780.0, 540.0])
+            .with_inner_size([980.0, 680.0])
+            .with_min_inner_size([800.0, 560.0])
             .with_icon(window_icon)
             .with_title(init_title),
         ..Default::default()
@@ -140,7 +263,8 @@ pub fn run_settings_window() {
         native_options,
         Box::new(move |cc| {
             configure_fonts(&cc.egui_ctx);
-            apply_calm_theme(&cc.egui_ctx);
+            let pal = ThemePalette::from_config(cfg.settings_theme, cfg.accent_preset);
+            apply_theme_visuals(&cc.egui_ctx, pal);
             let brand_img = egui::ColorImage::from_rgba_unmultiplied([64, 64], &icon_rgba);
             let brand_tex = cc.egui_ctx.load_texture(
                 "tayf_brand_mark",
@@ -150,17 +274,21 @@ pub fn run_settings_window() {
             let baseline_cfg = cfg.clone();
             let we_detected_key = cfg.we_exe_path.clone();
             let we_detected_exe = crate::wallpaper_engine::find_wallpaper_engine_exe(&we_detected_key);
+            let applied_theme_key = Some((cfg.settings_theme, cfg.accent_preset));
             let now = Instant::now();
             Ok(Box::new(SettingsApp {
                 cfg,
                 baseline_cfg,
-                tab: Tab::Library,
+                tab: Tab::Appearance,
                 page_anim_start: now,
                 search_query: String::new(),
                 focus_search_next: false,
                 startup: is_startup_enabled(),
                 monitors,
                 brand_tex,
+                applied_theme_key,
+                dwm_synced_theme: None,
+                frames_seen: 0,
                 api_status: String::new(),
                 api_ok: None,
                 api_testing: false,
@@ -248,38 +376,42 @@ fn configure_fonts(ctx: &egui::Context) {
     }
 }
 
-fn apply_calm_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = COL_BG;
-    visuals.panel_fill = COL_BG;
-    visuals.extreme_bg_color = COL_BG;
-    visuals.faint_bg_color = COL_SURFACE;
-    visuals.override_text_color = Some(COL_TEXT);
+fn apply_theme_visuals(ctx: &egui::Context, pal: ThemePalette) {
+    let mut visuals = if pal.is_light {
+        egui::Visuals::light()
+    } else {
+        egui::Visuals::dark()
+    };
+    visuals.window_fill = pal.bg;
+    visuals.panel_fill = pal.bg;
+    visuals.extreme_bg_color = pal.well;
+    visuals.faint_bg_color = pal.surface;
+    visuals.override_text_color = Some(pal.text);
 
-    visuals.selection.bg_fill = COL_ACCENT_SOFT;
-    visuals.selection.stroke = egui::Stroke::new(1.5_f32, COL_ACCENT);
+    visuals.selection.bg_fill = pal.accent_soft;
+    visuals.selection.stroke = egui::Stroke::new(1.5_f32, pal.accent);
 
-    visuals.widgets.noninteractive.bg_fill = COL_SURFACE;
-    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, COL_BORDER);
-    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, COL_TEXT);
+    visuals.widgets.noninteractive.bg_fill = pal.surface;
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, pal.border);
+    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, pal.text);
     visuals.widgets.noninteractive.rounding = egui::Rounding::same(CONTROL_RADIUS);
 
-    visuals.widgets.inactive.bg_fill = COL_SURFACE;
-    visuals.widgets.inactive.weak_bg_fill = COL_SURFACE;
-    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, COL_BORDER);
-    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, COL_TEXT);
+    visuals.widgets.inactive.bg_fill = pal.well;
+    visuals.widgets.inactive.weak_bg_fill = pal.well;
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, pal.border);
+    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, pal.text);
     visuals.widgets.inactive.rounding = egui::Rounding::same(CONTROL_RADIUS);
 
-    visuals.widgets.hovered.bg_fill = COL_SURFACE_HOVER;
-    visuals.widgets.hovered.weak_bg_fill = COL_SURFACE_HOVER;
-    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, COL_ACCENT);
-    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, COL_TEXT);
+    visuals.widgets.hovered.bg_fill = pal.surface_hover;
+    visuals.widgets.hovered.weak_bg_fill = pal.surface_hover;
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, pal.accent);
+    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, pal.text);
     visuals.widgets.hovered.rounding = egui::Rounding::same(CONTROL_RADIUS);
 
-    visuals.widgets.active.bg_fill = COL_ACCENT_SOFT;
-    visuals.widgets.active.weak_bg_fill = COL_ACCENT_SOFT;
-    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.2_f32, COL_ACCENT);
-    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, COL_TEXT);
+    visuals.widgets.active.bg_fill = pal.accent_soft;
+    visuals.widgets.active.weak_bg_fill = pal.accent_soft;
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.2_f32, pal.accent);
+    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, pal.text);
     visuals.widgets.active.rounding = egui::Rounding::same(CONTROL_RADIUS);
 
     ctx.set_visuals(visuals);
@@ -317,20 +449,38 @@ impl eframe::App for SettingsApp {
         let now = Instant::now();
         let dt = (now - self.last_frame_time).as_secs_f32().clamp(0.001, 0.05);
         self.last_frame_time = now;
+        self.frames_seen = self.frames_seen.saturating_add(1);
+
+        let pal = ThemePalette::from_config(self.cfg.settings_theme, self.cfg.accent_preset);
+        let cur_theme_key = (self.cfg.settings_theme, self.cfg.accent_preset);
+        if self.applied_theme_key != Some(cur_theme_key) {
+            apply_theme_visuals(ctx, pal);
+            self.applied_theme_key = Some(cur_theme_key);
+        }
+        // Sync native Windows 11 DWM titlebar color once window is visible (frame 2) and on any theme change.
+        if self.frames_seen >= 2 && self.dwm_synced_theme != Some(self.cfg.settings_theme) {
+            apply_settings_window_dwm_theme(self.cfg.settings_theme);
+            self.dwm_synced_theme = Some(self.cfg.settings_theme);
+        }
 
         let mut dirty = false;
         let mut needs_repaint = false;
 
-        // Global keyboard shortcuts (full keyboard usability):
-        // Ctrl+F -> focus search, Ctrl+1/2/3 or Alt+Up/Down -> switch page, Esc -> clear search.
+        // Global keyboard shortcuts (Ctrl+F search, Ctrl+1..4 tabs, Alt+Up/Down cycle, Esc clear/close)
         let wants_kb = ctx.wants_keyboard_input();
         ctx.input(|i| {
-            if (i.modifiers.ctrl && i.key_pressed(egui::Key::F)) || (!wants_kb && i.key_pressed(egui::Key::Slash)) { self.focus_search_next = true; }
+            if (i.modifiers.ctrl && i.key_pressed(egui::Key::F))
+                || (!wants_kb && i.key_pressed(egui::Key::Slash))
+            {
+                self.focus_search_next = true;
+            }
             if i.modifiers.ctrl && i.key_pressed(egui::Key::Num1) {
-                self.switch_tab(Tab::Library);
+                self.switch_tab(Tab::Appearance);
             } else if i.modifiers.ctrl && i.key_pressed(egui::Key::Num2) {
-                self.switch_tab(Tab::Transitions);
+                self.switch_tab(Tab::Library);
             } else if i.modifiers.ctrl && i.key_pressed(egui::Key::Num3) {
+                self.switch_tab(Tab::Transitions);
+            } else if i.modifiers.ctrl && i.key_pressed(egui::Key::Num4) {
                 self.switch_tab(Tab::General);
             } else if i.modifiers.alt && i.key_pressed(egui::Key::ArrowDown) {
                 self.switch_tab(self.tab.next());
@@ -346,7 +496,7 @@ impl eframe::App for SettingsApp {
             }
         });
 
-        // Poll background Wallhaven API test without blocking UI frames.
+        // Poll background Wallhaven API test
         if let Some(ref rx) = self.api_rx {
             match rx.try_recv() {
                 Ok(Ok(n)) => {
@@ -365,9 +515,7 @@ impl eframe::App for SettingsApp {
                     self.api_testing = false;
                     self.api_rx = None;
                 }
-                Err(mpsc::TryRecvError::Empty) => {
-                    needs_repaint = true;
-                }
+                Err(mpsc::TryRecvError::Empty) => needs_repaint = true,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.api_testing = false;
                     self.api_rx = None;
@@ -375,7 +523,7 @@ impl eframe::App for SettingsApp {
             }
         }
 
-        // Poll background GitHub release update check (opt-in only).
+        // Poll background GitHub release update check
         if let Some(ref rx) = self.update_rx {
             match rx.try_recv() {
                 Ok(UpdateCheckResult::UpToDate { current }) => {
@@ -407,9 +555,7 @@ impl eframe::App for SettingsApp {
                     self.update_checking = false;
                     self.update_rx = None;
                 }
-                Err(mpsc::TryRecvError::Empty) => {
-                    needs_repaint = true;
-                }
+                Err(mpsc::TryRecvError::Empty) => needs_repaint = true,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.update_checking = false;
                     self.update_rx = None;
@@ -417,18 +563,22 @@ impl eframe::App for SettingsApp {
             }
         }
 
-        // Smooth non-bouncy page entry progress (140 ms ease-out, instant under Reduce motion)
+        // Paint ambient window backdrop underneath panels (Hyperglass spectral liquid aurora OR subtle Dark aura)
+        let screen = ctx.screen_rect();
+        let bg_painter = ctx.layer_painter(egui::LayerId::background());
+        paint_window_backdrop(&bg_painter, screen, self.cfg.settings_theme, pal);
+
         let page_t = if self.cfg.reduce_motion {
             1.0
         } else {
-            let raw = (self.page_anim_start.elapsed().as_secs_f32() / PAGE_TRANSITION_SECS).clamp(0.0, 1.0);
+            let raw = (self.page_anim_start.elapsed().as_secs_f32() / PAGE_TRANSITION_SECS)
+                .clamp(0.0, 1.0);
             if raw < 1.0 {
                 needs_repaint = true;
             }
             ease_out_cubic(raw)
         };
 
-        // Saved badge stays softly highlighted for 1.6 s after autosave (no polling after).
         let recently_saved = self
             .last_saved_at
             .is_some_and(|t| t.elapsed().as_secs_f32() < 1.6);
@@ -436,51 +586,53 @@ impl eframe::App for SettingsApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
 
-        // Sleek left icon sidebar (Precision Fluent)
+        // Sleek left icon sidebar
         egui::SidePanel::left("sidebar")
             .resizable(false)
-            .exact_width(232.0)
+            .exact_width(240.0)
             .frame(
                 egui::Frame::none()
-                    .fill(COL_SIDEBAR)
-                    .stroke(egui::Stroke::new(1.0_f32, COL_BORDER_SUBTLE))
+                    .fill(pal.sidebar)
+                    .stroke(egui::Stroke::new(1.0_f32, pal.border_subtle))
                     .inner_margin(egui::Margin::symmetric(16.0, 18.0)),
             )
             .show(ctx, |ui| {
-                // Brand header — Tayf (طيف) v0.5.0
                 let lang = self.cfg.language;
+                // Brand header — Tayf (طيف)
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 11.0;
+                    ui.spacing_mut().item_spacing.x = 12.0;
                     ui.add(
-                        egui::Image::new((self.brand_tex.id(), egui::vec2(38.0, 38.0)))
-                            .fit_to_exact_size(egui::vec2(38.0, 38.0)),
+                        egui::Image::new((self.brand_tex.id(), egui::vec2(40.0, 40.0)))
+                            .fit_to_exact_size(egui::vec2(40.0, 40.0)),
                     );
                     ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.spacing_mut().item_spacing.y = 3.0;
                         ui.horizontal(|ui| {
                             ui.label(
                                 egui::RichText::new(ui_tr(lang, "Tayf", "طيف"))
                                     .family(egui::FontFamily::Name("semibold".into()))
                                     .size(21.0)
-                                    .color(COL_TEXT),
+                                    .color(pal.text),
                             );
                             ui.label(
                                 egui::RichText::new(ui_tr(lang, "طيف", "Tayf"))
                                     .size(13.0)
-                                    .color(COL_MUTED),
+                                    .color(pal.muted),
                             );
                         });
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
                             egui::Frame::none()
-                                .fill(COL_SURFACE)
-                                .stroke(egui::Stroke::new(1.0_f32, COL_BORDER))
-                                .rounding(egui::Rounding::same(5.0))
+                                .fill(pal.accent_soft)
+                                .stroke(egui::Stroke::new(1.0_f32, pal.accent.linear_multiply(0.45)))
+                                .rounding(egui::Rounding::same(6.0))
                                 .inner_margin(egui::Margin::symmetric(6.0, 1.0))
                                 .show(ui, |ui| {
                                     ui.label(
                                         egui::RichText::new(format!("v{APP_VERSION}"))
                                             .size(10.5)
-                                            .color(COL_ACCENT),
+                                            .strong()
+                                            .color(pal.accent),
                                     );
                                 });
                             let toggle_lbl = if lang.is_arabic() {
@@ -493,12 +645,12 @@ impl eframe::App for SettingsApp {
                                     egui::Button::new(
                                         egui::RichText::new(toggle_lbl)
                                             .size(10.5)
-                                            .color(COL_TEXT),
+                                            .color(pal.text),
                                     )
-                                    .fill(COL_SURFACE)
-                                    .stroke(egui::Stroke::new(1.0_f32, COL_BORDER))
-                                    .rounding(egui::Rounding::same(5.0))
-                                    .min_size(egui::vec2(36.0, 20.0)),
+                                    .fill(pal.well)
+                                    .stroke(egui::Stroke::new(1.0_f32, pal.border))
+                                    .rounding(egui::Rounding::same(6.0))
+                                    .min_size(egui::vec2(38.0, 20.0)),
                                 )
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
@@ -526,10 +678,14 @@ impl eframe::App for SettingsApp {
                 // Quick settings search box (Ctrl+F)
                 let search_id = egui::Id::new("settings_search_input");
                 egui::Frame::none()
-                    .fill(COL_BG)
+                    .fill(pal.well)
                     .stroke(egui::Stroke::new(
                         1.0_f32,
-                        if self.search_query.is_empty() { COL_BORDER } else { COL_ACCENT },
+                        if self.search_query.is_empty() {
+                            pal.border
+                        } else {
+                            pal.accent
+                        },
                     ))
                     .rounding(egui::Rounding::same(CONTROL_RADIUS))
                     .inner_margin(egui::Margin::symmetric(10.0, 4.0))
@@ -537,13 +693,13 @@ impl eframe::App for SettingsApp {
                         ui.horizontal(|ui| {
                             let (icon_rect, _) =
                                 ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                            draw_search_icon(ui.painter(), icon_rect, COL_MUTED);
+                            draw_search_icon(ui.painter(), icon_rect, pal.muted);
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.search_query)
                                     .id(search_id)
                                     .frame(false)
                                     .hint_text(ui_tr(lang, "Search (Ctrl+F)", "بحث (Ctrl+F)"))
-                                    .desired_width(142.0),
+                                    .desired_width(148.0),
                             );
                             if self.focus_search_next {
                                 resp.request_focus();
@@ -553,7 +709,7 @@ impl eframe::App for SettingsApp {
                                 && ui
                                     .add(
                                         egui::Button::new(
-                                            egui::RichText::new("×").size(14.0).color(COL_MUTED),
+                                            egui::RichText::new("×").size(14.0).color(pal.muted),
                                         )
                                         .frame(false)
                                         .min_size(egui::vec2(18.0, 18.0)),
@@ -566,24 +722,31 @@ impl eframe::App for SettingsApp {
                     });
 
                 ui.add_space(14.0);
-                ui.label(
-                    egui::RichText::new(ui_tr(lang, "SECTIONS", "الأقسام"))
-                        .size(10.5)
-                        .strong()
-                        .color(COL_MUTED),
-                );
+                let align_hdr = if lang.is_arabic() {
+                    egui::Align::Max
+                } else {
+                    egui::Align::Min
+                };
+                ui.with_layout(egui::Layout::top_down(align_hdr), |ui| {
+                    ui.label(
+                        egui::RichText::new(ui_tr(lang, "STUDIO", "الأقسام"))
+                            .size(10.5)
+                            .strong()
+                            .color(pal.muted),
+                    );
+                });
                 ui.add_space(4.0);
 
                 let searching = !self.search_query.trim().is_empty();
                 for (idx, t) in Tab::ALL.into_iter().enumerate() {
                     let selected = !searching && self.tab == t;
-                    if self.sidebar_nav_item(ui, t, idx + 1, selected).clicked() {
+                    if self.sidebar_nav_item(ui, pal, t, idx + 1, selected).clicked() {
                         self.search_query.clear();
                         self.switch_tab(t);
                     }
                 }
 
-                // Bottom footer: subtle autosave state + Open Tayf CTA
+                // Bottom footer: quick theme indicator + autosave + Gradient Open Tayf CTA
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
                     ui.add_space(2.0);
                     let open_lbl = ui_tr(
@@ -591,45 +754,32 @@ impl eframe::App for SettingsApp {
                         &format!("Open Tayf  ({})", self.cfg.hotkey_picker),
                         &format!("فتح طيف  ({})", self.cfg.hotkey_picker),
                     );
-                    let open_btn = egui::Button::new(
-                        egui::RichText::new(open_lbl)
-                            .size(13.5)
-                            .color(COL_BG)
-                            .strong(),
-                    )
-                    .fill(COL_ACCENT)
-                    .rounding(egui::Rounding::same(CONTROL_RADIUS))
-                    .min_size(egui::vec2(200.0, BTN_MIN_H));
-                    if ui
-                        .add(open_btn)
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
+                    if gradient_cta_button(ui, pal, &open_lbl, 208.0).clicked() {
                         self.cfg.save_diff(&mut self.baseline_cfg);
                         spawn_self("--picker");
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        let dot_col = if recently_saved { COL_OK } else { COL_MUTED };
+                        let dot_col = if recently_saved { pal.ok } else { pal.muted };
                         let (dot_r, _) =
                             ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
                         ui.painter().circle_filled(dot_r.center(), 3.0, dot_col);
                         let lbl = if recently_saved {
                             ui_tr(lang, "Saved", "تم الحفظ")
                         } else {
-                            ui_tr(lang, "Changes save automatically", "تحفظ التغييرات تلقائيا")
+                            ui_tr(lang, "Autosave active", "الحفظ التلقائي مفعل")
                         };
                         ui.label(egui::RichText::new(lbl).size(11.5).color(dot_col));
                     });
                 });
             });
 
-        // Main scrollable content panel with smooth non-bouncy page entry glide
+        // Main scrollable content panel (transparent fill so Hyperglass/Dark ambient canvas breathes!)
         let query = self.search_query.trim().to_string();
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
-                    .fill(COL_BG)
+                    .fill(egui::Color32::TRANSPARENT)
                     .inner_margin(egui::Margin::symmetric(28.0, 24.0)),
             )
             .show(ctx, |ui| {
@@ -642,19 +792,24 @@ impl eframe::App for SettingsApp {
                     .show(ui, |ui| {
                         ui.set_max_width(ui.available_width());
                         if !query.is_empty() {
-                            dirty |= self.ui_search_results(ui, &query, dt, &mut needs_repaint);
+                            dirty |= self.ui_search_results(ui, pal, &query, dt, &mut needs_repaint);
                         } else {
                             match self.tab {
-                                Tab::Library => dirty |= self.ui_library(ui, "", dt, &mut needs_repaint),
+                                Tab::Appearance => {
+                                    dirty |= self.ui_appearance(ui, pal, "", dt, &mut needs_repaint)
+                                }
+                                Tab::Library => {
+                                    dirty |= self.ui_library(ui, pal, "", dt, &mut needs_repaint)
+                                }
                                 Tab::Transitions => {
-                                    dirty |= self.ui_transitions(ui, "", &mut needs_repaint)
+                                    dirty |= self.ui_transitions(ui, pal, "", &mut needs_repaint)
                                 }
                                 Tab::General => {
-                                    dirty |= self.ui_general(ui, "", dt, &mut needs_repaint)
+                                    dirty |= self.ui_general(ui, pal, "", dt, &mut needs_repaint)
                                 }
                             }
                         }
-                        ui.add_space(16.0);
+                        ui.add_space(18.0);
                     });
             });
 
@@ -668,6 +823,17 @@ impl eframe::App for SettingsApp {
             ));
             self.cfg.save_diff(&mut self.baseline_cfg);
             self.last_saved_at = Some(Instant::now());
+            // Immediately apply visual & DWM theme changes on the next frame
+            let next_pal = ThemePalette::from_config(self.cfg.settings_theme, self.cfg.accent_preset);
+            if self.applied_theme_key != Some((self.cfg.settings_theme, self.cfg.accent_preset)) {
+                apply_theme_visuals(ctx, next_pal);
+                self.applied_theme_key = Some((self.cfg.settings_theme, self.cfg.accent_preset));
+                needs_repaint = true;
+            }
+            if self.dwm_synced_theme != Some(self.cfg.settings_theme) {
+                apply_settings_window_dwm_theme(self.cfg.settings_theme);
+                self.dwm_synced_theme = Some(self.cfg.settings_theme);
+            }
         }
         if needs_repaint {
             ctx.request_repaint();
@@ -686,26 +852,27 @@ impl SettingsApp {
     fn sidebar_nav_item(
         &self,
         ui: &mut egui::Ui,
+        pal: ThemePalette,
         tab: Tab,
         shortcut_num: usize,
         selected: bool,
     ) -> egui::Response {
-        let size = egui::vec2(200.0, BTN_MIN_H);
+        let size = egui::vec2(208.0, BTN_MIN_H);
         let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
         let hovered = resp.hovered();
         let focused = resp.has_focus();
 
         let bg = if selected {
-            COL_ACCENT_SOFT
+            pal.accent_soft
         } else if hovered {
-            COL_SURFACE_HOVER
+            pal.surface_hover
         } else {
             egui::Color32::TRANSPARENT
         };
         let border = if focused {
-            egui::Stroke::new(1.5_f32, COL_ACCENT)
+            egui::Stroke::new(1.5_f32, pal.accent)
         } else if selected {
-            egui::Stroke::new(1.0_f32, COL_ACCENT.linear_multiply(0.55))
+            egui::Stroke::new(1.0_f32, pal.accent.linear_multiply(0.55))
         } else {
             egui::Stroke::NONE
         };
@@ -713,19 +880,28 @@ impl SettingsApp {
         let painter = ui.painter();
         painter.rect(rect, egui::Rounding::same(CONTROL_RADIUS), bg, border);
 
-        // 3 px Fluent left accent indicator pill on active tab
+        // 3 px Fluent left/right accent pill on active tab (respects RTL)
+        let rtl = self.cfg.language.is_arabic();
         if selected {
-            let pill = egui::Rect::from_min_max(
-                egui::pos2(rect.left() + 4.0, rect.top() + 10.0),
-                egui::pos2(rect.left() + 7.0, rect.bottom() - 10.0),
-            );
-            painter.rect_filled(pill, egui::Rounding::same(2.0), COL_ACCENT);
+            let pill = if rtl {
+                egui::Rect::from_min_max(
+                    egui::pos2(rect.right() - 7.0, rect.top() + 10.0),
+                    egui::pos2(rect.right() - 4.0, rect.bottom() - 10.0),
+                )
+            } else {
+                egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + 4.0, rect.top() + 10.0),
+                    egui::pos2(rect.left() + 7.0, rect.bottom() - 10.0),
+                )
+            };
+            painter.rect_filled(pill, egui::Rounding::same(2.0), pal.accent);
         }
 
-        let fg = if selected || hovered { COL_TEXT } else { COL_MUTED };
-        let icon_color = if selected { COL_ACCENT } else { fg };
+        let fg = if selected || hovered { pal.text } else { pal.muted };
+        let icon_color = if selected { pal.accent } else { fg };
+        let icon_x = if rtl { rect.right() - 26.0 } else { rect.left() + 26.0 };
         let icon_rect = egui::Rect::from_center_size(
-            egui::pos2(rect.left() + 26.0, rect.center().y),
+            egui::pos2(icon_x, rect.center().y),
             egui::vec2(16.0, 16.0),
         );
         draw_tab_icon(painter, tab, icon_rect, icon_color);
@@ -738,41 +914,78 @@ impl SettingsApp {
                 egui::FontFamily::Proportional
             },
         );
-        painter.text(
-            egui::pos2(rect.left() + 44.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            tab.label(self.cfg.language),
-            font,
-            fg,
-        );
+        if rtl {
+            painter.text(
+                egui::pos2(rect.right() - 44.0, rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                tab.label(self.cfg.language),
+                font,
+                fg,
+            );
+        } else {
+            painter.text(
+                egui::pos2(rect.left() + 44.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                tab.label(self.cfg.language),
+                font,
+                fg,
+            );
+        }
 
-        // Quiet keyboard hint badge on right
+        // Physical Raycast-style keycap badge
+        let kc_cx = if rtl { rect.left() + 22.0 } else { rect.right() - 22.0 };
+        let kc_rect = egui::Rect::from_center_size(
+            egui::pos2(kc_cx, rect.center().y),
+            egui::vec2(26.0, 20.0),
+        );
+        painter.rect(
+            kc_rect,
+            egui::Rounding::same(5.0),
+            pal.keycap_bg,
+            egui::Stroke::new(1.0_f32, pal.keycap_border),
+        );
         painter.text(
-            egui::pos2(rect.right() - 12.0, rect.center().y),
-            egui::Align2::RIGHT_CENTER,
+            kc_rect.center(),
+            egui::Align2::CENTER_CENTER,
             format!("^{shortcut_num}"),
-            egui::FontId::proportional(10.5),
-            COL_MUTED.linear_multiply(0.65),
+            egui::FontId::proportional(10.0),
+            pal.muted,
         );
 
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     }
 
-    fn card_frame() -> egui::Frame {
-        egui::Frame::none()
-            .fill(COL_SURFACE)
-            .stroke(egui::Stroke::new(1.0_f32, COL_BORDER))
+    fn show_card(ui: &mut egui::Ui, pal: ThemePalette, add_contents: impl FnOnce(&mut egui::Ui)) {
+        let shadow = if pal.is_light {
+            egui::epaint::Shadow {
+                offset: egui::vec2(0.0, 4.0),
+                blur: 14.0,
+                spread: 0.0,
+                color: egui::Color32::from_rgba_unmultiplied(15, 25, 45, 14),
+            }
+        } else if pal.is_glass {
+            egui::epaint::Shadow {
+                offset: egui::vec2(0.0, 10.0),
+                blur: 24.0,
+                spread: 0.0,
+                color: egui::Color32::from_rgba_unmultiplied(2, 5, 16, 110),
+            }
+        } else {
+            egui::epaint::Shadow::NONE
+        };
+        let frame = egui::Frame::none()
+            .fill(pal.surface)
+            .stroke(egui::Stroke::new(1.0_f32, pal.border))
             .rounding(egui::Rounding::same(CARD_RADIUS))
-            .inner_margin(egui::Margin::same(18.0))
-    }
+            .shadow(shadow)
+            .inner_margin(egui::Margin::same(18.0));
 
-    fn show_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
-        let resp = Self::card_frame().show(ui, |ui| {
+        let resp = frame.show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 8.0;
             add_contents(ui);
         });
-        // Subtle 1 px Raycast-style top-edge specular hairline inside each obsidian glass card
+        // Crisp 1 px Raycast/Hyperglass specular top hairline along the card roof
         let r = resp.response.rect;
         let inset = CARD_RADIUS * 0.72;
         if r.width() > inset * 2.0 + 8.0 {
@@ -781,12 +994,18 @@ impl SettingsApp {
                     egui::pos2(r.left() + inset, r.top() + 1.0),
                     egui::pos2(r.right() - inset, r.top() + 1.0),
                 ],
-                egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 17)),
+                egui::Stroke::new(1.0_f32, pal.top_sheen),
             );
         }
     }
 
-    fn section_heading(ui: &mut egui::Ui, lang: AppLanguage, title: &str, subtitle: &str) {
+    fn section_heading(
+        ui: &mut egui::Ui,
+        pal: ThemePalette,
+        lang: AppLanguage,
+        title: &str,
+        subtitle: &str,
+    ) {
         let align = if lang.is_arabic() {
             egui::Align::Max
         } else {
@@ -796,15 +1015,21 @@ impl SettingsApp {
             ui.label(
                 egui::RichText::new(title)
                     .family(egui::FontFamily::Name("semibold".into()))
-                    .size(22.0)
-                    .color(COL_TEXT),
+                    .size(23.0)
+                    .color(pal.text),
             );
-            ui.label(egui::RichText::new(subtitle).size(13.0).color(COL_MUTED));
+            ui.label(egui::RichText::new(subtitle).size(13.0).color(pal.muted));
         });
         ui.add_space(6.0);
     }
 
-    fn card_header(ui: &mut egui::Ui, lang: AppLanguage, title: &str, desc: &str) {
+    fn card_header(
+        ui: &mut egui::Ui,
+        pal: ThemePalette,
+        lang: AppLanguage,
+        title: &str,
+        desc: &str,
+    ) {
         let align = if lang.is_arabic() {
             egui::Align::Max
         } else {
@@ -814,41 +1039,62 @@ impl SettingsApp {
             ui.label(
                 egui::RichText::new(title)
                     .family(egui::FontFamily::Name("semibold".into()))
-                    .size(15.0)
-                    .color(COL_TEXT),
+                    .size(15.2)
+                    .color(pal.text),
             );
             if !desc.is_empty() {
-                ui.label(egui::RichText::new(desc).size(12.8).color(COL_MUTED));
+                ui.label(egui::RichText::new(desc).size(12.8).color(pal.muted));
             }
         });
         ui.add_space(4.0);
     }
 
-    fn action_button(ui: &mut egui::Ui, label: &str, min_w: f32) -> egui::Response {
+    fn sub_label(ui: &mut egui::Ui, pal: ThemePalette, lang: AppLanguage, text: &str) {
+        let align = if lang.is_arabic() {
+            egui::Align::Max
+        } else {
+            egui::Align::Min
+        };
+        ui.with_layout(egui::Layout::top_down(align), |ui| {
+            ui.label(egui::RichText::new(text).size(12.5).color(pal.muted));
+        });
+    }
+
+    fn action_button(
+        ui: &mut egui::Ui,
+        pal: ThemePalette,
+        label: &str,
+        min_w: f32,
+    ) -> egui::Response {
         ui.add(
-            egui::Button::new(egui::RichText::new(label).size(13.5).color(COL_TEXT))
-                .fill(COL_BG)
-                .stroke(egui::Stroke::new(1.0_f32, COL_BORDER))
+            egui::Button::new(egui::RichText::new(label).size(13.5).color(pal.text))
+                .fill(pal.well)
+                .stroke(egui::Stroke::new(1.0_f32, pal.border))
                 .rounding(egui::Rounding::same(CONTROL_RADIUS))
                 .min_size(egui::vec2(min_w, BTN_MIN_H)),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand)
     }
 
-    fn choice_chip(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
-        let fill = if selected { COL_ACCENT_SOFT } else { COL_BG };
+    fn choice_chip(
+        ui: &mut egui::Ui,
+        pal: ThemePalette,
+        selected: bool,
+        label: &str,
+    ) -> egui::Response {
+        let fill = if selected { pal.accent_soft } else { pal.well };
         let stroke = if selected {
-            egui::Stroke::new(1.2_f32, COL_ACCENT)
+            egui::Stroke::new(1.3_f32, pal.accent)
         } else {
-            egui::Stroke::new(1.0_f32, COL_BORDER)
+            egui::Stroke::new(1.0_f32, pal.border)
         };
-        let color = if selected { COL_TEXT } else { COL_MUTED };
+        let color = if selected { pal.text } else { pal.muted };
         ui.add(
             egui::Button::new(egui::RichText::new(label).size(13.0).color(color))
                 .fill(fill)
                 .stroke(stroke)
                 .rounding(egui::Rounding::same(CONTROL_RADIUS))
-                .min_size(egui::vec2(86.0, BTN_MIN_H)),
+                .min_size(egui::vec2(88.0, BTN_MIN_H)),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand)
     }
@@ -864,10 +1110,11 @@ impl SettingsApp {
         )
     }
 
-    /// Clean Fluent pill toggle row (title + short description on left, smooth non-bouncy switch on right).
+    #[allow(clippy::too_many_arguments)]
     fn toggle_row(
         &mut self,
         ui: &mut egui::Ui,
+        pal: ThemePalette,
         title: &str,
         desc: &str,
         value: &mut bool,
@@ -875,7 +1122,7 @@ impl SettingsApp {
         needs_repaint: &mut bool,
     ) -> bool {
         let row_w = ui.available_width();
-        let row_h = 46.0;
+        let row_h = 48.0;
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(row_w, row_h), egui::Sense::click());
         let hovered = resp.hovered();
         let focused = resp.has_focus();
@@ -908,17 +1155,20 @@ impl SettingsApp {
             painter.rect(
                 rect,
                 egui::Rounding::same(10.0),
-                if hovered { COL_SURFACE_HOVER } else { egui::Color32::TRANSPARENT },
+                if hovered {
+                    pal.surface_hover
+                } else {
+                    egui::Color32::TRANSPARENT
+                },
                 if focused {
-                    egui::Stroke::new(1.5_f32, COL_ACCENT)
+                    egui::Stroke::new(1.5_f32, pal.accent)
                 } else {
                     egui::Stroke::NONE
                 },
             );
         }
 
-        // Text stack + Fluent pill switch (mirrored cleanly in Arabic RTL mode)
-        let sw_w = 42.0;
+        let sw_w = 44.0;
         let sw_h = 24.0;
         let rtl = self.cfg.language.is_arabic();
         let sw_center_x = if rtl {
@@ -932,26 +1182,31 @@ impl SettingsApp {
             (rect.left() + 8.0, egui::Align2::LEFT_CENTER)
         };
         painter.text(
-            egui::pos2(text_x, rect.center().y - 8.0),
+            egui::pos2(text_x, rect.center().y - 8.5),
             text_align,
             title,
             egui::FontId::proportional(14.0),
-            COL_TEXT,
+            pal.text,
         );
         painter.text(
             egui::pos2(text_x, rect.center().y + 9.5),
             text_align,
             desc,
             egui::FontId::proportional(12.2),
-            COL_MUTED,
+            pal.muted,
         );
 
         let sw_rect = egui::Rect::from_center_size(
             egui::pos2(sw_center_x, rect.center().y),
             egui::vec2(sw_w, sw_h),
         );
-        let track_col = lerp_color(COL_BG, COL_ACCENT, t);
-        let track_border = lerp_color(COL_BORDER, COL_ACCENT, t);
+        let track_off = if pal.is_light {
+            egui::Color32::from_rgb(206, 214, 228)
+        } else {
+            pal.well
+        };
+        let track_col = lerp_color(track_off, pal.accent, t);
+        let track_border = lerp_color(pal.border, pal.accent, t);
         painter.rect(
             sw_rect,
             egui::Rounding::same(sw_h * 0.5),
@@ -960,14 +1215,18 @@ impl SettingsApp {
         );
         let thumb_r = 8.0;
         let thumb_x = egui::lerp((sw_rect.left() + 12.0)..=(sw_rect.right() - 12.0), t);
-        let thumb_col = lerp_color(COL_MUTED, COL_BG, t);
+        let thumb_off = if pal.is_light {
+            egui::Color32::WHITE
+        } else {
+            pal.muted
+        };
+        let thumb_col = lerp_color(thumb_off, pal.cta_text, t);
         painter.circle_filled(egui::pos2(thumb_x, sw_rect.center().y), thumb_r, thumb_col);
 
         resp.on_hover_cursor(egui::CursorIcon::PointingHand);
         changed
     }
 
-    /// Hover-only animation phase `0.0..1.0` (strictly 0.0 and 0 repaints when not hovered).
     fn hover_phase(&mut self, id_key: u64, hovered: bool, needs_repaint: &mut bool) -> f32 {
         if !hovered || self.cfg.reduce_motion {
             self.tile_hover_started.remove(&id_key);
@@ -981,44 +1240,259 @@ impl SettingsApp {
         (start.elapsed().as_secs_f32() % 1.4) / 1.4
     }
 
+    /// Interactive mini-window visual selector card for `Dark`, `OLED Dark`, `Light`, and `Hyperglass`.
+    fn theme_card_tile(
+        &self,
+        ui: &mut egui::Ui,
+        pal: ThemePalette,
+        theme: SettingsTheme,
+        selected: bool,
+        tile_w: f32,
+    ) -> bool {
+        let size = egui::vec2(tile_w, 114.0);
+        let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+        let hovered = resp.hovered();
+        let focused = resp.has_focus();
+
+        let bg = if selected {
+            pal.accent_soft
+        } else if hovered {
+            pal.surface_hover
+        } else {
+            pal.well
+        };
+        let border = if selected || focused {
+            egui::Stroke::new(1.6_f32, pal.accent)
+        } else if hovered {
+            egui::Stroke::new(1.0_f32, pal.accent.linear_multiply(0.65))
+        } else {
+            egui::Stroke::new(1.0_f32, pal.border)
+        };
+        let painter = ui.painter();
+        painter.rect(rect, egui::Rounding::same(13.0), bg, border);
+
+        // Mini-window preview inside the tile showing actual theme surface hierarchy
+        let preview = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 8.0, rect.top() + 8.0),
+            egui::pos2(rect.right() - 8.0, rect.bottom() - 32.0),
+        );
+        let tp = ThemePalette::from_config(theme, self.cfg.accent_preset);
+        painter.rect(
+            preview,
+            egui::Rounding::same(8.0),
+            tp.bg,
+            egui::Stroke::new(1.0_f32, tp.border),
+        );
+        let clip = painter.with_clip_rect(preview);
+        if theme == SettingsTheme::Hyperglass {
+            clip.circle_filled(
+                egui::pos2(preview.left() + preview.width() * 0.25, preview.top() + 10.0),
+                32.0,
+                tp.accent.linear_multiply(0.32),
+            );
+            clip.circle_filled(
+                egui::pos2(preview.right() - preview.width() * 0.18, preview.bottom() - 8.0),
+                30.0,
+                tp.accent_alt.linear_multiply(0.30),
+            );
+        }
+        // Mini sidebar
+        let mini_sb = egui::Rect::from_min_max(
+            preview.min,
+            egui::pos2(preview.left() + preview.width() * 0.28, preview.bottom()),
+        );
+        clip.rect_filled(mini_sb, egui::Rounding::ZERO, tp.sidebar);
+        clip.line_segment(
+            [
+                egui::pos2(mini_sb.right(), preview.top()),
+                egui::pos2(mini_sb.right(), preview.bottom()),
+            ],
+            egui::Stroke::new(1.0_f32, tp.border_subtle),
+        );
+        // Active sidebar pill
+        let sb_pill = egui::Rect::from_min_size(
+            egui::pos2(mini_sb.left() + 5.0, preview.top() + 14.0),
+            egui::vec2((mini_sb.width() - 10.0).max(8.0), 8.0),
+        );
+        clip.rect_filled(sb_pill, egui::Rounding::same(3.0), tp.accent_soft);
+        clip.rect_filled(
+            egui::Rect::from_min_size(sb_pill.min, egui::vec2(2.5, 8.0)),
+            egui::Rounding::same(1.0),
+            tp.accent,
+        );
+        // Two mini settings cards on right
+        let c_left = mini_sb.right() + 7.0;
+        let c_w = (preview.right() - c_left - 7.0).max(16.0);
+        let card1 = egui::Rect::from_min_size(
+            egui::pos2(c_left, preview.top() + 10.0),
+            egui::vec2(c_w, 24.0),
+        );
+        let card2 = egui::Rect::from_min_size(
+            egui::pos2(c_left, preview.top() + 40.0),
+            egui::vec2(c_w, 24.0),
+        );
+        for cr in [card1, card2] {
+            clip.rect(
+                cr,
+                egui::Rounding::same(5.0),
+                tp.surface,
+                egui::Stroke::new(1.0_f32, tp.border),
+            );
+            clip.line_segment(
+                [
+                    egui::pos2(cr.left() + 6.0, cr.center().y - 3.0),
+                    egui::pos2(cr.left() + cr.width() * 0.48, cr.center().y - 3.0),
+                ],
+                egui::Stroke::new(2.0_f32, tp.text.linear_multiply(0.8)),
+            );
+            clip.line_segment(
+                [
+                    egui::pos2(cr.left() + 6.0, cr.center().y + 4.0),
+                    egui::pos2(cr.left() + cr.width() * 0.34, cr.center().y + 4.0),
+                ],
+                egui::Stroke::new(1.5_f32, tp.muted.linear_multiply(0.65)),
+            );
+        }
+        // Accent toggle pill in card1
+        let mini_sw = egui::Rect::from_center_size(
+            egui::pos2(card1.right() - 12.0, card1.center().y),
+            egui::vec2(14.0, 8.0),
+        );
+        clip.rect_filled(mini_sw, egui::Rounding::same(4.0), tp.accent);
+        clip.circle_filled(
+            egui::pos2(mini_sw.right() - 4.0, mini_sw.center().y),
+            2.5,
+            tp.cta_text,
+        );
+
+        // Theme name below preview
+        painter.text(
+            egui::pos2(rect.center().x, rect.bottom() - 16.0),
+            egui::Align2::CENTER_CENTER,
+            shape_ar_for_egui(settings_theme_label(self.cfg.language, theme)),
+            egui::FontId::new(
+                13.0,
+                if selected {
+                    egui::FontFamily::Name("semibold".into())
+                } else {
+                    egui::FontFamily::Proportional
+                },
+            ),
+            if selected || hovered { pal.text } else { pal.muted },
+        );
+
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    }
+
+    fn accent_swatch_chip(
+        &self,
+        ui: &mut egui::Ui,
+        pal: ThemePalette,
+        preset: AccentPreset,
+        selected: bool,
+    ) -> bool {
+        let label = shape_ar_for_egui(accent_preset_label(self.cfg.language, preset));
+        let ([r1, g1, b1], [r2, g2, b2]) = if pal.is_light {
+            preset.rgb_pair_light()
+        } else {
+            preset.rgb_pair()
+        };
+        let c1 = egui::Color32::from_rgb(r1, g1, b1);
+        let c2 = egui::Color32::from_rgb(r2, g2, b2);
+
+        let size = egui::vec2(124.0, BTN_MIN_H);
+        let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+        let hovered = resp.hovered();
+
+        let bg = if selected {
+            pal.accent_soft
+        } else if hovered {
+            pal.surface_hover
+        } else {
+            pal.well
+        };
+        let stroke = if selected {
+            egui::Stroke::new(1.5_f32, c1)
+        } else if hovered {
+            egui::Stroke::new(1.0_f32, c1.linear_multiply(0.65))
+        } else {
+            egui::Stroke::new(1.0_f32, pal.border)
+        };
+        let painter = ui.painter();
+        painter.rect(rect, egui::Rounding::same(CONTROL_RADIUS), bg, stroke);
+
+        // Dual-tone gradient swatch orb
+        let rtl = self.cfg.language.is_arabic();
+        let orb_c = egui::pos2(
+            if rtl { rect.right() - 18.0 } else { rect.left() + 18.0 },
+            rect.center().y,
+        );
+        painter.circle_filled(orb_c, 8.0, c1);
+        painter.circle_filled(egui::pos2(orb_c.x + 2.5, orb_c.y + 2.0), 4.5, c2);
+        if selected {
+            painter.circle_stroke(orb_c, 10.5, egui::Stroke::new(1.3_f32, c1));
+        }
+
+        if rtl {
+            painter.text(
+                egui::pos2(rect.right() - 34.0, rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                label,
+                egui::FontId::proportional(12.5),
+                if selected || hovered { pal.text } else { pal.muted },
+            );
+        } else {
+            painter.text(
+                egui::pos2(rect.left() + 34.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                label,
+                egui::FontId::proportional(12.5),
+                if selected || hovered { pal.text } else { pal.muted },
+            );
+        }
+
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    }
+
     fn transition_tile(
         &mut self,
         ui: &mut egui::Ui,
+        pal: ThemePalette,
         kind: TransitionKind,
         selected: bool,
         tile_w: f32,
         needs_repaint: &mut bool,
     ) -> bool {
-        let size = egui::vec2(tile_w, 92.0);
+        let size = egui::vec2(tile_w, 94.0);
         let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
         let hovered = resp.hovered();
         let focused = resp.has_focus();
-        let phase = self.hover_phase(hash_key(&format!("tr_{}", kind.name())), hovered, needs_repaint);
+        let phase =
+            self.hover_phase(hash_key(&format!("tr_{}", kind.name())), hovered, needs_repaint);
 
         let bg = if selected {
-            COL_ACCENT_SOFT
+            pal.accent_soft
         } else if hovered {
-            COL_SURFACE_HOVER
+            pal.surface_hover
         } else {
-            COL_BG
+            pal.well
         };
         let border = if selected || focused {
-            egui::Stroke::new(1.5_f32, COL_ACCENT)
+            egui::Stroke::new(1.5_f32, pal.accent)
         } else if hovered {
-            egui::Stroke::new(1.0_f32, COL_ACCENT.linear_multiply(0.65))
+            egui::Stroke::new(1.0_f32, pal.accent.linear_multiply(0.65))
         } else {
-            egui::Stroke::new(1.0_f32, COL_BORDER)
+            egui::Stroke::new(1.0_f32, pal.border)
         };
 
         let painter = ui.painter();
         painter.rect(rect, egui::Rounding::same(12.0), bg, border);
 
-        // Mini preview canvas (animates smoothly ONLY on hover)
         let canvas = egui::Rect::from_min_max(
             egui::pos2(rect.left() + 8.0, rect.top() + 8.0),
             egui::pos2(rect.right() - 8.0, rect.bottom() - 28.0),
         );
-        draw_transition_preview(painter, canvas, kind, phase, selected);
+        draw_transition_preview(painter, canvas, pal, kind, phase, selected);
 
         painter.text(
             egui::pos2(rect.center().x, rect.bottom() - 14.0),
@@ -1032,7 +1506,7 @@ impl SettingsApp {
                     egui::FontFamily::Proportional
                 },
             ),
-            if selected || hovered { COL_TEXT } else { COL_MUTED },
+            if selected || hovered { pal.text } else { pal.muted },
         );
 
         resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
@@ -1041,6 +1515,7 @@ impl SettingsApp {
     fn style_tile(
         &mut self,
         ui: &mut egui::Ui,
+        pal: ThemePalette,
         style: PickerStyle,
         selected: bool,
         tile_w: f32,
@@ -1050,21 +1525,22 @@ impl SettingsApp {
         let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
         let hovered = resp.hovered();
         let focused = resp.has_focus();
-        let phase = self.hover_phase(hash_key(&format!("st_{}", style.name())), hovered, needs_repaint);
+        let phase =
+            self.hover_phase(hash_key(&format!("st_{}", style.name())), hovered, needs_repaint);
 
         let bg = if selected {
-            COL_ACCENT_SOFT
+            pal.accent_soft
         } else if hovered {
-            COL_SURFACE_HOVER
+            pal.surface_hover
         } else {
-            COL_BG
+            pal.well
         };
         let border = if selected || focused {
-            egui::Stroke::new(1.5_f32, COL_ACCENT)
+            egui::Stroke::new(1.5_f32, pal.accent)
         } else if hovered {
-            egui::Stroke::new(1.0_f32, COL_ACCENT.linear_multiply(0.65))
+            egui::Stroke::new(1.0_f32, pal.accent.linear_multiply(0.65))
         } else {
-            egui::Stroke::new(1.0_f32, COL_BORDER)
+            egui::Stroke::new(1.0_f32, pal.border)
         };
 
         let painter = ui.painter();
@@ -1077,6 +1553,7 @@ impl SettingsApp {
         draw_style_preview(
             painter,
             canvas,
+            pal,
             style,
             self.cfg.card_edges,
             phase,
@@ -1095,88 +1572,87 @@ impl SettingsApp {
                     egui::FontFamily::Proportional
                 },
             ),
-            if selected || hovered { COL_TEXT } else { COL_MUTED },
+            if selected || hovered { pal.text } else { pal.muted },
         );
 
         resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
     }
 
-    fn draw_live_look_card(&self, ui: &mut egui::Ui) {
+    fn draw_live_look_card(&self, ui: &mut egui::Ui, pal: ThemePalette) {
         let lang = self.cfg.language;
-        Self::show_card(ui, |ui| {
+        Self::show_card(ui, pal, |ui| {
             Self::card_header(
                 ui,
+                pal,
                 lang,
-                &ui_tr(lang, "Current look", "المظهر الحالي"),
+                &ui_tr(lang, "Live preview", "المعاينة المباشرة"),
                 &ui_tr_wrap(
                     lang,
-                    "Live preview of your picker layout, card edges, and backdrop.",
-                    "معاينة مباشرة لتخطيط العجلة وحواف البطاقات والخلفية.",
+                    "Instant preview of your picker layout, card edges, theme, and backdrop.",
+                    "معاينة فورية لتخطيط العجلة وحواف البطاقات والثيم والخلفية.",
                     68,
                 ),
             );
             let avail_w = ui.available_width();
             let (rect, _) =
-                ui.allocate_exact_size(egui::vec2(avail_w, 122.0), egui::Sense::hover());
+                ui.allocate_exact_size(egui::vec2(avail_w, 128.0), egui::Sense::hover());
             let painter = ui.painter();
 
-            // Backdrop tier preview
             let bg_fill = match self.cfg.backdrop_mode {
-                BackdropMode::Transparent => egui::Color32::from_rgb(18, 22, 30),
-                BackdropMode::Blurred => egui::Color32::from_rgb(22, 27, 42),
-                BackdropMode::Wallpaper => egui::Color32::from_rgb(26, 36, 54),
+                BackdropMode::Transparent => egui::Color32::from_rgb(16, 20, 29),
+                BackdropMode::Blurred => egui::Color32::from_rgb(20, 26, 42),
+                BackdropMode::Wallpaper => egui::Color32::from_rgb(24, 35, 56),
             };
             painter.rect(
                 rect,
                 egui::Rounding::same(12.0),
                 bg_fill,
-                egui::Stroke::new(1.0_f32, COL_BORDER),
+                egui::Stroke::new(1.0_f32, pal.border),
             );
+            let clip = painter.with_clip_rect(rect);
 
-            // Subtle simulated desktop window in Transparent mode
             if self.cfg.backdrop_mode == BackdropMode::Transparent {
                 let win = egui::Rect::from_min_max(
-                    egui::pos2(rect.left() + 14.0, rect.top() + 12.0),
-                    egui::pos2(rect.left() + rect.width() * 0.44, rect.bottom() - 18.0),
+                    egui::pos2(rect.left() + 14.0, rect.top() + 14.0),
+                    egui::pos2(rect.left() + rect.width() * 0.44, rect.bottom() - 20.0),
                 );
-                painter.rect(
+                clip.rect(
                     win,
-                    egui::Rounding::same(6.0),
-                    egui::Color32::from_rgb(25, 29, 38),
-                    egui::Stroke::new(1.0_f32, COL_BORDER),
+                    egui::Rounding::same(7.0),
+                    egui::Color32::from_rgb(26, 31, 42),
+                    egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(48, 56, 72)),
                 );
-            } else if self.cfg.backdrop_mode == BackdropMode::Blurred {
-                painter.circle_filled(
+            } else {
+                clip.circle_filled(
                     egui::pos2(rect.left() + rect.width() * 0.25, rect.center().y),
-                    42.0,
-                    COL_ACCENT.linear_multiply(0.14),
+                    48.0,
+                    pal.accent.linear_multiply(0.18),
                 );
-                painter.circle_filled(
+                clip.circle_filled(
                     egui::pos2(rect.right() - rect.width() * 0.22, rect.center().y),
-                    38.0,
-                    egui::Color32::from_rgb(160, 120, 220).linear_multiply(0.12),
+                    44.0,
+                    pal.accent_alt.linear_multiply(0.16),
                 );
             }
 
-            // Simulated taskbar strip (always clear and visible)
+            // Taskbar strip (always visible and clean)
             let tb = egui::Rect::from_min_max(
                 egui::pos2(rect.left() + 1.0, rect.bottom() - 10.0),
                 egui::pos2(rect.right() - 1.0, rect.bottom() - 1.0),
             );
-            painter.rect_filled(tb, egui::Rounding::same(2.0), COL_BG.linear_multiply(0.85));
+            clip.rect_filled(tb, egui::Rounding::same(2.0), egui::Color32::from_rgba_unmultiplied(8, 10, 15, 220));
 
-            // Mini cards matching current picker style + card edges
-            let stage = rect.shrink2(egui::vec2(36.0, 18.0));
+            let stage = rect.shrink2(egui::vec2(38.0, 18.0));
             draw_style_preview(
                 painter,
                 stage,
+                pal,
                 self.cfg.picker_style,
                 self.cfg.card_edges,
                 0.0,
                 self.cfg.dynamic_accent,
             );
 
-            // Quiet summary pills in top-right of preview
             let summary = shape_ar_for_egui(&format!(
                 "{} · {} · {}",
                 style_label(lang, self.cfg.picker_style),
@@ -1188,7 +1664,7 @@ impl SettingsApp {
                 egui::Align2::RIGHT_CENTER,
                 summary,
                 egui::FontId::proportional(11.5),
-                COL_MUTED,
+                egui::Color32::from_rgb(176, 186, 206),
             );
         });
     }
@@ -1196,6 +1672,7 @@ impl SettingsApp {
     fn ui_search_results(
         &mut self,
         ui: &mut egui::Ui,
+        pal: ThemePalette,
         query: &str,
         dt: f32,
         needs_repaint: &mut bool,
@@ -1203,6 +1680,7 @@ impl SettingsApp {
         let lang = self.cfg.language;
         Self::section_heading(
             ui,
+            pal,
             lang,
             &ui_tr(lang, "Search results", "نتائج البحث"),
             &ui_tr(
@@ -1215,43 +1693,54 @@ impl SettingsApp {
         let mut any = false;
 
         let before = ui.cursor().top();
-        dirty |= self.ui_library(ui, query, dt, needs_repaint);
+        dirty |= self.ui_appearance(ui, pal, query, dt, needs_repaint);
         if ui.cursor().top() > before + 2.0 {
             any = true;
         }
         let before = ui.cursor().top();
-        dirty |= self.ui_transitions(ui, query, needs_repaint);
+        dirty |= self.ui_library(ui, pal, query, dt, needs_repaint);
         if ui.cursor().top() > before + 2.0 {
             any = true;
         }
         let before = ui.cursor().top();
-        dirty |= self.ui_general(ui, query, dt, needs_repaint);
+        dirty |= self.ui_transitions(ui, pal, query, needs_repaint);
+        if ui.cursor().top() > before + 2.0 {
+            any = true;
+        }
+        let before = ui.cursor().top();
+        dirty |= self.ui_general(ui, pal, query, dt, needs_repaint);
         if ui.cursor().top() > before + 2.0 {
             any = true;
         }
 
         if !any {
-            Self::show_card(ui, |ui| {
+            Self::show_card(ui, pal, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(10.0);
                     ui.label(
-                        egui::RichText::new(ui_tr(lang, "No matching settings", "لا توجد إعدادات مطابقة"))
-                            .size(15.0)
-                            .strong()
-                            .color(COL_TEXT),
+                        egui::RichText::new(ui_tr(
+                            lang,
+                            "No matching settings",
+                            "لا توجد إعدادات مطابقة",
+                        ))
+                        .size(15.0)
+                        .strong()
+                        .color(pal.text),
                     );
                     ui.label(
                         egui::RichText::new(ui_tr_wrap(
                             lang,
-                            "Try searching for \"folder\", \"ripple\", \"backdrop\", \"peek\", or \"accent\".",
-                            "جرب البحث عن \"مجلد\" أو \"انتقال\" أو \"خلفية\" أو \"لغة\" أو \"اختصار\".",
+                            "Try searching for \"theme\", \"hyperglass\", \"oled\", \"wallpaper engine\", \"monitor\", or \"ripple\".",
+                            "جرب البحث عن \"ثيم\" أو \"هايبر جلاس\" أو \"أوليد\" أو \"شاشات\" أو \"مجلد\" أو \"انتقال\".",
                             64,
                         ))
                         .size(12.5)
-                        .color(COL_MUTED),
+                        .color(pal.muted),
                     );
                     ui.add_space(8.0);
-                    if Self::action_button(ui, &ui_tr(lang, "Clear search", "مسح البحث"), 130.0).clicked() {
+                    if Self::action_button(ui, pal, &ui_tr(lang, "Clear search", "مسح البحث"), 130.0)
+                        .clicked()
+                    {
                         self.search_query.clear();
                     }
                     ui.add_space(6.0);
@@ -1261,9 +1750,10 @@ impl SettingsApp {
         dirty
     }
 
-    fn ui_library(
+    fn ui_appearance(
         &mut self,
         ui: &mut egui::Ui,
+        pal: ThemePalette,
         query: &str,
         dt: f32,
         needs_repaint: &mut bool,
@@ -1273,21 +1763,247 @@ impl SettingsApp {
         if query.is_empty() {
             Self::section_heading(
                 ui,
+                pal,
+                lang,
+                &ui_tr(lang, "Appearance", "المظهر"),
+                &ui_tr_wrap(
+                    lang,
+                    "Craft your theme, spectral accent, picker layout, and backdrop.",
+                    "خصص سمة التطبيق واللون الطيفي وتخطيط العجلة والخلفية.",
+                    68,
+                ),
+            );
+            self.draw_live_look_card(ui, pal);
+        }
+
+        if settings_card_matches(
+            query,
+            "theme dark oled light hyperglass glass appearance studio color سمة ثيم داكن فاتح أوليد هايبر جلاس مظهر",
+        ) {
+            Self::show_card(ui, pal, |ui| {
+                Self::card_header(
+                    ui,
+                    pal,
+                    lang,
+                    &ui_tr(lang, "Theme", "السمة"),
+                    &ui_tr_wrap(
+                        lang,
+                        "Switch instantly between Obsidian Dark, pitch-black OLED, crisp Light, and translucent Hyperglass.",
+                        "بدل فورا بين الداكن، أوليد الأسود النقي، الفاتح الهادئ، وهايبر جلاس الزجاجي الشفاف.",
+                        66,
+                    ),
+                );
+                let cols = 4usize;
+                let gap = 10.0;
+                let tile_w = ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32)
+                    .max(120.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for &theme in SettingsTheme::ALL {
+                        if self.theme_card_tile(
+                            ui,
+                            pal,
+                            theme,
+                            self.cfg.settings_theme == theme,
+                            tile_w,
+                        ) {
+                            self.cfg.settings_theme = theme;
+                            dirty = true;
+                        }
+                    }
+                });
+
+                ui.add_space(6.0);
+                Self::sub_label(ui, pal, lang, &ui_tr(lang, "Spectral accent", "اللون الطيفي"));
+                ui.horizontal_wrapped(|ui| {
+                    for &preset in AccentPreset::ALL {
+                        if self.accent_swatch_chip(
+                            ui,
+                            pal,
+                            preset,
+                            self.cfg.accent_preset == preset,
+                        ) {
+                            self.cfg.accent_preset = preset;
+                            dirty = true;
+                        }
+                    }
+                });
+            });
+        }
+
+        if settings_card_matches(
+            query,
+            "picker layout style coverflow cards orbit accordion film roll radial fan تخطيط عجلة ستايل",
+        ) {
+            Self::show_card(ui, pal, |ui| {
+                Self::card_header(
+                    ui,
+                    pal,
+                    lang,
+                    &ui_tr(lang, "Picker layout", "تخطيط العجلة"),
+                    &ui_tr_wrap(
+                        lang,
+                        "Hover any style tile to preview its motion. Press S in Tayf to cycle.",
+                        "مرر فوق أي تخطيط لمعاينة حركته. اضغط S داخل طيف للتبديل.",
+                        66,
+                    ),
+                );
+                let cols = 3usize;
+                let gap = 12.0;
+                let tile_w = ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32)
+                    .max(140.0);
+                for row in PickerStyle::ALL.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for &st in row {
+                            if self.style_tile(
+                                ui,
+                                pal,
+                                st,
+                                self.cfg.picker_style == st,
+                                tile_w,
+                                needs_repaint,
+                            ) {
+                                self.cfg.picker_style = st;
+                                dirty = true;
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
+        if settings_card_matches(
+            query,
+            "card edges clean framed backdrop transparent blurred wallpaper dynamic accent tilt polish خلفية بطاقات حواف شفاف",
+        ) {
+            Self::show_card(ui, pal, |ui| {
+                Self::card_header(
+                    ui,
+                    pal,
+                    lang,
+                    &ui_tr(lang, "Backdrop & cards", "الخلفية والبطاقات"),
+                    &ui_tr_wrap(
+                        lang,
+                        "Press B in Tayf to cycle Transparent, Blurred, or Wallpaper.",
+                        "اضغط B داخل طيف للتبديل بين شفاف ومضبب وخلفية كاملة.",
+                        66,
+                    ),
+                );
+                Self::sub_label(ui, pal, lang, &ui_tr(lang, "Card edges", "حواف البطاقات"));
+                ui.horizontal(|ui| {
+                    for &edge in CardEdges::ALL {
+                        let lbl = shape_ar_for_egui(card_edges_label(lang, edge));
+                        if Self::choice_chip(ui, pal, self.cfg.card_edges == edge, &lbl).clicked() {
+                            self.cfg.card_edges = edge;
+                            dirty = true;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                Self::sub_label(ui, pal, lang, &ui_tr(lang, "Backdrop", "الخلفية"));
+                ui.horizontal(|ui| {
+                    for &bm in BackdropMode::ALL {
+                        let lbl = shape_ar_for_egui(backdrop_label(lang, bm));
+                        if Self::choice_chip(ui, pal, self.cfg.backdrop_mode == bm, &lbl).clicked()
+                        {
+                            self.cfg.backdrop_mode = bm;
+                            self.cfg.background_blur = bm == BackdropMode::Blurred;
+                            dirty = true;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                let mut dyn_acc = self.cfg.dynamic_accent;
+                if self.toggle_row(
+                    ui,
+                    pal,
+                    &ui_tr(lang, "Dynamic card accent", "لون إطار ديناميكي"),
+                    &ui_tr(
+                        lang,
+                        "Match the selected border and highlights to the active wallpaper color.",
+                        "مطابقة لون الإطار والتحديد مع لون الخلفية المختارة.",
+                    ),
+                    &mut dyn_acc,
+                    dt,
+                    needs_repaint,
+                ) {
+                    self.cfg.dynamic_accent = dyn_acc;
+                    dirty = true;
+                }
+                let mut card_polish = self.cfg.subtle_card_polish;
+                if self.toggle_row(
+                    ui,
+                    pal,
+                    &ui_tr(lang, "Subtle card depth & sheen", "ميلان ولمعة خفيفة للبطاقة"),
+                    &ui_tr(
+                        lang,
+                        "Gentle mouse-follow tilt and soft light on the selected card.",
+                        "ميلان ناعم يتبع الماوس مع إضاءة خفيفة على البطاقة المحددة.",
+                    ),
+                    &mut card_polish,
+                    dt,
+                    needs_repaint,
+                ) {
+                    self.cfg.subtle_card_polish = card_polish;
+                    dirty = true;
+                }
+                let mut hints_on = self.cfg.show_picker_hints;
+                if self.toggle_row(
+                    ui,
+                    pal,
+                    &ui_tr(lang, "Show bottom shortcut hints", "إظهار شريط الاختصارات السفلي"),
+                    &ui_tr(
+                        lang,
+                        "Display compact keycaps along the bottom (toggle anytime with ?).",
+                        "عرض اختصارات الأزرار بالأسفل (يمكن إخفاؤها بزر ?).",
+                    ),
+                    &mut hints_on,
+                    dt,
+                    needs_repaint,
+                ) {
+                    self.cfg.show_picker_hints = hints_on;
+                    dirty = true;
+                }
+            });
+        }
+
+        dirty
+    }
+
+    fn ui_library(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: ThemePalette,
+        query: &str,
+        dt: f32,
+        needs_repaint: &mut bool,
+    ) -> bool {
+        let mut dirty = false;
+        let lang = self.cfg.language;
+        if query.is_empty() {
+            Self::section_heading(
+                ui,
+                pal,
                 lang,
                 &ui_tr(lang, "Library", "المكتبة"),
                 &ui_tr_wrap(
                     lang,
-                    "Manage your local folders, Wallhaven, and Wallpaper Engine.",
-                    "أدر مجلداتك المحلية و Wallhaven و Wallpaper Engine.",
+                    "Manage your local folders, Wallhaven, and multi-monitor Wallpaper Engine.",
+                    "أدر مجلداتك المحلية و Wallhaven وتزامن شاشات Wallpaper Engine.",
                     68,
                 ),
             );
         }
 
-        if settings_card_matches(query, "local folder wallpaper directory browse open pictures مجلد محلي خلفيات") {
-            Self::show_card(ui, |ui| {
+        if settings_card_matches(
+            query,
+            "local folder wallpaper directory browse open pictures مجلد محلي خلفيات",
+        ) {
+            Self::show_card(ui, pal, |ui| {
                 Self::card_header(
                     ui,
+                    pal,
                     lang,
                     &ui_tr(lang, "Local folder", "المجلد المحلي"),
                     &ui_tr_wrap(
@@ -1309,7 +2025,9 @@ impl SettingsApp {
                     {
                         dirty = true;
                     }
-                    if Self::action_button(ui, &ui_tr(lang, "Browse", "استعراض"), 90.0).clicked() {
+                    if Self::action_button(ui, pal, &ui_tr(lang, "Browse", "استعراض"), 90.0)
+                        .clicked()
+                    {
                         if let Some(p) = rfd::FileDialog::new().pick_folder() {
                             let s = p.to_string_lossy().into_owned();
                             self.cfg.wallpaper_folder = s.clone();
@@ -1317,17 +2035,21 @@ impl SettingsApp {
                             dirty = true;
                         }
                     }
-                    if Self::action_button(ui, &ui_tr(lang, "Open", "فتح"), 76.0).clicked() {
+                    if Self::action_button(ui, pal, &ui_tr(lang, "Open", "فتح"), 76.0).clicked() {
                         open_in_explorer(&self.cfg.wallpaper_folder);
                     }
                 });
             });
         }
 
-        if settings_card_matches(query, "saved folders quick switch tab collections directories مجلدات محفوظة") {
-            Self::show_card(ui, |ui| {
+        if settings_card_matches(
+            query,
+            "saved folders quick switch tab collections directories مجلدات محفوظة",
+        ) {
+            Self::show_card(ui, pal, |ui| {
                 Self::card_header(
                     ui,
+                    pal,
                     lang,
                     &ui_tr(lang, "Saved folders (Tab)", "المجلدات المحفوظة (Tab)"),
                     &ui_tr_wrap(
@@ -1348,14 +2070,25 @@ impl SettingsApp {
                             .map(|s| s.to_string_lossy().into_owned())
                             .unwrap_or_else(|| folder.clone());
                         let chip_lbl = shape_ar_for_egui(&format!("{badge} · {short}"));
-                        if Self::choice_chip(ui, is_active, &chip_lbl).clicked() && !is_active {
+                        if Self::choice_chip(ui, pal, is_active, &chip_lbl).clicked() && !is_active
+                        {
                             switch_to = Some(folder.clone());
                         }
-                        ui.label(egui::RichText::new(shape_ar_for_egui(folder)).size(11.5).color(COL_MUTED));
+                        ui.label(
+                            egui::RichText::new(shape_ar_for_egui(folder))
+                                .size(11.5)
+                                .color(pal.muted),
+                        );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if self.cfg.saved_folders.len() > 1
                                 && !is_active
-                                && Self::action_button(ui, &ui_tr(lang, "Remove", "إزالة"), 74.0).clicked()
+                                && Self::action_button(
+                                    ui,
+                                    pal,
+                                    &ui_tr(lang, "Remove", "إزالة"),
+                                    74.0,
+                                )
+                                .clicked()
                             {
                                 remove_path = Some(folder.clone());
                             }
@@ -1371,7 +2104,13 @@ impl SettingsApp {
                     dirty = true;
                 }
                 if self.cfg.saved_folders.len() < 9
-                    && Self::action_button(ui, &ui_tr(lang, "Add folder...", "إضافة مجلد..."), 116.0).clicked()
+                    && Self::action_button(
+                        ui,
+                        pal,
+                        &ui_tr(lang, "Add folder...", "إضافة مجلد..."),
+                        116.0,
+                    )
+                    .clicked()
                 {
                     if let Some(p) = rfd::FileDialog::new().pick_folder() {
                         let s = p.to_string_lossy().into_owned();
@@ -1382,10 +2121,244 @@ impl SettingsApp {
             });
         }
 
-        if settings_card_matches(query, "wallhaven download folder save online images تحميلات تنزيل") {
-            Self::show_card(ui, |ui| {
+        if settings_card_matches(
+            query,
+            "wallpaper engine steam workshop live animated quit stop pause play monitor displays sync multi screen شاشات متحركة تزامن",
+        ) {
+            Self::show_card(ui, pal, |ui| {
                 Self::card_header(
                     ui,
+                    pal,
+                    lang,
+                    "Wallpaper Engine",
+                    &ui_tr_wrap(
+                        lang,
+                        "Browse Steam Workshop wallpapers in the WE tab. Updates every targeted monitor together and exits to 0 MB on static images.",
+                        "تصفح خلفيات Steam Workshop في تبويب WE. يبدل كل الشاشات المستهدفة معا ويغلق تماما (0 MB) عند العودة لصورة ثابتة.",
+                        66,
+                    ),
+                );
+                if self.we_detected_key != self.cfg.we_exe_path {
+                    self.we_detected_key = self.cfg.we_exe_path.clone();
+                    self.we_detected_exe =
+                        crate::wallpaper_engine::find_wallpaper_engine_exe(&self.we_detected_key);
+                }
+                let (status_txt, status_col) = match &self.we_detected_exe {
+                    Some(p) => (
+                        ui_tr(
+                            lang,
+                            &format!("Detected · {}", p.to_string_lossy()),
+                            &format!("تم العثور عليه · {}", p.to_string_lossy()),
+                        ),
+                        pal.ok,
+                    ),
+                    None => (
+                        ui_tr_wrap(
+                            lang,
+                            "Not auto-detected — browse for wallpaper64.exe below if installed elsewhere.",
+                            "لم يتم اكتشافه تلقائيا — حدد مسار wallpaper64.exe أدناه إذا كان مثبتا بمكان آخر.",
+                            66,
+                        ),
+                        pal.muted,
+                    ),
+                };
+                ui.label(egui::RichText::new(status_txt).size(12.2).color(status_col));
+
+                let field_w = (ui.available_width() - 122.0).max(220.0);
+                ui.horizontal(|ui| {
+                    if Self::text_field(
+                        ui,
+                        &mut self.cfg.we_exe_path,
+                        &ui_tr(
+                            lang,
+                            "Auto-detect wallpaper64.exe (leave empty)",
+                            "اكتشاف تلقائي لـ wallpaper64.exe (اتركه فارغا)",
+                        ),
+                        field_w,
+                    )
+                    .changed()
+                    {
+                        dirty = true;
+                    }
+                    if Self::action_button(ui, pal, &ui_tr(lang, "Browse", "استعراض"), 100.0)
+                        .clicked()
+                    {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .set_title("Locate wallpaper64.exe")
+                            .add_filter("Executable", &["exe"])
+                            .pick_file()
+                        {
+                            self.cfg.we_exe_path = p.to_string_lossy().into_owned();
+                            dirty = true;
+                        }
+                    }
+                });
+
+                // Multi-Monitor Wallpaper Engine Sync Setting
+                ui.add_space(6.0);
+                let mon_n = self.monitors.len().max(1);
+                Self::sub_label(
+                    ui,
+                    pal,
+                    lang,
+                    &ui_tr(
+                        lang,
+                        &format!("Display sync ({mon_n} connected)"),
+                        &format!("تزامن الشاشات ({mon_n} متصلة)"),
+                    ),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    for &mode in WeMonitorMode::ALL {
+                        let lbl = shape_ar_for_egui(we_monitor_mode_label(lang, mode));
+                        if Self::choice_chip(ui, pal, self.cfg.we_monitor_mode == mode, &lbl)
+                            .clicked()
+                        {
+                            self.cfg.we_monitor_mode = mode;
+                            dirty = true;
+                        }
+                    }
+                });
+                let we_sync_hint = match self.cfg.we_monitor_mode {
+                    WeMonitorMode::All => ui_tr_wrap(
+                        lang,
+                        "Applies your chosen Wallpaper Engine scene to every display simultaneously (keys 1 / 2 still throw to one monitor).",
+                        "يطبق خلفية Wallpaper Engine على جميع الشاشات في نفس اللحظة (أزرار 1 و 2 لا تزال ترسل لشاشة واحدة).",
+                        68,
+                    ),
+                    WeMonitorMode::FollowGlobal => ui_tr_wrap(
+                        lang,
+                        "Follows the Target Monitor setting in Transitions (and the All / M1 / M2 pill in the picker).",
+                        "يتبع إعداد الشاشة المستهدفة في الانتقالات وزر اختيار الشاشة داخل العجلة.",
+                        68,
+                    ),
+                    WeMonitorMode::ActiveMonitor => ui_tr_wrap(
+                        lang,
+                        "Updates only the display where your cursor opened Tayf.",
+                        "يغير خلفية الشاشة التي فتحت فيها طيف فقط.",
+                        68,
+                    ),
+                    WeMonitorMode::PrimaryOnly => ui_tr_wrap(
+                        lang,
+                        "Updates only your Windows primary display.",
+                        "يغير خلفية الشاشة الرئيسية فقط.",
+                        68,
+                    ),
+                };
+                ui.label(egui::RichText::new(we_sync_hint).size(11.8).color(pal.muted));
+
+                ui.add_space(4.0);
+                let mut quit_we = self.cfg.we_quit_on_static;
+                if self.toggle_row(
+                    ui,
+                    pal,
+                    &ui_tr(
+                        lang,
+                        "Quit Wallpaper Engine on static wallpaper",
+                        "إغلاق Wallpaper Engine عند اختيار صورة عادية",
+                    ),
+                    &ui_tr(
+                        lang,
+                        "Exits WE completely (0 MB RAM, 0% GPU) on static images.",
+                        "يغلق البرنامج بالكامل (0 MB رام) عند العودة لخلفية ثابتة.",
+                    ),
+                    &mut quit_we,
+                    dt,
+                    needs_repaint,
+                ) {
+                    self.cfg.we_quit_on_static = quit_we;
+                    dirty = true;
+                }
+
+                let mut inc_def = self.cfg.we_include_defaults;
+                if self.toggle_row(
+                    ui,
+                    pal,
+                    &ui_tr(
+                        lang,
+                        "Include built-in default wallpapers",
+                        "تضمين الخلفيات الافتراضية المدمجة",
+                    ),
+                    &ui_tr(
+                        lang,
+                        "Show Wallpaper Engine's bundled defaults alongside Workshop items.",
+                        "عرض خلفيات البرنامج الافتراضية مع اشتراكات Workshop.",
+                    ),
+                    &mut inc_def,
+                    dt,
+                    needs_repaint,
+                ) {
+                    self.cfg.we_include_defaults = inc_def;
+                    dirty = true;
+                }
+
+                ui.add_space(4.0);
+                Self::sub_label(ui, pal, lang, &ui_tr(lang, "Live reveal handoff", "توقيت الكشف المباشر"));
+                ui.horizontal(|ui| {
+                    for (ms, en, ar) in [
+                        (220u32, "Fast", "سريع"),
+                        (350, "Balanced", "متوازن"),
+                        (550, "Smooth", "سلس"),
+                    ] {
+                        if Self::choice_chip(
+                            ui,
+                            pal,
+                            self.cfg.we_reveal_delay_ms == ms,
+                            &ui_tr(lang, en, ar),
+                        )
+                        .clicked()
+                        {
+                            self.cfg.we_reveal_delay_ms = ms;
+                            dirty = true;
+                        }
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if Self::action_button(ui, pal, &ui_tr(lang, "Pause", "إيقاف مؤقت"), 96.0)
+                        .clicked()
+                    {
+                        let exe = self.cfg.we_exe_path.clone();
+                        std::thread::spawn(move || {
+                            let _ =
+                                crate::wallpaper_engine::control_wallpaper_engine(&exe, "pause");
+                        });
+                    }
+                    if Self::action_button(ui, pal, &ui_tr(lang, "Resume", "استئناف"), 96.0)
+                        .clicked()
+                    {
+                        let exe = self.cfg.we_exe_path.clone();
+                        std::thread::spawn(move || {
+                            let _ = crate::wallpaper_engine::control_wallpaper_engine(&exe, "play");
+                        });
+                    }
+                    if Self::action_button(
+                        ui,
+                        pal,
+                        &ui_tr(lang, "Stop & Quit WE", "إيقاف وإغلاق WE"),
+                        144.0,
+                    )
+                    .clicked()
+                    {
+                        let exe = self.cfg.we_exe_path.clone();
+                        std::thread::spawn(move || {
+                            crate::wallpaper_engine::stop_or_quit_wallpaper_engine_if_running(
+                                &exe, None, true,
+                            );
+                        });
+                    }
+                });
+            });
+        }
+
+        if settings_card_matches(
+            query,
+            "wallhaven download folder save online images تحميلات تنزيل",
+        ) {
+            Self::show_card(ui, pal, |ui| {
+                Self::card_header(
+                    ui,
+                    pal,
                     lang,
                     &ui_tr(lang, "Wallhaven downloads", "مجلد تحميلات Wallhaven"),
                     &ui_tr_wrap(
@@ -1400,30 +2373,40 @@ impl SettingsApp {
                     if Self::text_field(
                         ui,
                         &mut self.cfg.wallhaven_download_folder,
-                        &ui_tr(lang, "Choose where downloaded wallpapers go...", "اختر مجلد حفظ الخلفيات المحملة..."),
+                        &ui_tr(
+                            lang,
+                            "Choose where downloaded wallpapers go...",
+                            "اختر مجلد حفظ الخلفيات المحملة...",
+                        ),
                         field_w,
                     )
                     .changed()
                     {
                         dirty = true;
                     }
-                    if Self::action_button(ui, &ui_tr(lang, "Browse", "استعراض"), 90.0).clicked() {
+                    if Self::action_button(ui, pal, &ui_tr(lang, "Browse", "استعراض"), 90.0)
+                        .clicked()
+                    {
                         if let Some(p) = rfd::FileDialog::new().pick_folder() {
                             self.cfg.wallhaven_download_folder = p.to_string_lossy().into_owned();
                             dirty = true;
                         }
                     }
-                    if Self::action_button(ui, &ui_tr(lang, "Open", "فتح"), 76.0).clicked() {
+                    if Self::action_button(ui, pal, &ui_tr(lang, "Open", "فتح"), 76.0).clicked() {
                         open_in_explorer(&self.cfg.wallhaven_download_folder);
                     }
                 });
             });
         }
 
-        if settings_card_matches(query, "wallhaven api key test connection encrypted dpapi مفتاح اتصال") {
-            Self::show_card(ui, |ui| {
+        if settings_card_matches(
+            query,
+            "wallhaven api key test connection encrypted dpapi مفتاح اتصال",
+        ) {
+            Self::show_card(ui, pal, |ui| {
                 Self::card_header(
                     ui,
+                    pal,
                     lang,
                     &ui_tr(lang, "Wallhaven API key", "مفتاح Wallhaven API"),
                     &ui_tr_wrap(
@@ -1451,18 +2434,21 @@ impl SettingsApp {
                         ui_tr(lang, "Test API", "فحص المفتاح")
                     };
                     let btn = egui::Button::new(
-                        egui::RichText::new(btn_lbl)
-                            .size(13.5)
-                            .color(COL_TEXT),
+                        egui::RichText::new(btn_lbl).size(13.5).color(pal.text),
                     )
-                    .fill(COL_BG)
-                    .stroke(egui::Stroke::new(1.0_f32, COL_BORDER))
+                    .fill(pal.well)
+                    .stroke(egui::Stroke::new(1.0_f32, pal.border))
                     .rounding(egui::Rounding::same(CONTROL_RADIUS))
                     .min_size(egui::vec2(108.0, BTN_MIN_H));
-                    if ui.add_enabled(!self.api_testing, btn).clicked() {
+                    if ui
+                        .add_enabled(!self.api_testing, btn)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
                         self.api_testing = true;
                         self.api_ok = None;
-                        self.api_status = ui_tr(lang, "Testing connection...", "جاري فحص الاتصال...");
+                        self.api_status =
+                            ui_tr(lang, "Testing connection...", "جاري فحص الاتصال...");
                         let (tx, rx) = mpsc::channel();
                         let q = self.cfg.wallhaven_query.clone();
                         let sort = self.cfg.wallhaven_sorting.clone();
@@ -1480,19 +2466,23 @@ impl SettingsApp {
 
                 if !self.api_status.is_empty() {
                     let col = match self.api_ok {
-                        Some(true) => COL_OK,
-                        Some(false) => COL_ERR,
-                        None => COL_MUTED,
+                        Some(true) => pal.ok,
+                        Some(false) => pal.err,
+                        None => pal.muted,
                     };
                     ui.label(egui::RichText::new(&self.api_status).size(12.5).color(col));
                 }
             });
         }
 
-        if settings_card_matches(query, "wallhaven feed sorting categories toplist hot views random general anime people فرز تصنيفات") {
-            Self::show_card(ui, |ui| {
+        if settings_card_matches(
+            query,
+            "wallhaven feed sorting categories toplist hot views random general anime people فرز تصنيفات",
+        ) {
+            Self::show_card(ui, pal, |ui| {
                 Self::card_header(
                     ui,
+                    pal,
                     lang,
                     &ui_tr(lang, "Wallhaven feed", "تصفية نتائج Wallhaven"),
                     &ui_tr_wrap(
@@ -1502,11 +2492,13 @@ impl SettingsApp {
                         66,
                     ),
                 );
-                ui.label(egui::RichText::new(ui_tr(lang, "Sorting", "الفرز")).size(12.5).color(COL_MUTED));
+                Self::sub_label(ui, pal, lang, &ui_tr(lang, "Sorting", "الفرز"));
                 ui.horizontal_wrapped(|ui| {
                     for id in ["toplist", "hot", "views", "random"] {
                         let lbl = shape_ar_for_egui(wh_sort_label(lang, id));
-                        if Self::choice_chip(ui, self.cfg.wallhaven_sorting == id, &lbl).clicked() {
+                        if Self::choice_chip(ui, pal, self.cfg.wallhaven_sorting == id, &lbl)
+                            .clicked()
+                        {
                             self.cfg.wallhaven_sorting = id.into();
                             dirty = true;
                         }
@@ -1514,7 +2506,7 @@ impl SettingsApp {
                 });
 
                 ui.add_space(4.0);
-                ui.label(egui::RichText::new(ui_tr(lang, "Categories", "التصنيفات")).size(12.5).color(COL_MUTED));
+                Self::sub_label(ui, pal, lang, &ui_tr(lang, "Categories", "التصنيفات"));
                 let chars: Vec<char> = if self.cfg.wallhaven_categories.len() == 3 {
                     self.cfg.wallhaven_categories.chars().collect()
                 } else {
@@ -1525,15 +2517,15 @@ impl SettingsApp {
                 let mut p = chars[2] == '1';
                 let mut cat_changed = false;
                 ui.horizontal(|ui| {
-                    if Self::choice_chip(ui, g, &ui_tr(lang, "General", "عام")).clicked() {
+                    if Self::choice_chip(ui, pal, g, &ui_tr(lang, "General", "عام")).clicked() {
                         g = !g;
                         cat_changed = true;
                     }
-                    if Self::choice_chip(ui, a, &ui_tr(lang, "Anime", "أنمي")).clicked() {
+                    if Self::choice_chip(ui, pal, a, &ui_tr(lang, "Anime", "أنمي")).clicked() {
                         a = !a;
                         cat_changed = true;
                     }
-                    if Self::choice_chip(ui, p, &ui_tr(lang, "People", "أشخاص")).clicked() {
+                    if Self::choice_chip(ui, pal, p, &ui_tr(lang, "People", "أشخاص")).clicked() {
                         p = !p;
                         cat_changed = true;
                     }
@@ -1555,147 +2547,13 @@ impl SettingsApp {
             });
         }
 
-        if settings_card_matches(query, "wallpaper engine steam workshop live animated quit stop pause play متحركة") {
-            Self::show_card(ui, |ui| {
-                Self::card_header(
-                    ui,
-                    lang,
-                    "Wallpaper Engine",
-                    &ui_tr_wrap(
-                        lang,
-                        "Browse Steam Workshop wallpapers in the WE tab. Never launched while browsing and exits to 0 MB when you return to a static image.",
-                        "تصفح خلفيات Steam Workshop في تبويب WE. لا يعمل أثناء التصفح ويغلق تماما عند العودة لصورة عادية.",
-                        66,
-                    ),
-                );
-                if self.we_detected_key != self.cfg.we_exe_path {
-                    self.we_detected_key = self.cfg.we_exe_path.clone();
-                    self.we_detected_exe =
-                        crate::wallpaper_engine::find_wallpaper_engine_exe(&self.we_detected_key);
-                }
-                let (status_txt, status_col) = match &self.we_detected_exe {
-                    Some(p) => (
-                        ui_tr(
-                            lang,
-                            &format!("Detected · {}", p.to_string_lossy()),
-                            &format!("تم العثور عليه · {}", p.to_string_lossy()),
-                        ),
-                        COL_OK,
-                    ),
-                    None => (
-                        ui_tr_wrap(
-                            lang,
-                            "Not auto-detected — browse for wallpaper64.exe below if installed elsewhere.",
-                            "لم يتم اكتشافه تلقائيا — حدد مسار wallpaper64.exe أدناه إذا كان مثبتا بمكان آخر.",
-                            66,
-                        ),
-                        COL_MUTED,
-                    ),
-                };
-                ui.label(egui::RichText::new(status_txt).size(12.2).color(status_col));
-
-                let field_w = (ui.available_width() - 122.0).max(220.0);
-                ui.horizontal(|ui| {
-                    if Self::text_field(
-                        ui,
-                        &mut self.cfg.we_exe_path,
-                        &ui_tr(
-                            lang,
-                            "Auto-detect wallpaper64.exe (leave empty)",
-                            "اكتشاف تلقائي لـ wallpaper64.exe (اتركه فارغا)",
-                        ),
-                        field_w,
-                    )
-                    .changed()
-                    {
-                        dirty = true;
-                    }
-                    if Self::action_button(ui, &ui_tr(lang, "Browse", "استعراض"), 100.0).clicked() {
-                        if let Some(p) = rfd::FileDialog::new()
-                            .set_title("Locate wallpaper64.exe")
-                            .add_filter("Executable", &["exe"])
-                            .pick_file()
-                        {
-                            self.cfg.we_exe_path = p.to_string_lossy().into_owned();
-                            dirty = true;
-                        }
-                    }
-                });
-
-                let mut quit_we = self.cfg.we_quit_on_static;
-                if self.toggle_row(
-                    ui,
-                    &ui_tr(lang, "Quit Wallpaper Engine on static wallpaper", "إغلاق Wallpaper Engine عند اختيار صورة عادية"),
-                    &ui_tr(lang, "Exits WE completely (0 MB RAM, 0% GPU) on static images.", "يغلق البرنامج بالكامل (0 MB رام) عند العودة لخلفية ثابتة."),
-                    &mut quit_we,
-                    dt,
-                    needs_repaint,
-                ) {
-                    self.cfg.we_quit_on_static = quit_we;
-                    dirty = true;
-                }
-
-                let mut inc_def = self.cfg.we_include_defaults;
-                if self.toggle_row(
-                    ui,
-                    &ui_tr(lang, "Include built-in default wallpapers", "تضمين الخلفيات الافتراضية المدمجة"),
-                    &ui_tr(lang, "Show Wallpaper Engine's bundled defaults alongside Workshop items.", "عرض خلفيات البرنامج الافتراضية مع اشتراكات Workshop."),
-                    &mut inc_def,
-                    dt,
-                    needs_repaint,
-                ) {
-                    self.cfg.we_include_defaults = inc_def;
-                    dirty = true;
-                }
-
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new(ui_tr(lang, "Live reveal handoff", "توقيت الكشف المباشر")).size(12.5).color(COL_MUTED));
-                ui.horizontal(|ui| {
-                    for (ms, en, ar) in [
-                        (220u32, "Fast", "سريع"),
-                        (350, "Balanced", "متوازن"),
-                        (550, "Smooth", "سلس"),
-                    ] {
-                        if Self::choice_chip(ui, self.cfg.we_reveal_delay_ms == ms, &ui_tr(lang, en, ar)).clicked()
-                        {
-                            self.cfg.we_reveal_delay_ms = ms;
-                            dirty = true;
-                        }
-                    }
-                });
-
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    if Self::action_button(ui, &ui_tr(lang, "Pause", "إيقاف مؤقت"), 92.0).clicked() {
-                        let exe = self.cfg.we_exe_path.clone();
-                        std::thread::spawn(move || {
-                            let _ = crate::wallpaper_engine::control_wallpaper_engine(&exe, "pause");
-                        });
-                    }
-                    if Self::action_button(ui, &ui_tr(lang, "Resume", "استئناف"), 92.0).clicked() {
-                        let exe = self.cfg.we_exe_path.clone();
-                        std::thread::spawn(move || {
-                            let _ = crate::wallpaper_engine::control_wallpaper_engine(&exe, "play");
-                        });
-                    }
-                    if Self::action_button(ui, &ui_tr(lang, "Stop & Quit WE", "إيقاف وإغلاق WE"), 140.0).clicked() {
-                        let exe = self.cfg.we_exe_path.clone();
-                        std::thread::spawn(move || {
-                            crate::wallpaper_engine::stop_or_quit_wallpaper_engine_if_running(
-                                &exe, None, true,
-                            );
-                        });
-                    }
-                });
-            });
-        }
-
         dirty
     }
 
     fn ui_transitions(
         &mut self,
         ui: &mut egui::Ui,
+        pal: ThemePalette,
         query: &str,
         needs_repaint: &mut bool,
     ) -> bool {
@@ -1707,33 +2565,27 @@ impl SettingsApp {
                     ui.label(
                         egui::RichText::new(ui_tr(lang, "Transitions", "الانتقالات"))
                             .family(egui::FontFamily::Name("semibold".into()))
-                            .size(22.0)
-                            .color(COL_TEXT),
+                            .size(23.0)
+                            .color(pal.text),
                     );
                     ui.label(
                         egui::RichText::new(ui_tr(
                             lang,
                             "Hover any tile to preview its motion.",
-                            "مرّر الماوس على أي تأثير لمعاينة حركته.",
+                            "مرر الماوس على أي تأثير لمعاينة حركته.",
                         ))
                         .size(13.0)
-                        .color(COL_MUTED),
+                        .color(pal.muted),
                     );
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let preview = egui::Button::new(
-                        egui::RichText::new(ui_tr(lang, "Preview Now", "معاينة الآن"))
-                            .size(13.5)
-                            .strong()
-                            .color(COL_BG),
+                    if gradient_cta_button(
+                        ui,
+                        pal,
+                        &ui_tr(lang, "Preview Now", "معاينة الآن"),
+                        136.0,
                     )
-                    .fill(COL_ACCENT)
-                    .rounding(egui::Rounding::same(CONTROL_RADIUS))
-                    .min_size(egui::vec2(126.0, BTN_MIN_H));
-                    if ui
-                        .add(preview)
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
+                    .clicked()
                     {
                         self.cfg.save_diff(&mut self.baseline_cfg);
                         spawn_self("--random");
@@ -1747,9 +2599,10 @@ impl SettingsApp {
             query,
             "transition effect expand ripple circle wave diagonal zoom burn random animation تأثير انتقال",
         ) {
-            Self::show_card(ui, |ui| {
+            Self::show_card(ui, pal, |ui| {
                 Self::card_header(
                     ui,
+                    pal,
                     lang,
                     &ui_tr(lang, "Effect", "التأثير"),
                     &ui_tr_wrap(
@@ -1769,6 +2622,7 @@ impl SettingsApp {
                         for &tr in row {
                             if self.transition_tile(
                                 ui,
+                                pal,
                                 tr,
                                 self.cfg.transition == tr,
                                 tile_w,
@@ -1784,9 +2638,10 @@ impl SettingsApp {
         }
 
         if settings_card_matches(query, "speed duration fast balanced calm seconds سرعة مدة") {
-            Self::show_card(ui, |ui| {
+            Self::show_card(ui, pal, |ui| {
                 Self::card_header(
                     ui,
+                    pal,
                     lang,
                     &ui_tr(lang, "Speed", "السرعة"),
                     &ui_tr_wrap(
@@ -1803,7 +2658,7 @@ impl SettingsApp {
                         (1.00_f32, "Calm (1.0 s)", "هادئ (1.0 ث)"),
                     ] {
                         let selected = (self.cfg.duration_secs - secs).abs() < 0.08;
-                        if Self::choice_chip(ui, selected, &ui_tr(lang, en, ar)).clicked() {
+                        if Self::choice_chip(ui, pal, selected, &ui_tr(lang, en, ar)).clicked() {
                             self.cfg.duration_secs = secs;
                             dirty = true;
                         }
@@ -1812,10 +2667,14 @@ impl SettingsApp {
             });
         }
 
-        if settings_card_matches(query, "start point origin cursor center corner نقطة البداية مؤشر") {
-            Self::show_card(ui, |ui| {
+        if settings_card_matches(
+            query,
+            "start point origin cursor center corner نقطة البداية مؤشر",
+        ) {
+            Self::show_card(ui, pal, |ui| {
                 Self::card_header(
                     ui,
+                    pal,
                     lang,
                     &ui_tr(lang, "Start point", "نقطة البداية"),
                     &ui_tr_wrap(
@@ -1828,7 +2687,7 @@ impl SettingsApp {
                 ui.horizontal_wrapped(|ui| {
                     for &o in OriginKind::ALL {
                         let lbl = shape_ar_for_egui(origin_label(lang, o));
-                        if Self::choice_chip(ui, self.cfg.origin == o, &lbl).clicked() {
+                        if Self::choice_chip(ui, pal, self.cfg.origin == o, &lbl).clicked() {
                             self.cfg.origin = o;
                             dirty = true;
                         }
@@ -1838,15 +2697,16 @@ impl SettingsApp {
         }
 
         if settings_card_matches(query, "monitor display multi screen target شاشة شاشات") {
-            Self::show_card(ui, |ui| {
+            Self::show_card(ui, pal, |ui| {
                 Self::card_header(
                     ui,
+                    pal,
                     lang,
                     &ui_tr(lang, "Target monitor", "الشاشة المستهدفة"),
                     &ui_tr_wrap(
                         lang,
-                        "Choose whether wallpapers update across all displays or one monitor.",
-                        "اختر تحديث الخلفية على كل الشاشات أو شاشة واحدة محددة.",
+                        "Choose whether static wallpapers update across all displays or one monitor.",
+                        "اختر تحديث الخلفيات الثابتة على كل الشاشات أو شاشة واحدة محددة.",
                         66,
                     ),
                 );
@@ -1857,7 +2717,7 @@ impl SettingsApp {
                         &format!("All Monitors ({count})"),
                         &format!("كل الشاشات ({count})"),
                     );
-                    if Self::choice_chip(ui, self.cfg.target_monitor < 0, &all_lbl).clicked() {
+                    if Self::choice_chip(ui, pal, self.cfg.target_monitor < 0, &all_lbl).clicked() {
                         self.cfg.target_monitor = -1;
                         dirty = true;
                     }
@@ -1867,7 +2727,7 @@ impl SettingsApp {
                             &format!("Monitor {} ({} × {})", i + 1, mw, mh),
                             &format!("الشاشة {} ({} × {})", i + 1, mw, mh),
                         );
-                        if Self::choice_chip(ui, self.cfg.target_monitor == i as i32, &label)
+                        if Self::choice_chip(ui, pal, self.cfg.target_monitor == i as i32, &label)
                             .clicked()
                         {
                             self.cfg.target_monitor = i as i32;
@@ -1884,6 +2744,7 @@ impl SettingsApp {
     fn ui_general(
         &mut self,
         ui: &mut egui::Ui,
+        pal: ThemePalette,
         query: &str,
         dt: f32,
         needs_repaint: &mut bool,
@@ -1893,22 +2754,23 @@ impl SettingsApp {
         if query.is_empty() {
             Self::section_heading(
                 ui,
+                pal,
                 lang,
                 &ui_tr(lang, "General", "عام"),
                 &ui_tr_wrap(
                     lang,
-                    "Language, picker appearance, motion, startup, and updates.",
-                    "اللغة ومظهر العجلة والحركة والتشغيل التلقائي والتحديثات.",
+                    "Language, performance, automation, hotkeys, presets, and updates.",
+                    "اللغة والأداء والأتمتة والاختصارات والقوالب والتحديثات.",
                     68,
                 ),
             );
-            self.draw_live_look_card(ui);
         }
 
         if settings_card_matches(query, "language arabic english لغة عربي انجليزي العربية") {
-            Self::show_card(ui, |ui| {
+            Self::show_card(ui, pal, |ui| {
                 Self::card_header(
                     ui,
+                    pal,
                     lang,
                     &ui_tr(lang, "Language / اللغة", "اللغة / Language"),
                     &ui_tr_wrap(
@@ -1921,6 +2783,7 @@ impl SettingsApp {
                 ui.horizontal(|ui| {
                     if Self::choice_chip(
                         ui,
+                        pal,
                         self.cfg.language == AppLanguage::English,
                         "English",
                     )
@@ -1932,6 +2795,7 @@ impl SettingsApp {
                     let ar_lbl = ui_tr(AppLanguage::Arabic, "Arabic", "العربية");
                     if Self::choice_chip(
                         ui,
+                        pal,
                         self.cfg.language == AppLanguage::Arabic,
                         &ar_lbl,
                     )
@@ -1946,126 +2810,12 @@ impl SettingsApp {
 
         if settings_card_matches(
             query,
-            "picker layout style coverflow cards orbit accordion film roll radial fan تخطيط عجلة ستايل",
+            "instant mode performance reduce motion startup boot tray windows أداء سرعة تشغيل أصوات",
         ) {
-            Self::show_card(ui, |ui| {
+            Self::show_card(ui, pal, |ui| {
                 Self::card_header(
                     ui,
-                    lang,
-                    &ui_tr(lang, "Picker layout", "تخطيط العجلة"),
-                    &ui_tr_wrap(
-                        lang,
-                        "Hover any style tile to preview its motion. Press S in Tayf to cycle.",
-                        "مرر فوق أي تخطيط لمعاينة حركته. اضغط S داخل طيف للتبديل.",
-                        66,
-                    ),
-                );
-                let cols = 3usize;
-                let gap = 12.0;
-                let tile_w = ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32)
-                    .max(140.0);
-                for row in PickerStyle::ALL.chunks(cols) {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        for &st in row {
-                            if self.style_tile(
-                                ui,
-                                st,
-                                self.cfg.picker_style == st,
-                                tile_w,
-                                needs_repaint,
-                            ) {
-                                self.cfg.picker_style = st;
-                                dirty = true;
-                            }
-                        }
-                    });
-                }
-            });
-        }
-
-        if settings_card_matches(
-            query,
-            "card edges clean framed backdrop transparent blurred wallpaper dynamic accent tilt polish خلفية بطاقات حواف شفاف",
-        ) {
-            Self::show_card(ui, |ui| {
-                Self::card_header(
-                    ui,
-                    lang,
-                    &ui_tr(lang, "Backdrop & cards", "الخلفية والبطاقات"),
-                    &ui_tr_wrap(
-                        lang,
-                        "Press B in Tayf to cycle Transparent, Blurred, or Wallpaper.",
-                        "اضغط B داخل طيف للتبديل بين شفاف ومضبب وخلفية كاملة.",
-                        66,
-                    ),
-                );
-                ui.label(egui::RichText::new(ui_tr(lang, "Card edges", "حواف البطاقات")).size(12.5).color(COL_MUTED));
-                ui.horizontal(|ui| {
-                    for &edge in CardEdges::ALL {
-                        let lbl = shape_ar_for_egui(card_edges_label(lang, edge));
-                        if Self::choice_chip(ui, self.cfg.card_edges == edge, &lbl).clicked() {
-                            self.cfg.card_edges = edge;
-                            dirty = true;
-                        }
-                    }
-                });
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new(ui_tr(lang, "Backdrop", "الخلفية")).size(12.5).color(COL_MUTED));
-                ui.horizontal(|ui| {
-                    for &bm in BackdropMode::ALL {
-                        let lbl = shape_ar_for_egui(backdrop_label(lang, bm));
-                        if Self::choice_chip(ui, self.cfg.backdrop_mode == bm, &lbl).clicked() {
-                            self.cfg.backdrop_mode = bm;
-                            self.cfg.background_blur = bm == BackdropMode::Blurred;
-                            dirty = true;
-                        }
-                    }
-                });
-                ui.add_space(4.0);
-                let mut dyn_acc = self.cfg.dynamic_accent;
-                if self.toggle_row(
-                    ui,
-                    &ui_tr(lang, "Dynamic card accent", "لون إطار ديناميكي"),
-                    &ui_tr(lang, "Match the selected border and highlights to the active wallpaper color.", "مطابقة لون الإطار والتحديد مع لون الخلفية المختارة."),
-                    &mut dyn_acc,
-                    dt,
-                    needs_repaint,
-                ) {
-                    self.cfg.dynamic_accent = dyn_acc;
-                    dirty = true;
-                }
-                let mut card_polish = self.cfg.subtle_card_polish;
-                if self.toggle_row(
-                    ui,
-                    &ui_tr(lang, "Subtle card depth & sheen", "ميلان ولمعة خفيفة للبطاقة"),
-                    &ui_tr(lang, "Gentle mouse-follow tilt and soft light on the selected card.", "ميلان ناعم يتبع الماوس مع إضاءة خفيفة على البطاقة المحددة."),
-                    &mut card_polish,
-                    dt,
-                    needs_repaint,
-                ) {
-                    self.cfg.subtle_card_polish = card_polish;
-                    dirty = true;
-                }
-                let mut hints_on = self.cfg.show_picker_hints;
-                if self.toggle_row(
-                    ui,
-                    &ui_tr(lang, "Show bottom shortcut hints", "إظهار شريط الاختصارات السفلي"),
-                    &ui_tr(lang, "Display compact keycaps along the bottom (toggle anytime with ?).", "عرض اختصارات الأزرار بالأسفل (يمكن إخفاؤها بزر ?)."),
-                    &mut hints_on,
-                    dt,
-                    needs_repaint,
-                ) {
-                    self.cfg.show_picker_hints = hints_on;
-                    dirty = true;
-                }
-            });
-        }
-
-        if settings_card_matches(query, "instant mode performance reduce motion startup boot tray windows أداء سرعة تشغيل أصوات") {
-            Self::show_card(ui, |ui| {
-                Self::card_header(
-                    ui,
+                    pal,
                     lang,
                     &ui_tr(lang, "Performance & startup", "الأداء والتشغيل التلقائي"),
                     &ui_tr_wrap(
@@ -2078,8 +2828,13 @@ impl SettingsApp {
                 let mut instant = self.cfg.instant_mode;
                 if self.toggle_row(
                     ui,
+                    pal,
                     &ui_tr(lang, "Instant mode", "الوضع الفوري"),
-                    &ui_tr(lang, "Keep GPU helper warm for 5 min after use, then exit to ~3 MB idle.", "يبقي محرك GPU جاهزا 5 دقائق ثم يعود إلى ~3 MB بالخمول."),
+                    &ui_tr(
+                        lang,
+                        "Keep GPU helper warm for 5 min after use, then exit to ~3 MB idle.",
+                        "يبقي محرك GPU جاهزا 5 دقائق ثم يعود إلى ~3 MB بالخمول.",
+                    ),
                     &mut instant,
                     dt,
                     needs_repaint,
@@ -2093,8 +2848,13 @@ impl SettingsApp {
                 let mut red_m = self.cfg.reduce_motion;
                 if self.toggle_row(
                     ui,
+                    pal,
                     &ui_tr(lang, "Reduce motion", "تقليل الحركة"),
-                    &ui_tr(lang, "Use short calm fades instead of zooms, glides, and hover animations.", "استخدام تلاشي هادئ وقصير بدلا من الحركات والتكبير."),
+                    &ui_tr(
+                        lang,
+                        "Use short calm fades instead of zooms, glides, and hover animations.",
+                        "استخدام تلاشي هادئ وقصير بدلا من الحركات والتكبير.",
+                    ),
                     &mut red_m,
                     dt,
                     needs_repaint,
@@ -2105,8 +2865,13 @@ impl SettingsApp {
                 let mut sounds = self.cfg.ui_sounds;
                 if self.toggle_row(
                     ui,
+                    pal,
                     &ui_tr(lang, "Quiet interface sounds", "أصوات واجهة هادئة"),
-                    &ui_tr(lang, "Subtle tactile tick on scroll and soft chime on apply.", "نقرة خفيفة عند التمرير ونغمة هادئة عند تطبيق الخلفية."),
+                    &ui_tr(
+                        lang,
+                        "Subtle tactile tick on scroll and soft chime on apply.",
+                        "نقرة خفيفة عند التمرير ونغمة هادئة عند تطبيق الخلفية.",
+                    ),
                     &mut sounds,
                     dt,
                     needs_repaint,
@@ -2120,8 +2885,13 @@ impl SettingsApp {
                 let mut st_on = self.startup;
                 if self.toggle_row(
                     ui,
+                    pal,
                     &ui_tr(lang, "Start with Windows", "التشغيل مع ويندوز"),
-                    &ui_tr(lang, "Launch silently in the system tray when you sign in.", "يبدأ بصمت في شريط النظام عند تسجيل الدخول."),
+                    &ui_tr(
+                        lang,
+                        "Launch silently in the system tray when you sign in.",
+                        "يبدأ بصمت في شريط النظام عند تسجيل الدخول.",
+                    ),
                     &mut st_on,
                     dt,
                     needs_repaint,
@@ -2132,10 +2902,14 @@ impl SettingsApp {
             });
         }
 
-        if settings_card_matches(query, "auto switch schedule timer fullscreen pause game تبديل تلقائي مؤقت ألعاب") {
-            Self::show_card(ui, |ui| {
+        if settings_card_matches(
+            query,
+            "auto switch schedule timer fullscreen pause game تبديل تلقائي مؤقت ألعاب",
+        ) {
+            Self::show_card(ui, pal, |ui| {
                 Self::card_header(
                     ui,
+                    pal,
                     lang,
                     &ui_tr(lang, "Auto-switch", "التبديل التلقائي"),
                     &ui_tr_wrap(
@@ -2154,7 +2928,14 @@ impl SettingsApp {
                         (60, "1 hr", "ساعة"),
                         (180, "3 hr", "3 ساعات"),
                     ] {
-                        if Self::choice_chip(ui, self.cfg.auto_switch_minutes == m, &ui_tr(lang, en, ar)).clicked() {
+                        if Self::choice_chip(
+                            ui,
+                            pal,
+                            self.cfg.auto_switch_minutes == m,
+                            &ui_tr(lang, en, ar),
+                        )
+                        .clicked()
+                        {
                             self.cfg.auto_switch_minutes = m;
                             dirty = true;
                         }
@@ -2164,8 +2945,13 @@ impl SettingsApp {
                 let mut pause_fs = self.cfg.pause_when_fullscreen;
                 if self.toggle_row(
                     ui,
+                    pal,
                     &ui_tr(lang, "Pause in fullscreen", "إيقاف مؤقت بملء الشاشة"),
-                    &ui_tr(lang, "Skip scheduled switches while games or fullscreen apps are active.", "تخطي التبديل التلقائي أثناء الألعاب أو التطبيقات بملء الشاشة."),
+                    &ui_tr(
+                        lang,
+                        "Skip scheduled switches while games or fullscreen apps are active.",
+                        "تخطي التبديل التلقائي أثناء الألعاب أو التطبيقات بملء الشاشة.",
+                    ),
                     &mut pause_fs,
                     dt,
                     needs_repaint,
@@ -2180,9 +2966,10 @@ impl SettingsApp {
             query,
             "picker features peek space undo z monitor throw 1 2 color mood dots surprise me r accent sync windows restore ميزات معاينة تراجع ألوان",
         ) {
-            Self::show_card(ui, |ui| {
+            Self::show_card(ui, pal, |ui| {
                 Self::card_header(
                     ui,
+                    pal,
                     lang,
                     &ui_tr(lang, "Picker features", "ميزات العجلة"),
                     &ui_tr_wrap(
@@ -2195,8 +2982,13 @@ impl SettingsApp {
                 let mut f_peek = self.cfg.feature_peek;
                 if self.toggle_row(
                     ui,
+                    pal,
                     &ui_tr(lang, "Peek (hold Space)", "معاينة سريعة (اضغط Space)"),
-                    &ui_tr(lang, "Preview the selected wallpaper full screen until you release.", "عرض الخلفية بملء الشاشة مؤقتا طالما الزر مضغوط."),
+                    &ui_tr(
+                        lang,
+                        "Preview the selected wallpaper full screen until you release.",
+                        "عرض الخلفية بملء الشاشة مؤقتا طالما الزر مضغوط.",
+                    ),
                     &mut f_peek,
                     dt,
                     needs_repaint,
@@ -2207,8 +2999,13 @@ impl SettingsApp {
                 let mut f_undo = self.cfg.feature_undo;
                 if self.toggle_row(
                     ui,
+                    pal,
                     &ui_tr(lang, "Undo (Z)", "تراجع (Z)"),
-                    &ui_tr(lang, "Restore the previous wallpaper from inside the picker.", "استعادة الخلفية السابقة بضغطة زر داخل العجلة."),
+                    &ui_tr(
+                        lang,
+                        "Restore the previous wallpaper from inside the picker.",
+                        "استعادة الخلفية السابقة بضغطة زر داخل العجلة.",
+                    ),
                     &mut f_undo,
                     dt,
                     needs_repaint,
@@ -2219,8 +3016,13 @@ impl SettingsApp {
                 let mut f_throw = self.cfg.feature_monitor_throw;
                 if self.toggle_row(
                     ui,
+                    pal,
                     &ui_tr(lang, "Monitor throw (1 / 2)", "إرسال لشاشة محددة (1 / 2)"),
-                    &ui_tr(lang, "Send the selected wallpaper to a specific monitor only.", "تطبيق الخلفية المختارة على الشاشة 1 أو 2 فقط."),
+                    &ui_tr(
+                        lang,
+                        "Send the selected wallpaper to a specific monitor only.",
+                        "تطبيق الخلفية المختارة على الشاشة 1 أو 2 فقط.",
+                    ),
                     &mut f_throw,
                     dt,
                     needs_repaint,
@@ -2231,8 +3033,13 @@ impl SettingsApp {
                 let mut f_mood = self.cfg.feature_color_mood;
                 if self.toggle_row(
                     ui,
+                    pal,
                     &ui_tr(lang, "Color mood dots", "نقاط تصفية الألوان"),
-                    &ui_tr(lang, "Filter wallpapers by dominant tone beside the search bar.", "تصفية الخلفيات حسب اللون السائد بجانب شريط البحث."),
+                    &ui_tr(
+                        lang,
+                        "Filter wallpapers by dominant tone beside the search bar.",
+                        "تصفية الخلفيات حسب اللون السائد بجانب شريط البحث.",
+                    ),
                     &mut f_mood,
                     dt,
                     needs_repaint,
@@ -2243,8 +3050,13 @@ impl SettingsApp {
                 let mut f_surp = self.cfg.feature_surprise_me;
                 if self.toggle_row(
                     ui,
+                    pal,
                     &ui_tr(lang, "Surprise me (R)", "فاجئني (R)"),
-                    &ui_tr(lang, "Spin smoothly through cards to a random pick.", "تدوير سلس للعجلة نحو اختيار عشوائي."),
+                    &ui_tr(
+                        lang,
+                        "Spin smoothly through cards to a random pick.",
+                        "تدوير سلس للعجلة نحو اختيار عشوائي.",
+                    ),
                     &mut f_surp,
                     dt,
                     needs_repaint,
@@ -2255,8 +3067,13 @@ impl SettingsApp {
                 let mut f_accent = self.cfg.feature_accent_sync;
                 if self.toggle_row(
                     ui,
+                    pal,
                     &ui_tr(lang, "Windows accent sync", "مزامنة لون تمييز ويندوز"),
-                    &ui_tr(lang, "Match Windows accent color to each applied wallpaper.", "مطابقة لون نظام ويندوز مع كل خلفية جديدة (قابل للاستعادة)."),
+                    &ui_tr(
+                        lang,
+                        "Match Windows accent color to each applied wallpaper.",
+                        "مطابقة لون نظام ويندوز مع كل خلفية جديدة (قابل للاستعادة).",
+                    ),
                     &mut f_accent,
                     dt,
                     needs_repaint,
@@ -2271,7 +3088,14 @@ impl SettingsApp {
                 }
                 if self.cfg.saved_windows_accent.is_some() {
                     ui.add_space(4.0);
-                    if Self::action_button(ui, &ui_tr(lang, "Restore Windows accent", "استعادة لون ويندوز الأصلي"), 196.0).clicked() {
+                    if Self::action_button(
+                        ui,
+                        pal,
+                        &ui_tr(lang, "Restore Windows accent", "استعادة لون ويندوز الأصلي"),
+                        196.0,
+                    )
+                    .clicked()
+                    {
                         self.restore_saved_accent();
                     }
                 }
@@ -2279,16 +3103,20 @@ impl SettingsApp {
                     ui.label(
                         egui::RichText::new(&self.accent_status)
                             .size(12.5)
-                            .color(COL_OK),
+                            .color(pal.ok),
                     );
                 }
             });
         }
 
-        if settings_card_matches(query, "day night folders daytime nighttime schedule نهار ليل مجلدات") {
-            Self::show_card(ui, |ui| {
+        if settings_card_matches(
+            query,
+            "day night folders daytime nighttime schedule نهار ليل مجلدات",
+        ) {
+            Self::show_card(ui, pal, |ui| {
                 Self::card_header(
                     ui,
+                    pal,
                     lang,
                     &ui_tr(lang, "Day and night folders", "مجلدات النهار والليل"),
                     &ui_tr_wrap(
@@ -2301,8 +3129,13 @@ impl SettingsApp {
                 let mut dn = self.cfg.use_day_night_folders;
                 if self.toggle_row(
                     ui,
+                    pal,
                     &ui_tr(lang, "Enable day & night folders", "تفعيل مجلدات النهار والليل"),
-                    &ui_tr(lang, "Auto-switch picks from the matching folder based on local time.", "يختار التبديل التلقائي من المجلد المناسب للوقت الحالي."),
+                    &ui_tr(
+                        lang,
+                        "Auto-switch picks from the matching folder based on local time.",
+                        "يختار التبديل التلقائي من المجلد المناسب للوقت الحالي.",
+                    ),
                     &mut dn,
                     dt,
                     needs_repaint,
@@ -2313,7 +3146,10 @@ impl SettingsApp {
                 if self.cfg.use_day_night_folders {
                     let field_w = (ui.available_width() - 168.0).max(200.0);
                     ui.horizontal(|ui| {
-                        ui.add_sized([52.0, BTN_MIN_H], egui::Label::new(ui_tr(lang, "Day", "النهار")));
+                        ui.add_sized(
+                            [52.0, BTN_MIN_H],
+                            egui::Label::new(ui_tr(lang, "Day", "النهار")),
+                        );
                         if Self::text_field(
                             ui,
                             &mut self.cfg.day_folder,
@@ -2324,7 +3160,9 @@ impl SettingsApp {
                         {
                             dirty = true;
                         }
-                        if Self::action_button(ui, &ui_tr(lang, "Browse", "استعراض"), 90.0).clicked() {
+                        if Self::action_button(ui, pal, &ui_tr(lang, "Browse", "استعراض"), 90.0)
+                            .clicked()
+                        {
                             if let Some(p) = rfd::FileDialog::new().pick_folder() {
                                 self.cfg.day_folder = p.to_string_lossy().into_owned();
                                 dirty = true;
@@ -2332,7 +3170,10 @@ impl SettingsApp {
                         }
                     });
                     ui.horizontal(|ui| {
-                        ui.add_sized([52.0, BTN_MIN_H], egui::Label::new(ui_tr(lang, "Night", "الليل")));
+                        ui.add_sized(
+                            [52.0, BTN_MIN_H],
+                            egui::Label::new(ui_tr(lang, "Night", "الليل")),
+                        );
                         if Self::text_field(
                             ui,
                             &mut self.cfg.night_folder,
@@ -2343,7 +3184,9 @@ impl SettingsApp {
                         {
                             dirty = true;
                         }
-                        if Self::action_button(ui, &ui_tr(lang, "Browse", "استعراض"), 90.0).clicked() {
+                        if Self::action_button(ui, pal, &ui_tr(lang, "Browse", "استعراض"), 90.0)
+                            .clicked()
+                        {
                             if let Some(p) = rfd::FileDialog::new().pick_folder() {
                                 self.cfg.night_folder = p.to_string_lossy().into_owned();
                                 dirty = true;
@@ -2354,10 +3197,14 @@ impl SettingsApp {
             });
         }
 
-        if settings_card_matches(query, "hotkeys shortcuts global keybind alt w random picker اختصارات مفاتيح") {
-            Self::show_card(ui, |ui| {
+        if settings_card_matches(
+            query,
+            "hotkeys shortcuts global keybind alt w random picker اختصارات مفاتيح",
+        ) {
+            Self::show_card(ui, pal, |ui| {
                 Self::card_header(
                     ui,
+                    pal,
                     lang,
                     &ui_tr(lang, "Global hotkeys", "الاختصارات العالمية"),
                     &ui_tr_wrap(
@@ -2367,11 +3214,16 @@ impl SettingsApp {
                         66,
                     ),
                 );
-                let picker_valid = crate::win_util::parse_hotkey_spec(&self.cfg.hotkey_picker).is_some();
-                let random_valid = crate::win_util::parse_hotkey_spec(&self.cfg.hotkey_random).is_some();
+                let picker_valid =
+                    crate::win_util::parse_hotkey_spec(&self.cfg.hotkey_picker).is_some();
+                let random_valid =
+                    crate::win_util::parse_hotkey_spec(&self.cfg.hotkey_random).is_some();
                 let mut hk_changed = false;
                 ui.horizontal(|ui| {
-                    ui.add_sized([124.0, BTN_MIN_H], egui::Label::new(ui_tr(lang, "Open picker", "فتح طيف")));
+                    ui.add_sized(
+                        [124.0, BTN_MIN_H],
+                        egui::Label::new(ui_tr(lang, "Open picker", "فتح طيف")),
+                    );
                     if Self::text_field(ui, &mut self.cfg.hotkey_picker, "Alt+W", 200.0).changed() {
                         dirty = true;
                         hk_changed = true;
@@ -2383,12 +3235,17 @@ impl SettingsApp {
                             ui_tr(lang, "Invalid", "غير صالح")
                         })
                         .size(12.2)
-                        .color(if picker_valid { COL_OK } else { COL_ERR }),
+                        .color(if picker_valid { pal.ok } else { pal.err }),
                     );
                 });
                 ui.horizontal(|ui| {
-                    ui.add_sized([124.0, BTN_MIN_H], egui::Label::new(ui_tr(lang, "Random wallpaper", "خلفية عشوائية")));
-                    if Self::text_field(ui, &mut self.cfg.hotkey_random, "Alt+Shift+W", 200.0).changed() {
+                    ui.add_sized(
+                        [124.0, BTN_MIN_H],
+                        egui::Label::new(ui_tr(lang, "Random wallpaper", "خلفية عشوائية")),
+                    );
+                    if Self::text_field(ui, &mut self.cfg.hotkey_random, "Alt+Shift+W", 200.0)
+                        .changed()
+                    {
                         dirty = true;
                         hk_changed = true;
                     }
@@ -2399,7 +3256,7 @@ impl SettingsApp {
                             ui_tr(lang, "Invalid", "غير صالح")
                         })
                         .size(12.2)
-                        .color(if random_valid { COL_OK } else { COL_ERR }),
+                        .color(if random_valid { pal.ok } else { pal.err }),
                     );
                 });
                 if hk_changed && picker_valid && random_valid {
@@ -2409,10 +3266,14 @@ impl SettingsApp {
             });
         }
 
-        if settings_card_matches(query, "cache thumbnail clear config json files preset export import intro كاش اعدادات") {
-            Self::show_card(ui, |ui| {
+        if settings_card_matches(
+            query,
+            "cache thumbnail clear config json files preset export import intro كاش اعدادات",
+        ) {
+            Self::show_card(ui, pal, |ui| {
                 Self::card_header(
                     ui,
+                    pal,
                     lang,
                     &ui_tr(lang, "Presets, cache & files", "القوالب والكاش والملفات"),
                     &ui_tr_wrap(
@@ -2423,7 +3284,14 @@ impl SettingsApp {
                     ),
                 );
                 ui.horizontal_wrapped(|ui| {
-                    if Self::action_button(ui, &ui_tr(lang, "Export preset", "تصدير الإعدادات"), 136.0).clicked() {
+                    if Self::action_button(
+                        ui,
+                        pal,
+                        &ui_tr(lang, "Export preset", "تصدير الإعدادات"),
+                        136.0,
+                    )
+                    .clicked()
+                    {
                         if let Some(p) = rfd::FileDialog::new()
                             .set_file_name("tayf-preset.json")
                             .add_filter("JSON Preset", &["json"])
@@ -2441,7 +3309,14 @@ impl SettingsApp {
                             }
                         }
                     }
-                    if Self::action_button(ui, &ui_tr(lang, "Import preset", "استيراد الإعدادات"), 136.0).clicked() {
+                    if Self::action_button(
+                        ui,
+                        pal,
+                        &ui_tr(lang, "Import preset", "استيراد الإعدادات"),
+                        136.0,
+                    )
+                    .clicked()
+                    {
                         if let Some(p) = rfd::FileDialog::new()
                             .add_filter("JSON Preset", &["json"])
                             .pick_file()
@@ -2465,7 +3340,14 @@ impl SettingsApp {
                             }
                         }
                     }
-                    if Self::action_button(ui, &ui_tr(lang, "Clear thumbnail cache", "مسح كاش الصور"), 174.0).clicked() {
+                    if Self::action_button(
+                        ui,
+                        pal,
+                        &ui_tr(lang, "Clear thumbnail cache", "مسح كاش الصور"),
+                        174.0,
+                    )
+                    .clicked()
+                    {
                         let dir = AppConfig::cache_dir().join("ThumbCache");
                         let _ = fs::remove_dir_all(&dir);
                         self.cache_status = ui_tr(
@@ -2474,13 +3356,32 @@ impl SettingsApp {
                             "تم مسح كاش الصور المصغرة.",
                         );
                     }
-                    if Self::action_button(ui, &ui_tr(lang, "Open config.json", "فتح config.json"), 146.0).clicked() {
+                    if Self::action_button(
+                        ui,
+                        pal,
+                        &ui_tr(lang, "Open config.json", "فتح config.json"),
+                        146.0,
+                    )
+                    .clicked()
+                    {
                         self.cfg.save_diff(&mut self.baseline_cfg);
                         let _ = Command::new("cmd")
-                            .args(["/C", "start", "", &AppConfig::config_path().to_string_lossy()])
+                            .args([
+                                "/C",
+                                "start",
+                                "",
+                                &AppConfig::config_path().to_string_lossy(),
+                            ])
                             .spawn();
                     }
-                    if Self::action_button(ui, &ui_tr(lang, "Replay intro", "إعادة المقدمة"), 124.0).clicked() {
+                    if Self::action_button(
+                        ui,
+                        pal,
+                        &ui_tr(lang, "Replay intro", "إعادة المقدمة"),
+                        124.0,
+                    )
+                    .clicked()
+                    {
                         self.cfg.intro_seen = false;
                         dirty = true;
                         self.cache_status = ui_tr(
@@ -2494,22 +3395,30 @@ impl SettingsApp {
                     ui.label(
                         egui::RichText::new(&self.cache_status)
                             .size(12.5)
-                            .color(COL_OK),
+                            .color(pal.ok),
                     );
                 }
             });
         }
 
-        if settings_card_matches(query, "updates update version github release v0.5.0 about tayf تحديث اصدار") {
-            Self::show_card(ui, |ui| {
+        if settings_card_matches(
+            query,
+            "updates update version github release about tayf تحديث اصدار",
+        ) {
+            Self::show_card(ui, pal, |ui| {
                 Self::card_header(
                     ui,
+                    pal,
                     lang,
                     &ui_tr(lang, "Updates & About", "التحديثات وحول طيف"),
                     &ui_tr_wrap(
                         lang,
-                        &format!("Tayf v{APP_VERSION} · Checks GitHub Releases only when you click below."),
-                        &format!("طيف v{APP_VERSION} · يتحقق من إصدارات GitHub فقط عند ضغط الزر."),
+                        &format!(
+                            "Tayf v{APP_VERSION} · Checks GitHub Releases only when you click below."
+                        ),
+                        &format!(
+                            "طيف v{APP_VERSION} · يتحقق من إصدارات GitHub فقط عند ضغط الزر."
+                        ),
                         66,
                     ),
                 );
@@ -2520,10 +3429,10 @@ impl SettingsApp {
                         ui_tr(lang, "Check for updates", "التحقق من التحديثات")
                     };
                     let btn = egui::Button::new(
-                        egui::RichText::new(check_lbl).size(13.5).color(COL_TEXT),
+                        egui::RichText::new(check_lbl).size(13.5).color(pal.text),
                     )
-                    .fill(COL_BG)
-                    .stroke(egui::Stroke::new(1.0_f32, COL_BORDER))
+                    .fill(pal.well)
+                    .stroke(egui::Stroke::new(1.0_f32, pal.border))
                     .rounding(egui::Rounding::same(CONTROL_RADIUS))
                     .min_size(egui::vec2(168.0, BTN_MIN_H));
                     if ui
@@ -2534,7 +3443,11 @@ impl SettingsApp {
                         self.update_checking = true;
                         self.update_ok = None;
                         self.update_url = None;
-                        self.update_status = ui_tr(lang, "Checking GitHub Releases...", "جاري فحص GitHub Releases...");
+                        self.update_status = ui_tr(
+                            lang,
+                            "Checking GitHub Releases...",
+                            "جاري فحص GitHub Releases...",
+                        );
                         let (tx, rx) = mpsc::channel();
                         std::thread::spawn(move || {
                             let _ = tx.send(check_github_update());
@@ -2545,6 +3458,7 @@ impl SettingsApp {
                     if let Some(ref url) = self.update_url {
                         if Self::action_button(
                             ui,
+                            pal,
                             &ui_tr(lang, "Open GitHub Release", "فتح صفحة التحديث"),
                             172.0,
                         )
@@ -2556,9 +3470,9 @@ impl SettingsApp {
                 });
                 if !self.update_status.is_empty() {
                     let col = match self.update_ok {
-                        Some(true) => COL_OK,
-                        Some(false) => COL_ERR,
-                        None => COL_MUTED,
+                        Some(true) => pal.ok,
+                        Some(false) => pal.err,
+                        None => pal.muted,
                     };
                     ui.label(egui::RichText::new(&self.update_status).size(12.5).color(col));
                 }
@@ -2589,6 +3503,136 @@ impl SettingsApp {
     }
 }
 
+/// Paints the window background canvas: crisp flat OLED/Light, subtle obsidian top aura on Dark,
+/// or layered spectral liquid-glass aurora fields for Hyperglass (pure vector GPU shapes, 0 MB RAM).
+fn paint_window_backdrop(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    theme: SettingsTheme,
+    pal: ThemePalette,
+) {
+    painter.rect_filled(rect, egui::Rounding::ZERO, pal.bg);
+    match theme {
+        SettingsTheme::OledDark | SettingsTheme::Light => {}
+        SettingsTheme::Dark => {
+            // Very quiet ambient top-right spectral glow (Linear craft)
+            let c1 = egui::pos2(rect.right() - rect.width() * 0.14, rect.top() + 40.0);
+            for (r, a) in [(260.0, 9u8), (180.0, 12), (110.0, 14)] {
+                painter.circle_filled(
+                    c1,
+                    r,
+                    egui::Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), a),
+                );
+            }
+        }
+        SettingsTheme::Hyperglass => {
+            // Deep diagonal base mesh + soft layered spectral light pools behind frosted glass panels
+            let mut mesh = egui::Mesh::default();
+            let top_l = egui::Color32::from_rgb(12, 18, 36);
+            let top_r = egui::Color32::from_rgb(16, 22, 46);
+            let bot_l = egui::Color32::from_rgb(8, 11, 22);
+            let bot_r = egui::Color32::from_rgb(12, 14, 30);
+            mesh.colored_vertex(rect.left_top(), top_l);
+            mesh.colored_vertex(rect.right_top(), top_r);
+            mesh.colored_vertex(rect.right_bottom(), bot_r);
+            mesh.colored_vertex(rect.left_bottom(), bot_l);
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            painter.add(egui::Shape::mesh(mesh));
+
+            let p1 = egui::pos2(rect.left() + rect.width() * 0.22, rect.top() + rect.height() * 0.18);
+            let p2 = egui::pos2(rect.right() - rect.width() * 0.16, rect.top() + rect.height() * 0.26);
+            let p3 = egui::pos2(rect.center().x + rect.width() * 0.08, rect.bottom() - rect.height() * 0.14);
+            for (center, col, rad, alpha) in [
+                (p1, pal.accent, 290.0_f32, 18u8),
+                (p1, pal.accent, 180.0, 22),
+                (p2, pal.accent_alt, 310.0, 16),
+                (p2, pal.accent_alt, 190.0, 22),
+                (p3, pal.accent, 280.0, 14),
+            ] {
+                painter.circle_filled(
+                    center,
+                    rad,
+                    egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), alpha),
+                );
+            }
+        }
+    }
+}
+
+/// Primary spectral gradient CTA button painted via a 4-vertex horizontal mesh (zero textures).
+fn gradient_cta_button(
+    ui: &mut egui::Ui,
+    pal: ThemePalette,
+    label: &str,
+    min_w: f32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(min_w, BTN_MIN_H), egui::Sense::click());
+    let hovered = resp.hovered();
+    let pressed = resp.is_pointer_button_down_on();
+
+    let (c_left, c_right) = if pressed {
+        (pal.accent.linear_multiply(0.88), pal.accent_alt.linear_multiply(0.88))
+    } else if hovered {
+        (
+            mix_opaque(pal.accent, egui::Color32::WHITE, 0.12),
+            mix_opaque(pal.accent_alt, egui::Color32::WHITE, 0.12),
+        )
+    } else {
+        (pal.accent, pal.accent_alt)
+    };
+
+    let painter = ui.painter();
+    // Soft ambient halo beneath CTA on hover
+    if hovered {
+        painter.rect_filled(
+            rect.expand(2.0),
+            egui::Rounding::same(CONTROL_RADIUS + 2.0),
+            egui::Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 38),
+        );
+    }
+    // Rounded fill base + clipped horizontal linear gradient mesh
+    painter.rect_filled(rect, egui::Rounding::same(CONTROL_RADIUS), c_left);
+    let inner = rect.shrink(1.0);
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(inner.left_top(), c_left);
+    mesh.colored_vertex(inner.right_top(), c_right);
+    mesh.colored_vertex(inner.right_bottom(), c_right);
+    mesh.colored_vertex(inner.left_bottom(), c_left);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.with_clip_rect(inner).add(egui::Shape::mesh(mesh));
+    // Re-stroke smooth rounded frame so corners stay razor clean
+    painter.rect_stroke(
+        rect,
+        egui::Rounding::same(CONTROL_RADIUS),
+        egui::Stroke::new(
+            1.2_f32,
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, if hovered { 95 } else { 52 }),
+        ),
+    );
+
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::new(13.5, egui::FontFamily::Name("semibold".into())),
+        pal.cta_text,
+    );
+
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn mix_opaque(base: egui::Color32, overlay: egui::Color32, t: f32) -> egui::Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |a: u8, b: u8| ((a as f32) * (1.0 - t) + (b as f32) * t).round() as u8;
+    egui::Color32::from_rgb(
+        ch(base.r(), overlay.r()),
+        ch(base.g(), overlay.g()),
+        ch(base.b(), overlay.b()),
+    )
+}
+
 fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
     let t = t.clamp(0.0, 1.0);
     let mix = |x: u8, y: u8| -> u8 { ((x as f32) + (y as f32 - x as f32) * t).round() as u8 };
@@ -2602,7 +3646,10 @@ fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
 
 fn draw_search_icon(painter: &egui::Painter, rect: egui::Rect, col: egui::Color32) {
     let stroke = egui::Stroke::new(1.4_f32, col);
-    let c = egui::pos2(rect.left() + rect.width() * 0.42, rect.top() + rect.height() * 0.42);
+    let c = egui::pos2(
+        rect.left() + rect.width() * 0.42,
+        rect.top() + rect.height() * 0.42,
+    );
     let r = rect.width() * 0.30;
     painter.circle_stroke(c, r, stroke);
     painter.line_segment(
@@ -2617,8 +3664,20 @@ fn draw_search_icon(painter: &egui::Painter, rect: egui::Rect, col: egui::Color3
 fn draw_tab_icon(painter: &egui::Painter, tab: Tab, r: egui::Rect, col: egui::Color32) {
     let stroke = egui::Stroke::new(1.5_f32, col);
     match tab {
+        Tab::Appearance => {
+            // Minimalist sparkle / palette prism diamond
+            let c = r.center();
+            let rad = r.width() * 0.44;
+            let pts = vec![
+                egui::pos2(c.x, c.y - rad),
+                egui::pos2(c.x + rad * 0.78, c.y),
+                egui::pos2(c.x, c.y + rad),
+                egui::pos2(c.x - rad * 0.78, c.y),
+            ];
+            painter.add(egui::Shape::closed_line(pts, stroke));
+            painter.circle_filled(c, 2.0, col);
+        }
         Tab::Library => {
-            // Minimal layered gallery frame
             let outer = r.shrink(1.0);
             painter.rect_stroke(outer, egui::Rounding::same(3.0), stroke);
             painter.circle_filled(
@@ -2642,39 +3701,56 @@ fn draw_tab_icon(painter: &egui::Painter, tab: Tab, r: egui::Rect, col: egui::Co
             );
         }
         Tab::Transitions => {
-            // Concentric motion rings
             painter.circle_stroke(r.center(), r.width() * 0.42, stroke);
             painter.circle_stroke(r.center(), r.width() * 0.18, stroke);
         }
         Tab::General => {
-            // Minimal horizontal sliders (2 lines + 2 knobs)
             let y1 = r.top() + r.height() * 0.32;
             let y2 = r.top() + r.height() * 0.68;
-            painter.line_segment([egui::pos2(r.left() + 1.0, y1), egui::pos2(r.right() - 1.0, y1)], stroke);
-            painter.line_segment([egui::pos2(r.left() + 1.0, y2), egui::pos2(r.right() - 1.0, y2)], stroke);
+            painter.line_segment(
+                [egui::pos2(r.left() + 1.0, y1), egui::pos2(r.right() - 1.0, y1)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(r.left() + 1.0, y2), egui::pos2(r.right() - 1.0, y2)],
+                stroke,
+            );
             painter.circle_filled(egui::pos2(r.left() + r.width() * 0.34, y1), 2.4, col);
             painter.circle_filled(egui::pos2(r.left() + r.width() * 0.68, y2), 2.4, col);
         }
     }
 }
 
-/// Miniature vector transition preview inside a tile (static crisp rest frame when `phase == 0.0`,
-/// smooth loop ONLY while hovered).
 fn draw_transition_preview(
     painter: &egui::Painter,
     canvas: egui::Rect,
+    pal: ThemePalette,
     kind: TransitionKind,
     phase: f32,
     selected: bool,
 ) {
-    let p = if phase > 0.0 { ease_out_cubic(phase) } else { 0.48 };
-    let old_col = egui::Color32::from_rgb(24, 28, 36);
-    let new_col = if selected {
-        COL_ACCENT.linear_multiply(0.52)
+    let p = if phase > 0.0 {
+        ease_out_cubic(phase)
     } else {
-        egui::Color32::from_rgb(58, 76, 114)
+        0.48
     };
-    let hi_col = if selected { COL_ACCENT } else { COL_TEXT.linear_multiply(0.75) };
+    let old_col = if pal.is_light {
+        egui::Color32::from_rgb(230, 236, 246)
+    } else {
+        egui::Color32::from_rgb(20, 24, 34)
+    };
+    let new_col = if selected {
+        pal.accent.linear_multiply(0.55)
+    } else if pal.is_light {
+        mix_opaque(old_col, pal.accent, 0.32)
+    } else {
+        mix_opaque(old_col, pal.accent, 0.34)
+    };
+    let hi_col = if selected {
+        pal.accent
+    } else {
+        pal.text.linear_multiply(0.75)
+    };
 
     painter.rect_filled(canvas, egui::Rounding::same(7.0), old_col);
     let clipped = painter.with_clip_rect(canvas);
@@ -2698,7 +3774,11 @@ fn draw_transition_preview(
             clipped.circle_filled(c, rad, new_col);
             clipped.circle_stroke(c, rad, egui::Stroke::new(1.5_f32, hi_col));
             if rad > 7.0 {
-                clipped.circle_stroke(c, rad - 5.0, egui::Stroke::new(1.0_f32, hi_col.linear_multiply(0.45)));
+                clipped.circle_stroke(
+                    c,
+                    rad - 5.0,
+                    egui::Stroke::new(1.0_f32, hi_col.linear_multiply(0.45)),
+                );
             }
         }
         TransitionKind::Circle => {
@@ -2718,7 +3798,10 @@ fn draw_transition_preview(
             pts.push(egui::pos2(canvas.left(), canvas.bottom()));
             clipped.add(egui::Shape::convex_polygon(pts, new_col, egui::Stroke::NONE));
             clipped.line_segment(
-                [egui::pos2(edge_x, canvas.top()), egui::pos2(edge_x, canvas.bottom())],
+                [
+                    egui::pos2(edge_x, canvas.top()),
+                    egui::pos2(edge_x, canvas.bottom()),
+                ],
                 egui::Stroke::new(1.0_f32, hi_col.linear_multiply(0.55)),
             );
         }
@@ -2733,7 +3816,10 @@ fn draw_transition_preview(
             ];
             clipped.add(egui::Shape::convex_polygon(poly, new_col, egui::Stroke::NONE));
             clipped.line_segment(
-                [egui::pos2(x_top, canvas.top()), egui::pos2(x_bot, canvas.bottom())],
+                [
+                    egui::pos2(x_top, canvas.top()),
+                    egui::pos2(x_bot, canvas.bottom()),
+                ],
                 egui::Stroke::new(1.3_f32, hi_col),
             );
         }
@@ -2776,14 +3862,14 @@ fn draw_transition_preview(
     painter.rect_stroke(
         canvas,
         egui::Rounding::same(7.0),
-        egui::Stroke::new(1.0_f32, COL_BORDER_SUBTLE),
+        egui::Stroke::new(1.0_f32, pal.border_subtle),
     );
 }
 
-/// Miniature picker-style preview (animates gently ONLY while hovered).
 fn draw_style_preview(
     painter: &egui::Painter,
     canvas: egui::Rect,
+    pal: ThemePalette,
     style: PickerStyle,
     edges: CardEdges,
     phase: f32,
@@ -2802,17 +3888,24 @@ fn draw_style_preview(
         CardEdges::Framed => 5.0,
     };
 
+    let hero_base = mix_opaque(egui::Color32::from_rgb(38, 48, 72), pal.accent, 0.42);
+    let side_base = if pal.is_light {
+        egui::Color32::from_rgb(156, 168, 192)
+    } else {
+        egui::Color32::from_rgb(40, 47, 64)
+    };
+
     let draw_mini_card = |cx: f32, cy: f32, cw: f32, ch: f32, alpha: f32, is_hero: bool| {
         let r = egui::Rect::from_center_size(egui::pos2(cx, cy), egui::vec2(cw, ch));
         let fill = if is_hero {
-            egui::Color32::from_rgb(66, 86, 128).linear_multiply(alpha)
+            hero_base.linear_multiply(alpha)
         } else {
-            egui::Color32::from_rgb(38, 44, 58).linear_multiply(alpha)
+            side_base.linear_multiply(alpha)
         };
         let stroke = if is_hero && accent_hero {
-            egui::Stroke::new(1.2_f32, COL_ACCENT)
+            egui::Stroke::new(1.25_f32, pal.accent)
         } else if edges == CardEdges::Framed {
-            egui::Stroke::new(1.0_f32, COL_BORDER.linear_multiply(alpha))
+            egui::Stroke::new(1.0_f32, pal.border.linear_multiply(alpha))
         } else {
             egui::Stroke::NONE
         };
@@ -2870,7 +3963,9 @@ fn draw_style_preview(
                 let cw = slim_w + (open_w - slim_w) * exp_f;
                 let first = a.min(1.0);
                 let rest = (a - 1.0).max(0.0);
-                let cx = c.x + off.signum() * (first * (0.5 * (open_w + slim_w) + gap) + rest * (slim_w + gap));
+                let cx = c.x
+                    + off.signum()
+                        * (first * (0.5 * (open_w + slim_w) + gap) + rest * (slim_w + gap));
                 let alpha = (0.45 + 0.55 * exp_f).clamp(0.32, 1.0);
                 draw_mini_card(cx, c.y, cw, ch, alpha, a < 0.45);
             }
@@ -2933,9 +4028,25 @@ mod tests {
 
     #[test]
     fn tab_cycle_wraps_cleanly() {
+        assert_eq!(Tab::Appearance.next(), Tab::Library);
         assert_eq!(Tab::Library.next(), Tab::Transitions);
         assert_eq!(Tab::Transitions.next(), Tab::General);
-        assert_eq!(Tab::General.next(), Tab::Library);
-        assert_eq!(Tab::Library.prev(), Tab::General);
+        assert_eq!(Tab::General.next(), Tab::Appearance);
+        assert_eq!(Tab::Appearance.prev(), Tab::General);
+    }
+
+    #[test]
+    fn all_four_themes_build_distinct_palettes() {
+        let dark = ThemePalette::from_config(SettingsTheme::Dark, AccentPreset::SpectralIndigo);
+        let oled = ThemePalette::from_config(SettingsTheme::OledDark, AccentPreset::SpectralIndigo);
+        let light = ThemePalette::from_config(SettingsTheme::Light, AccentPreset::SpectralIndigo);
+        let glass =
+            ThemePalette::from_config(SettingsTheme::Hyperglass, AccentPreset::SpectralIndigo);
+
+        assert_eq!(oled.bg, egui::Color32::from_rgb(0, 0, 0));
+        assert!(light.is_light && !dark.is_light);
+        assert!(glass.is_glass && glass.surface.a() < 255);
+        assert_ne!(dark.bg, oled.bg);
+        assert_ne!(dark.bg, light.bg);
     }
 }

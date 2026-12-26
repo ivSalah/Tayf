@@ -1,6 +1,11 @@
-use crate::config::{AppConfig, AppLanguage, BackdropMode, CardEdges, PickerStyle, SourceMode, TransitionKind};
+use crate::config::{
+    AppConfig, AppLanguage, BackdropMode, CardEdges, PickerStyle, SettingsTheme, SourceMode,
+    TransitionKind, WeMonitorMode,
+};
 use crate::daemon::open_or_focus_settings;
-use crate::i18n::{backdrop_label, style_label, tr, transition_label, wh_sort_label};
+use crate::i18n::{
+    backdrop_label, style_label, tr, transition_label, we_monitor_mode_label, wh_sort_label,
+};
 use crate::motion::{
     ease_out_cubic, expand_bezier, project_momentum_target, Spring1D, SpringColor,
     EXPAND_DURATION_SECS, MOMENTUM_DECAY_LAMBDA, OMEGA_ACCENT, OMEGA_CLOSE, OMEGA_HOVER,
@@ -18,12 +23,15 @@ use crate::wallhaven::{
     download_bytes, download_preview_bytes, download_to_folder_with_progress,
     find_existing_download, search_wallhaven, WallhavenEntry,
 };
-use crate::wallpaper_engine::{scan_wallpaper_engine, WeEntry};
+use crate::wallpaper_engine::{
+    detect_active_we_wallpaper_id, is_wallpaper_engine_running, scan_wallpaper_engine, WeEntry,
+};
 use crate::win_util::{
     blur_wallpaper_for_backdrop, current_memory_mb, decode_image_bytes_wic, decode_image_file_wic,
-    enum_monitors, extract_vibrant_accent, get_desktop_wallpaper_position,
-    get_wallpaper_for_monitor, init_dpi_and_com, list_local_wallpapers, monitor_at_cursor,
-    play_ui_sound, to_wide_null, window_dpi_scale, ComGuard, DesktopWallpaperPosition, MonitorRect,
+    enum_monitors, expected_prepared_wallpaper_path, extract_vibrant_accent,
+    get_desktop_wallpaper_position, get_wallpaper_for_monitor, init_dpi_and_com,
+    list_local_wallpapers, monitor_at_cursor, play_ui_sound, to_wide_null,
+    transcoded_wallpaper_path, window_dpi_scale, ComGuard, DesktopWallpaperPosition, MonitorRect,
     RgbaImage, UiSound, WicDecoderSession, DEFAULT_ACCENT,
 };
 use std::cell::RefCell;
@@ -91,11 +99,192 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-// Calm design palette tokens
+// Calm design palette tokens (base values refined per SettingsTheme)
 const RGB_SURFACE: (f32, f32, f32) = (23.0 / 255.0, 25.0 / 255.0, 30.0 / 255.0);  // #17191E
 const RGB_BORDER: (f32, f32, f32) = (38.0 / 255.0, 42.0 / 255.0, 50.0 / 255.0);   // #262A32
 const RGB_TEXT: (f32, f32, f32) = (236.0 / 255.0, 238.0 / 255.0, 242.0 / 255.0);  // #ECEEF2
 const RGB_MUTED: (f32, f32, f32) = (154.0 / 255.0, 161.0 / 255.0, 173.0 / 255.0); // #9AA1AD
+
+struct PickerChromeTheme {
+    surface: (f32, f32, f32),
+    border: (f32, f32, f32),
+    surface_alpha_dim: f32,
+    surface_alpha_clear: f32,
+    border_alpha: f32,
+    hover_alpha: f32,
+}
+
+fn picker_chrome_theme(theme: SettingsTheme) -> PickerChromeTheme {
+    match theme {
+        SettingsTheme::Dark => PickerChromeTheme {
+            surface: RGB_SURFACE,
+            border: RGB_BORDER,
+            surface_alpha_dim: 0.84,
+            surface_alpha_clear: 0.90,
+            border_alpha: 0.94,
+            hover_alpha: 0.08,
+        },
+        SettingsTheme::OledDark => PickerChromeTheme {
+            surface: (7.0 / 255.0, 8.0 / 255.0, 11.0 / 255.0),
+            border: (30.0 / 255.0, 34.0 / 255.0, 44.0 / 255.0),
+            surface_alpha_dim: 0.92,
+            surface_alpha_clear: 0.95,
+            border_alpha: 0.96,
+            hover_alpha: 0.10,
+        },
+        SettingsTheme::Light => PickerChromeTheme {
+            surface: (34.0 / 255.0, 40.0 / 255.0, 54.0 / 255.0),
+            border: (92.0 / 255.0, 106.0 / 255.0, 134.0 / 255.0),
+            surface_alpha_dim: 0.78,
+            surface_alpha_clear: 0.84,
+            border_alpha: 0.82,
+            hover_alpha: 0.12,
+        },
+        SettingsTheme::Hyperglass => PickerChromeTheme {
+            surface: (20.0 / 255.0, 29.0 / 255.0, 52.0 / 255.0),
+            border: (132.0 / 255.0, 168.0 / 255.0, 240.0 / 255.0),
+            surface_alpha_dim: 0.68,
+            surface_alpha_clear: 0.74,
+            border_alpha: 0.44,
+            hover_alpha: 0.14,
+        },
+    }
+}
+
+fn is_wallpaper_cache_path(p: &std::path::Path) -> bool {
+    let s = p.to_string_lossy().to_ascii_lowercase();
+    s.contains("\\wallpapercache\\") || s.contains("/wallpapercache/")
+}
+
+/// Finds the exact filtered card index matching the current monitor's active static wallpaper,
+/// handling raw Windows paths, Tayf's transcoded `WallpaperCache\<hash>.jpg` paths,
+/// per-monitor history (`last_wallpapers_by_monitor`), and `last_wallpaper` fallback.
+fn find_matching_local_item(
+    all_items: &[PickerItem],
+    filtered: &[usize],
+    live_wp: Option<&std::path::Path>,
+    mon_saved: Option<&str>,
+    last_wp: &str,
+) -> Option<usize> {
+    let trans_path = transcoded_wallpaper_path();
+    let live_is_transcoded = live_wp.is_some_and(|lw| {
+        lw.to_string_lossy()
+            .eq_ignore_ascii_case(&trans_path.to_string_lossy())
+    });
+    let live_is_cache = live_wp.is_some_and(is_wallpaper_cache_path);
+
+    // 1. Direct match against Windows' real current wallpaper path for this monitor.
+    if let Some(lw) = live_wp.filter(|_| !live_is_transcoded && !live_is_cache) {
+        let lw_str = lw.to_string_lossy();
+        if let Some(pos) = filtered.iter().position(|&idx| {
+            all_items[idx]
+                .full_path
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&lw_str)
+        }) {
+            return Some(pos);
+        }
+    }
+
+    // 2. If Windows points to Tayf's transcoded WallpaperCache JPEG, verify per-monitor/last path
+    //    via O(1) expected-cache hash match before scanning folder entries.
+    if let Some(lw) = live_wp.filter(|_| live_is_cache) {
+        let lw_str = lw.to_string_lossy();
+        for cand in [mon_saved, Some(last_wp).filter(|s| !s.is_empty())]
+            .into_iter()
+            .flatten()
+        {
+            if expected_prepared_wallpaper_path(std::path::Path::new(cand))
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&lw_str)
+            {
+                if let Some(pos) = filtered.iter().position(|&idx| {
+                    all_items[idx]
+                        .full_path
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(cand)
+                }) {
+                    return Some(pos);
+                }
+            }
+        }
+        // Fallback hash check for moderate folders (e.g., if applied before config tracked per-monitor).
+        if filtered.len() <= 600 {
+            if let Some(pos) = filtered.iter().position(|&idx| {
+                expected_prepared_wallpaper_path(&all_items[idx].full_path)
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&lw_str)
+            }) {
+                return Some(pos);
+            }
+        }
+    }
+
+    // 3. Fallback to per-monitor saved original path (when Windows only reports TranscodedWallpaper),
+    //    then global `last_wallpaper` — ONLY when live_wp is absent/transcoded/cache so we NEVER
+    //    override a newer wallpaper the user set outside Tayf!
+    if live_wp.is_none() || live_is_transcoded || live_is_cache {
+        for cand in [mon_saved, Some(last_wp).filter(|s| !s.is_empty())]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(pos) = filtered.iter().position(|&idx| {
+                all_items[idx]
+                    .full_path
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(cand)
+            }) {
+                return Some(pos);
+            }
+        }
+    }
+
+    None
+}
+
+/// Finds the exact filtered card index matching the active Wallpaper Engine wallpaper on this monitor
+/// using both WE's own `config.json` active ID and Tayf's persisted `last_we_wallpaper`.
+fn find_matching_we_item(
+    all_items: &[PickerItem],
+    filtered: &[usize],
+    active_we_id: Option<&str>,
+    last_we_proj: &str,
+) -> Option<usize> {
+    if let Some(id) = active_we_id.filter(|s| !s.is_empty()) {
+        if let Some(pos) = filtered
+            .iter()
+            .position(|&idx| all_items[idx].we_id.eq_ignore_ascii_case(id))
+        {
+            return Some(pos);
+        }
+    }
+    let last_clean = last_we_proj.trim();
+    if !last_clean.is_empty() {
+        let norm_last = last_clean.replace('/', "\\");
+        if let Some(pos) = filtered.iter().position(|&idx| {
+            all_items[idx]
+                .we_project_json
+                .to_string_lossy()
+                .replace('/', "\\")
+                .eq_ignore_ascii_case(&norm_last)
+        }) {
+            return Some(pos);
+        }
+        if let Some(dir_id) = std::path::Path::new(&norm_last)
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy())
+        {
+            if let Some(pos) = filtered
+                .iter()
+                .position(|&idx| all_items[idx].we_id.eq_ignore_ascii_case(&dir_id))
+            {
+                return Some(pos);
+            }
+        }
+    }
+    None
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1821,15 +2010,17 @@ fn run_picker_loop(
             return PickerExitAction::None;
         };
 
+        let chrome_theme = picker_chrome_theme(cfg.settings_theme);
+        let preset_accent = cfg.accent_preset.picker_rgba_f32();
         let make_brushes = |rt: &ID2D1RenderTarget| {
-            let s = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: RGB_SURFACE.0, g: RGB_SURFACE.1, b: RGB_SURFACE.2, a: 0.88 }, None).ok()?;
-            let b = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: RGB_BORDER.0, g: RGB_BORDER.1, b: RGB_BORDER.2, a: 0.95 }, None).ok()?;
+            let s = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: chrome_theme.surface.0, g: chrome_theme.surface.1, b: chrome_theme.surface.2, a: chrome_theme.surface_alpha_clear }, None).ok()?;
+            let b = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: chrome_theme.border.0, g: chrome_theme.border.1, b: chrome_theme.border.2, a: chrome_theme.border_alpha }, None).ok()?;
             let t = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: RGB_TEXT.0, g: RGB_TEXT.1, b: RGB_TEXT.2, a: 0.98 }, None).ok()?;
             let m = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: RGB_MUTED.0, g: RGB_MUTED.1, b: RGB_MUTED.2, a: 0.90 }, None).ok()?;
-            let a = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: DEFAULT_ACCENT[0], g: DEFAULT_ACCENT[1], b: DEFAULT_ACCENT[2], a: 0.90 }, None).ok()?;
-            let af = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: DEFAULT_ACCENT[0], g: DEFAULT_ACCENT[1], b: DEFAULT_ACCENT[2], a: 0.20 }, None).ok()?;
+            let a = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: preset_accent[0], g: preset_accent[1], b: preset_accent[2], a: 0.90 }, None).ok()?;
+            let af = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: preset_accent[0], g: preset_accent[1], b: preset_accent[2], a: 0.22 }, None).ok()?;
             let sh = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.45 }, None).ok()?;
-            let hf = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.08 }, None).ok()?;
+            let hf = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: chrome_theme.hover_alpha }, None).ok()?;
             let st = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.96, g: 0.79, b: 0.42, a: 0.98 }, None).ok()?;
             Some((s, b, t, m, a, af, sh, hf, st))
         };
@@ -1946,21 +2137,56 @@ fn run_picker_loop(
             *base = cur.clone();
         };
 
+        let active_mon_idx = all_monitors
+            .iter()
+            .position(|m| m.bounds.left == mon.bounds.left && m.bounds.top == mon.bounds.top);
+        let mon_key = format!("{},{}", mon.bounds.left, mon.bounds.top);
+        let mon_saved_wp = cfg.last_wallpapers_by_monitor.get(&mon_key).cloned();
+
+        // Ultra-fast (< 0.5 ms) synchronous active wallpaper identity check BEFORE workers return,
+        // eliminating the race condition where Frame 1 selected item #0 before `sharp_rx` arrived!
+        let we_running_on_open = is_wallpaper_engine_running();
+        let live_wp_on_open = get_wallpaper_for_monitor(mon.bounds);
+        let mut active_we_id_on_open = if cfg.source_mode == SourceMode::WallpaperEngine || we_running_on_open {
+            detect_active_we_wallpaper_id(&cfg.we_exe_path, active_mon_idx.unwrap_or(0))
+        } else {
+            None
+        };
+        let folder_norm_lc = cfg.wallpaper_folder.trim().replace('/', "\\").to_ascii_lowercase();
+        let expected_local_wp_in_folder = cfg.source_mode == SourceMode::Local
+            && !we_running_on_open
+            && !folder_norm_lc.is_empty()
+            && (live_wp_on_open.as_ref().is_some_and(|p| is_wallpaper_cache_path(p))
+                || [
+                    live_wp_on_open
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned()),
+                    mon_saved_wp.clone(),
+                    (!cfg.last_wallpaper.is_empty()).then(|| cfg.last_wallpaper.clone()),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|cand| cand.replace('/', "\\").to_ascii_lowercase().starts_with(&folder_norm_lc)));
+
         // 2. Background current-monitor wallpaper & cached blurred backdrop loader.
-        // Decodes each monitor's wallpaper ONCE (sharing `Arc<RgbaImage>` with zero extra copy
-        // between `sharp_tx`, `blur_wallpaper_for_backdrop`, and `predecoded_old_slot`).
+        // Smart optimization: only decodes 4K backdrop / runs Gaussian blur when actually needed
+        // (Blurred/Wallpaper backdrop OR Local open zoom-out), spawning lazily on `B` otherwise!
         let predecoded_old_slot: Arc<Mutex<Option<PredecodedOldMonitors>>> = Arc::new(Mutex::new(None));
         let (sharp_tx, sharp_rx) = mpsc::channel::<(Arc<RgbaImage>, Option<PathBuf>, DesktopWallpaperPosition)>();
         let (blur_tx, blur_rx) = mpsc::channel::<RgbaImage>();
-        {
-            let slot = predecoded_old_slot.clone();
+        let mut backdrop_worker_started = false;
+        let spawn_backdrop_worker = |backdrop_mode: BackdropMode,
+                                     sharp_tx: Sender<(Arc<RgbaImage>, Option<PathBuf>, DesktopWallpaperPosition)>,
+                                     blur_tx: Sender<RgbaImage>,
+                                     slot: Arc<Mutex<Option<PredecodedOldMonitors>>>| {
             let mon_rects: Vec<RECT> = all_monitors.iter().map(|m| m.bounds).collect();
             let active_bounds = mon.bounds;
-            let backdrop_decode_w = if cfg.backdrop_mode == BackdropMode::Wallpaper {
+            let backdrop_decode_w = if backdrop_mode == BackdropMode::Wallpaper {
                 max_mon_w
             } else {
                 max_mon_w.min(1600)
             };
+            let need_blur = backdrop_mode == BackdropMode::Blurred;
             std::thread::spawn(move || {
                 let _com = ComGuard::new();
                 let wic = WicDecoderSession::new();
@@ -2000,14 +2226,25 @@ fn run_picker_loop(
                         }
                     }
                 }
-                if let Some(idx) = active_idx_for_blur {
-                    let blurred = blur_wallpaper_for_backdrop(&decoded[idx].1);
-                    let _ = blur_tx.send(blurred);
+                if need_blur {
+                    if let Some(idx) = active_idx_for_blur {
+                        let blurred = blur_wallpaper_for_backdrop(&decoded[idx].1);
+                        let _ = blur_tx.send(blurred);
+                    }
                 }
                 if let Ok(mut guard) = slot.lock() {
                     *guard = Some(decoded);
                 }
             });
+        };
+        if cfg.backdrop_mode != BackdropMode::Transparent || expected_local_wp_in_folder {
+            backdrop_worker_started = true;
+            spawn_backdrop_worker(
+                cfg.backdrop_mode,
+                sharp_tx.clone(),
+                blur_tx.clone(),
+                predecoded_old_slot.clone(),
+            );
         }
 
         let predecoded_new_slot: Arc<Mutex<Option<PredecodedTransition>>> = Arc::new(Mutex::new(None));
@@ -2054,7 +2291,8 @@ fn run_picker_loop(
 
         let mut sharp_backdrop: Option<(ID3D11ShaderResourceView, u32, u32, u32, u32)> = None;
         let mut blurred_backdrop: Option<(ID3D11ShaderResourceView, u32, u32, u32, u32)> = None;
-        let mut active_desktop_wp_path: Option<PathBuf> = None;
+        let mut blur_worker_spawned = cfg.backdrop_mode == BackdropMode::Blurred && backdrop_worker_started;
+        let mut active_desktop_wp_path: Option<PathBuf> = live_wp_on_open.clone();
         let mut open_focused_current_wp = false;
 
         let mut all_items: Vec<PickerItem> = Vec::new();
@@ -2083,7 +2321,7 @@ fn run_picker_loop(
         let mut hero_tilt_y = Spring1D::new(0.0, OMEGA_HOVER);
         let mut hero_sheen = Spring1D::new(0.0, OMEGA_HOVER);
 
-        let mut accent_spring = SpringColor::new(DEFAULT_ACCENT, OMEGA_ACCENT);
+        let mut accent_spring = SpringColor::new(preset_accent, OMEGA_ACCENT);
         let mut expand_state: Option<ExpandState> = None;
 
         // Feature 1 (Peek): Hold Space to smoothly preview selected wallpaper full screen
@@ -2129,10 +2367,6 @@ fn run_picker_loop(
         let mut pending_close: Option<PendingClose> = None;
         let mut running = true;
         let mut msg = MSG::default();
-
-        let active_mon_idx = all_monitors
-            .iter()
-            .position(|m| m.bounds.left == mon.bounds.left && m.bounds.top == mon.bounds.top);
 
         // Unpack verified non-overlapping responsive layout rects.
         let cx = layout.cx;
@@ -2582,7 +2816,7 @@ fn run_picker_loop(
                                 resolution_label: String::new(),
                                 img_w: 16,
                                 img_h: 9,
-                                accent: DEFAULT_ACCENT,
+                                accent: preset_accent,
                                 srv: None,
                                 thumb_state: ThumbState::Unloaded,
                                 hd_state: HdState::Idle,
@@ -2595,27 +2829,28 @@ fn run_picker_loop(
                         } else {
                             LoadState::Ready
                         };
-                        let mut matched_pos = None;
-                        if let Some(ref live_wp) = active_desktop_wp_path {
-                            let live_str = live_wp.to_string_lossy();
-                            matched_pos = filtered_indices.iter().position(|&idx| {
-                                all_items[idx]
-                                    .full_path
-                                    .to_string_lossy()
-                                    .eq_ignore_ascii_case(&live_str)
-                            });
-                        }
-                        if matched_pos.is_none() && !cfg.last_wallpaper.is_empty() {
-                            matched_pos = filtered_indices.iter().position(|&idx| {
-                                all_items[idx]
-                                    .full_path
-                                    .to_string_lossy()
-                                    .eq_ignore_ascii_case(&cfg.last_wallpaper)
-                            });
-                        }
+                        let matched_pos = find_matching_local_item(
+                            &all_items,
+                            &filtered_indices,
+                            active_desktop_wp_path.as_deref(),
+                            mon_saved_wp.as_deref(),
+                            &cfg.last_wallpaper,
+                        );
                         if let Some(pos) = matched_pos {
                             scroll_spring.snap(pos as f32);
-                            open_focused_current_wp = true;
+                            open_focused_current_wp = !we_running_on_open;
+                            if open_focused_current_wp && !backdrop_worker_started {
+                                backdrop_worker_started = true;
+                                blur_worker_spawned = cfg.backdrop_mode == BackdropMode::Blurred;
+                                spawn_backdrop_worker(
+                                    cfg.backdrop_mode,
+                                    sharp_tx.clone(),
+                                    blur_tx.clone(),
+                                    predecoded_old_slot.clone(),
+                                );
+                            }
+                        } else {
+                            open_focused_current_wp = false;
                         }
                         if !filtered_indices.is_empty() {
                             let ci = wrap_mod(scroll_spring.target.round() as i32, filtered_indices.len());
@@ -2645,7 +2880,7 @@ fn run_picker_loop(
                                 resolution_label: e.wall_type.badge().to_string(),
                                 img_w: 16,
                                 img_h: 9,
-                                accent: DEFAULT_ACCENT,
+                                accent: preset_accent,
                                 srv: None,
                                 thumb_state: if has_preview {
                                     ThumbState::Unloaded
@@ -2662,6 +2897,21 @@ fn run_picker_loop(
                         } else {
                             LoadState::Ready
                         };
+                        // Auto-select the user's currently active Wallpaper Engine wallpaper on open!
+                        if active_we_id_on_open.is_none() {
+                            active_we_id_on_open =
+                                detect_active_we_wallpaper_id(&cfg.we_exe_path, active_mon_idx.unwrap_or(0));
+                        }
+                        let matched_we = find_matching_we_item(
+                            &all_items,
+                            &filtered_indices,
+                            active_we_id_on_open.as_deref(),
+                            &cfg.last_we_wallpaper,
+                        );
+                        if let Some(pos) = matched_we {
+                            scroll_spring.snap(pos as f32);
+                        }
+                        open_focused_current_wp = false;
                         bg_dirty = true;
                     }
                     SourceMsg::WallhavenEntries { gen_id, page, entries } if gen_id == active_gen => {
@@ -2685,7 +2935,7 @@ fn run_picker_loop(
                                 resolution_label: e.resolution,
                                 img_w: 16,
                                 img_h: 9,
-                                accent: DEFAULT_ACCENT,
+                                accent: preset_accent,
                                 srv: None,
                                 thumb_state: ThumbState::Queued,
                                 hd_state: HdState::Idle,
@@ -2698,6 +2948,7 @@ fn run_picker_loop(
                         } else {
                             LoadState::Ready
                         };
+                        open_focused_current_wp = false;
                         bg_dirty = true;
                     }
                     SourceMsg::WallhavenThumb { gen_id, index, img, accent } if gen_id == active_gen => {
@@ -2799,7 +3050,8 @@ fn run_picker_loop(
             }
 
             // 4. Center-priority windowed on-demand local thumbnail scheduling + O(1)-cadence VRAM eviction.
-            let mut thumbs_pending = matches!(load_state, LoadState::Loading) || sharp_backdrop.is_none();
+            let mut thumbs_pending = matches!(load_state, LoadState::Loading)
+                || (backdrop_worker_started && sharp_backdrop.is_none());
             if cfg.source_mode == SourceMode::Wallhaven && !filtered_indices.is_empty() {
                 let count = filtered_indices.len();
                 let center = wrap_mod(scroll_spring.target.round() as i32, count);
@@ -3143,21 +3395,47 @@ fn run_picker_loop(
                             queue_cfg_save(cfg, baseline_cfg);
                         } else if show_mon_pill && rect_contains(mon_pill_rect, mx, my) {
                             is_searching = false;
-                            let next = if cfg.target_monitor < 0 {
-                                0
-                            } else if (cfg.target_monitor + 1) as usize >= mon_count {
-                                -1
+                            if cfg.source_mode == SourceMode::WallpaperEngine
+                                && cfg.we_monitor_mode != WeMonitorMode::FollowGlobal
+                            {
+                                cfg.we_monitor_mode = match cfg.we_monitor_mode {
+                                    WeMonitorMode::All => WeMonitorMode::ActiveMonitor,
+                                    WeMonitorMode::ActiveMonitor => WeMonitorMode::PrimaryOnly,
+                                    WeMonitorMode::PrimaryOnly => WeMonitorMode::FollowGlobal,
+                                    WeMonitorMode::FollowGlobal => WeMonitorMode::All,
+                                };
+                                queue_cfg_save(cfg, baseline_cfg);
+                                toast_text = format!(
+                                    "WE · {}",
+                                    we_monitor_mode_label(cfg.language, cfg.we_monitor_mode)
+                                );
+                                toast_until = Instant::now() + Duration::from_millis(1200);
                             } else {
-                                cfg.target_monitor + 1
-                            };
-                            cfg.target_monitor = next;
-                            queue_cfg_save(cfg, baseline_cfg);
-                            toast_text = if next < 0 {
-                                format!("Target · All Monitors ({mon_count})")
-                            } else {
-                                format!("Target · Monitor {}", next + 1)
-                            };
-                            toast_until = Instant::now() + Duration::from_millis(1100);
+                                let next = if cfg.target_monitor < 0 {
+                                    0
+                                } else if (cfg.target_monitor + 1) as usize >= mon_count {
+                                    -1
+                                } else {
+                                    cfg.target_monitor + 1
+                                };
+                                cfg.target_monitor = next;
+                                queue_cfg_save(cfg, baseline_cfg);
+                                toast_text = if next < 0 {
+                                    format!(
+                                        "{} · {} ({mon_count})",
+                                        tr(cfg.language, "Target", "الهدف"),
+                                        tr(cfg.language, "All Monitors", "كل الشاشات")
+                                    )
+                                } else {
+                                    format!(
+                                        "{} · {} {}",
+                                        tr(cfg.language, "Target", "الهدف"),
+                                        tr(cfg.language, "Monitor", "الشاشة"),
+                                        next + 1
+                                    )
+                                };
+                                toast_until = Instant::now() + Duration::from_millis(1100);
+                            }
                         } else if !search_query.is_empty() && rect_contains(search_clear_rect, mx, my) {
                             search_query.clear();
                             is_searching = false;
@@ -4019,6 +4297,37 @@ fn run_picker_loop(
                                 ignore_next_char = true;
                                 cfg.backdrop_mode = cfg.backdrop_mode.next();
                                 cfg.background_blur = cfg.backdrop_mode == BackdropMode::Blurred;
+                                if cfg.backdrop_mode != BackdropMode::Transparent && !backdrop_worker_started {
+                                    backdrop_worker_started = true;
+                                    blur_worker_spawned = cfg.backdrop_mode == BackdropMode::Blurred;
+                                    spawn_backdrop_worker(
+                                        cfg.backdrop_mode,
+                                        sharp_tx.clone(),
+                                        blur_tx.clone(),
+                                        predecoded_old_slot.clone(),
+                                    );
+                                } else if cfg.backdrop_mode == BackdropMode::Blurred
+                                    && blurred_backdrop.is_none()
+                                    && !blur_worker_spawned
+                                {
+                                    blur_worker_spawned = true;
+                                    let slot_c = predecoded_old_slot.clone();
+                                    let btx = blur_tx.clone();
+                                    let ab = mon.bounds;
+                                    std::thread::spawn(move || {
+                                        let src_img = slot_c.lock().ok().and_then(|g| {
+                                            g.as_ref().and_then(|list| {
+                                                list.iter()
+                                                    .find(|(r, _)| r.left == ab.left && r.top == ab.top)
+                                                    .or_else(|| list.first())
+                                                    .map(|(_, img)| Arc::clone(img))
+                                            })
+                                        });
+                                        if let Some(img) = src_img {
+                                            let _ = btx.send(blur_wallpaper_for_backdrop(&img));
+                                        }
+                                    });
+                                }
                                 queue_cfg_save(cfg, baseline_cfg);
                                 toast_text = format!(
                                     "{} · {}",
@@ -4226,7 +4535,14 @@ fn run_picker_loop(
                     // shader to reveal the LIVE 16:9 Wallpaper Engine scene — NEVER stretches 1:1
                     // square preview.jpg across the screen!).
                     let pre_old = predecoded_old_slot.lock().ok().and_then(|mut g| g.take());
-                    spawn_we_live_reveal_async(cfg.clone(), exe, proj_json, mon_override, pre_old);
+                    spawn_we_live_reveal_async(
+                        cfg.clone(),
+                        exe,
+                        proj_json,
+                        active_mon_idx,
+                        mon_override,
+                        pre_old,
+                    );
                     dismiss_spring.pos = cur_vis_alpha.clamp(0.05, 1.0);
                     dismiss_spring.vel = 0.0;
                     dismiss_spring.set_target(0.0);
@@ -4239,7 +4555,12 @@ fn run_picker_loop(
                         &mut last_predecoded_path,
                     );
                 } else {
-                    toast_text = "Wallpaper Engine not found (check Settings)".into();
+                    toast_text = tr(
+                        cfg.language,
+                        "Wallpaper Engine not found (check Settings)",
+                        "لم يتم العثور على Wallpaper Engine (راجع الإعدادات)",
+                    )
+                    .into();
                     toast_until = Instant::now() + Duration::from_millis(1600);
                 }
             }
@@ -4260,9 +4581,20 @@ fn run_picker_loop(
                 load_state = LoadState::Loading;
                 active_gen = start_source_load(cfg, None, wh_page, &source_gen, &src_tx);
                 toast_text = match new_source {
-                    SourceMode::Local => "Source · Local".into(),
-                    SourceMode::Wallhaven => format!("Source · Wallhaven ({})", cfg.wallhaven_sorting),
-                    SourceMode::WallpaperEngine => "Source · Wallpaper Engine".into(),
+                    SourceMode::Local => format!(
+                        "{} · {}",
+                        tr(cfg.language, "Source", "المصدر"),
+                        tr(cfg.language, "Local", "محلي")
+                    ),
+                    SourceMode::Wallhaven => format!(
+                        "{} · Wallhaven ({})",
+                        tr(cfg.language, "Source", "المصدر"),
+                        wh_sort_label(cfg.language, &cfg.wallhaven_sorting)
+                    ),
+                    SourceMode::WallpaperEngine => format!(
+                        "{} · Wallpaper Engine",
+                        tr(cfg.language, "Source", "المصدر")
+                    ),
                 };
                 toast_until = Instant::now() + Duration::from_millis(1200);
             }
@@ -4418,7 +4750,7 @@ fn run_picker_loop(
                     1.0,
                 ]
             } else {
-                DEFAULT_ACCENT
+                preset_accent
             };
             accent_spring.set_target(target_accent);
             accent_spring.step(dt);
@@ -4645,13 +4977,25 @@ fn run_picker_loop(
                         cur_pose
                     };
 
-                    // Signature Moment 1 (OPEN): current wallpaper shrinks from full screen into
-                    // the center card while side cards glide out from behind it with short stagger.
+                    // Signature Moment 1 (OPEN):
+                    // - When the center card IS the user's actual live desktop wallpaper (Local mode,
+                    //   WE not covering it), shrink it seamlessly from full screen into the center card.
+                    // - Otherwise (Wallpaper Engine, Wallhaven, or a folder without the current desktop
+                    //   wallpaper), NEVER fake a full-screen zoom-out of a different image: lift in calmly!
+                    let use_fullscreen_zoom_open =
+                        cfg.source_mode == SourceMode::Local && open_focused_current_wp && !we_running_on_open;
                     if !cfg.reduce_motion && p_open < 0.999 {
                         if rel == 0 {
-                            pose = CardPose::lerp(full_open_pose, pose, p_open);
-                            let entry_a = ease_out_cubic((p_open / 0.18).min(1.0));
-                            pose.opacity *= entry_a;
+                            if use_fullscreen_zoom_open {
+                                pose = CardPose::lerp(full_open_pose, pose, p_open);
+                                let entry_a = ease_out_cubic((p_open / 0.18).min(1.0));
+                                pose.opacity *= entry_a;
+                            } else {
+                                let lift_ease = ease_out_cubic(p_open);
+                                pose.scale *= 0.90 + 0.10 * lift_ease;
+                                pose.y += (16.0 * dpi) * (1.0 - lift_ease);
+                                pose.opacity *= ease_out_cubic((p_open / 0.55).min(1.0));
+                            }
                             pose.z = 260;
                         } else {
                             let k = rel.unsigned_abs() as f32;
@@ -4732,11 +5076,15 @@ fn run_picker_loop(
                     ExpandPhase::WaitDesktop | ExpandPhase::SoftReturn => (0.0, 0.0),
                 }
             } else {
+                let use_fs_zoom_now =
+                    cfg.source_mode == SourceMode::Local && open_focused_current_wp && !we_running_on_open;
                 let ch_open = if cfg.reduce_motion {
                     1.0
-                } else {
+                } else if use_fs_zoom_now {
                     // Delay chrome entry slightly until the shrinking current wallpaper clears header/footer
                     ease_out_cubic(((p_open - 0.36) / 0.64).clamp(0.0, 1.0))
+                } else {
+                    ease_out_cubic(((p_open - 0.08) / 0.92).clamp(0.0, 1.0))
                 };
                 let peek_hide = (1.0 - peek_p * 1.45).clamp(0.0, 1.0);
                 (open_ease * peek_hide, ch_open * dismiss_alpha * peek_hide)
@@ -5048,10 +5396,11 @@ fn run_picker_loop(
                     }
                 }
             } else {
-                // During the first few ms while local directory scan finishes, shrink the live
-                // current wallpaper into the hero card pose so Open never flashes blank.
+                // During the first ~1 ms while local directory scan finishes, shrink the live
+                // current wallpaper ONLY if it actually lives in the active local folder and WE isn't covering it.
                 if drawn_slots.is_empty()
                     && matches!(load_state, LoadState::Loading)
+                    && expected_local_wp_in_folder
                     && !cfg.reduce_motion
                     && p_open < 0.99
                 {
@@ -5131,17 +5480,16 @@ fn run_picker_loop(
                         }
                     } else if ds.rel_step == 0
                         && !cfg.reduce_motion
-                        && p_open < 0.72
-                        && (!open_focused_current_wp || it.srv.is_none())
+                        && cfg.source_mode == SourceMode::Local
+                        && open_focused_current_wp
+                        && !we_running_on_open
+                        && it.srv.is_none()
                     {
-                        // During OPEN shrink, show the live current desktop wallpaper detaching
-                        // and shrinking smoothly into the center card!
+                        // Center card IS the current desktop wallpaper: show `sharp_backdrop` while its
+                        // thumbnail uploads so Frame 1-2 never flash a blank card or swap to a wrong image!
                         if let Some((ref sharp_srv, sw, sh, _, _)) = sharp_backdrop {
                             let uv = uv_scale_uniform_to_fill((half_w * 2.0) as u32, (half_h * 2.0) as u32, sw, sh);
                             (sharp_srv.clone(), uv)
-                        } else if let Some(ref srv) = it.srv {
-                            let uv = uv_scale_uniform_to_fill((half_w * 2.0) as u32, (half_h * 2.0) as u32, it.img_w, it.img_h);
-                            (srv.clone(), uv)
                         } else {
                             (placeholder_srv.clone(), [1.0, 1.0])
                         }
@@ -5314,16 +5662,20 @@ fn run_picker_loop(
             // Direct2D / DirectWrite crisp chrome pass (skipped completely once Expand fades chrome out).
             if chrome_alpha > 0.01 {
             let is_dimmed_backdrop = cfg.backdrop_mode == BackdropMode::Blurred;
-            let surface_alpha = if is_dimmed_backdrop { 0.84 } else { 0.90 };
+            let surface_alpha = if is_dimmed_backdrop {
+                chrome_theme.surface_alpha_dim
+            } else {
+                chrome_theme.surface_alpha_clear
+            };
             let shadow_strength = if is_dimmed_backdrop { 0.42 } else { 0.64 };
             let open_ease = chrome_alpha;
-            brush_surface.SetColor(&D2D1_COLOR_F { r: RGB_SURFACE.0, g: RGB_SURFACE.1, b: RGB_SURFACE.2, a: surface_alpha * open_ease });
-            brush_border.SetColor(&D2D1_COLOR_F { r: RGB_BORDER.0, g: RGB_BORDER.1, b: RGB_BORDER.2, a: 0.94 * open_ease });
+            brush_surface.SetColor(&D2D1_COLOR_F { r: chrome_theme.surface.0, g: chrome_theme.surface.1, b: chrome_theme.surface.2, a: surface_alpha * open_ease });
+            brush_border.SetColor(&D2D1_COLOR_F { r: chrome_theme.border.0, g: chrome_theme.border.1, b: chrome_theme.border.2, a: chrome_theme.border_alpha * open_ease });
             brush_text.SetColor(&D2D1_COLOR_F { r: RGB_TEXT.0, g: RGB_TEXT.1, b: RGB_TEXT.2, a: 0.98 * open_ease });
             brush_muted.SetColor(&D2D1_COLOR_F { r: RGB_MUTED.0, g: RGB_MUTED.1, b: RGB_MUTED.2, a: 0.92 * open_ease });
             brush_accent.SetColor(&D2D1_COLOR_F { r: cur_accent[0], g: cur_accent[1], b: cur_accent[2], a: 0.90 * open_ease });
             brush_accent_fill.SetColor(&D2D1_COLOR_F { r: cur_accent[0], g: cur_accent[1], b: cur_accent[2], a: 0.24 * open_ease });
-            brush_hover_fill.SetColor(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.08 * open_ease });
+            brush_hover_fill.SetColor(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: chrome_theme.hover_alpha * open_ease });
 
             d2d_rt.BeginDraw();
 
@@ -5360,7 +5712,7 @@ fn run_picker_loop(
                     },
                     &brush_shadow,
                 );
-                brush_surface.SetColor(&D2D1_COLOR_F { r: RGB_SURFACE.0, g: RGB_SURFACE.1, b: RGB_SURFACE.2, a: 0.86 * a });
+                brush_surface.SetColor(&D2D1_COLOR_F { r: chrome_theme.surface.0, g: chrome_theme.surface.1, b: chrome_theme.surface.2, a: 0.86 * a });
                 d2d_rt.FillEllipse(
                     &D2D1_ELLIPSE {
                         point: D2D_POINT_2F { x: bx, y: by },
@@ -5385,7 +5737,7 @@ fn run_picker_loop(
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
             }
-            brush_surface.SetColor(&D2D1_COLOR_F { r: RGB_SURFACE.0, g: RGB_SURFACE.1, b: RGB_SURFACE.2, a: surface_alpha * open_ease });
+            brush_surface.SetColor(&D2D1_COLOR_F { r: chrome_theme.surface.0, g: chrome_theme.surface.1, b: chrome_theme.surface.2, a: surface_alpha * open_ease });
 
             // 1. Centered top clock header: large spaced day name, date, time with soft shadow.
             let day_w: Vec<u16> = clock_header.0.encode_utf16().collect();
@@ -5572,7 +5924,20 @@ fn run_picker_loop(
             if show_mon_pill {
                 draw_rounded_soft_shadow(&d2d_rt, mon_pill_rect, ctrl_rad, &brush_shadow, ui_s, shadow_strength * 0.60 * open_ease);
                 let mon_rr = D2D1_ROUNDED_RECT { rect: mon_pill_rect, radiusX: ctrl_rad, radiusY: ctrl_rad };
-                let single_selected = cfg.target_monitor >= 0;
+                let (single_selected, mon_lbl) = if cfg.source_mode == SourceMode::WallpaperEngine
+                    && cfg.we_monitor_mode != WeMonitorMode::FollowGlobal
+                {
+                    match cfg.we_monitor_mode {
+                        WeMonitorMode::All => (false, tr(cfg.language, "All", "الكل").to_string()),
+                        WeMonitorMode::ActiveMonitor => (true, tr(cfg.language, "Cur", "نشط").to_string()),
+                        WeMonitorMode::PrimaryOnly => (true, tr(cfg.language, "Main", "رئيسي").to_string()),
+                        WeMonitorMode::FollowGlobal => (false, tr(cfg.language, "All", "الكل").to_string()),
+                    }
+                } else if cfg.target_monitor < 0 {
+                    (false, tr(cfg.language, "All", "الكل").to_string())
+                } else {
+                    (true, format!("M{}", cfg.target_monitor + 1))
+                };
                 d2d_rt.FillRoundedRectangle(&mon_rr, if single_selected { &brush_accent_fill } else { &brush_surface });
                 if rect_contains(mon_pill_rect, mouse_x, mouse_y) {
                     d2d_rt.FillRoundedRectangle(&mon_rr, &brush_hover_fill);
@@ -5584,11 +5949,6 @@ fn run_picker_loop(
                     None,
                 );
                 draw_top_specular_line(&d2d_rt, mon_pill_rect, ctrl_rad, &brush_hover_fill, ui_s);
-                let mon_lbl = if cfg.target_monitor < 0 {
-                    tr(cfg.language, "All", "الكل").to_string()
-                } else {
-                    format!("M{}", cfg.target_monitor + 1)
-                };
                 let mon_u16: Vec<u16> = mon_lbl.encode_utf16().collect();
                 d2d_rt.DrawText(
                     &mon_u16,
@@ -8081,5 +8441,73 @@ mod tests {
 
         q.close();
         assert!(q.pop_nearest(&gen_id).is_none());
+    }
+
+    #[test]
+    fn open_selection_sync_matches_exact_local_and_we_wallpapers() {
+        let mk_local = |p: &str| PickerItem {
+            name: p.into(),
+            name_lower: p.to_lowercase(),
+            full_path: PathBuf::from(p),
+            is_online: false,
+            is_we: false,
+            we_id: String::new(),
+            we_project_json: PathBuf::new(),
+            we_badge: "",
+            wh_id: String::new(),
+            wh_full_url: String::new(),
+            resolution_label: String::new(),
+            img_w: 16,
+            img_h: 9,
+            accent: DEFAULT_ACCENT,
+            srv: None,
+            thumb_state: ThumbState::Unloaded,
+            hd_state: HdState::Idle,
+            hover_spring: Spring1D::new(0.0, OMEGA_HOVER),
+        };
+        let items = vec![
+            mk_local(r"C:\Walls\alpha.jpg"),
+            mk_local(r"C:\Walls\beta.png"),
+            mk_local(r"C:\Walls\gamma.jpg"),
+        ];
+        let filt = vec![0, 1, 2];
+
+        // Live Windows wallpaper overrides stale last_wallpaper cleanly
+        let m1 = find_matching_local_item(
+            &items,
+            &filt,
+            Some(std::path::Path::new(r"C:\Walls\gamma.jpg")),
+            Some(r"C:\Walls\alpha.jpg"),
+            r"C:\Walls\alpha.jpg",
+        );
+        assert_eq!(m1, Some(2));
+
+        // When live wallpaper is not in this folder (external wallpaper), do NOT falsely snap to stale last_wallpaper
+        let m2 = find_matching_local_item(
+            &items,
+            &filt,
+            Some(std::path::Path::new(r"D:\Other\different.jpg")),
+            Some(r"C:\Walls\alpha.jpg"),
+            r"C:\Walls\alpha.jpg",
+        );
+        assert_eq!(m2, None);
+
+        // Wallpaper Engine matching by WE config.json ID and by last_we_wallpaper path
+        let mut we_items = vec![mk_local(""), mk_local("")];
+        we_items[0].is_we = true;
+        we_items[0].we_id = "111111".into();
+        we_items[0].we_project_json = PathBuf::from(r"C:\Steam\431960\111111\project.json");
+        we_items[1].is_we = true;
+        we_items[1].we_id = "3275519832".into();
+        we_items[1].we_project_json = PathBuf::from(r"C:\Steam\431960\3275519832\project.json");
+
+        assert_eq!(
+            find_matching_we_item(&we_items, &[0, 1], Some("3275519832"), ""),
+            Some(1)
+        );
+        assert_eq!(
+            find_matching_we_item(&we_items, &[0, 1], None, r"C:/Steam/431960/3275519832/project.json"),
+            Some(1)
+        );
     }
 }

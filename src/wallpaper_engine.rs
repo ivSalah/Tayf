@@ -1,9 +1,11 @@
-use crate::win_util::to_wide_null;
+use crate::config::WeMonitorMode;
+use crate::win_util::{to_wide_null, MonitorRect};
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, MAX_PATH};
 use windows::Win32::System::ProcessStatus::EnumProcesses;
@@ -420,6 +422,60 @@ pub fn build_close_args(monitor_idx: Option<i32>) -> Vec<String> {
     args
 }
 
+/// Resolves the 0-based Wallpaper Engine monitor indices (`-monitor 0`, `-monitor 1`, ...)
+/// that should receive a wallpaper update given the user's `WeMonitorMode`, global target,
+/// active cursor monitor, and any explicit per-monitor throw override (keys `1`/`2`).
+pub fn resolve_we_target_monitors(
+    mode: WeMonitorMode,
+    global_target: i32,
+    active_mon_idx: Option<usize>,
+    mon_override: Option<i32>,
+    monitors: &[MonitorRect],
+) -> Vec<usize> {
+    if monitors.is_empty() {
+        return vec![0];
+    }
+    if let Some(ov) = mon_override {
+        if ov >= 0 && (ov as usize) < monitors.len() {
+            return vec![ov as usize];
+        }
+    }
+    let primary_idx = monitors.iter().position(|m| m.is_primary).unwrap_or(0);
+    match mode {
+        WeMonitorMode::All => (0..monitors.len()).collect(),
+        WeMonitorMode::FollowGlobal => {
+            if global_target >= 0 && (global_target as usize) < monitors.len() {
+                vec![global_target as usize]
+            } else {
+                (0..monitors.len()).collect()
+            }
+        }
+        WeMonitorMode::ActiveMonitor => {
+            let idx = active_mon_idx.filter(|&i| i < monitors.len()).unwrap_or(primary_idx);
+            vec![idx]
+        }
+        WeMonitorMode::PrimaryOnly => vec![primary_idx],
+    }
+}
+
+fn spawn_we_cli_brief(exe: &Path, args: &[String], max_wait: Duration) -> Result<(), String> {
+    let mut child = Command::new(exe)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("Failed to invoke Wallpaper Engine: {e}"))?;
+    if !max_wait.is_zero() {
+        let start = Instant::now();
+        while start.elapsed() < max_wait {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) => std::thread::sleep(Duration::from_millis(12)),
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Applies a Wallpaper Engine wallpaper via `wallpaper64.exe -control openWallpaper`.
 pub fn apply_wallpaper_engine(
     exe: &Path,
@@ -439,6 +495,149 @@ pub fn apply_wallpaper_engine(
         .spawn()
         .map_err(|e| format!("Failed to invoke Wallpaper Engine: {e}"))?;
     Ok(())
+}
+
+/// Applies a Wallpaper Engine wallpaper across one or MORE target displays reliably!
+///
+/// Wallpaper Engine's `-control openWallpaper` without `-monitor` only updates `Monitor0`
+/// in independent multi-monitor layouts. Passing explicit `-monitor 0`, `-monitor 1`, ...
+/// sequentially ensures EVERY targeted display updates together — both when WE is already
+/// running AND on a cold launch (where we wait briefly for WE's IPC host to come online
+/// before dispatching secondary monitors).
+pub fn apply_wallpaper_engine_monitors(
+    exe: &Path,
+    project_json: &Path,
+    monitor_indices: &[usize],
+) -> Result<(), String> {
+    if !exe.is_file() {
+        return Err("Wallpaper Engine executable does not exist.".into());
+    }
+    if !project_json.is_file() {
+        return Err("Wallpaper Engine project.json does not exist.".into());
+    }
+    if monitor_indices.is_empty() {
+        return apply_wallpaper_engine(exe, project_json, None);
+    }
+
+    let mut ordered = Vec::with_capacity(monitor_indices.len());
+    for &idx in monitor_indices {
+        if !ordered.contains(&idx) {
+            ordered.push(idx);
+        }
+    }
+
+    let was_running = is_wallpaper_engine_running();
+    if was_running {
+        for (i, &m) in ordered.iter().enumerate() {
+            let args = build_open_args(project_json, Some(m as i32));
+            spawn_we_cli_brief(exe, &args, Duration::from_millis(240))?;
+            if i + 1 < ordered.len() {
+                std::thread::sleep(Duration::from_millis(35));
+            }
+        }
+        return Ok(());
+    }
+
+    // Cold boot: launch Wallpaper Engine on the first target monitor, then wait cleanly
+    // until its main daemon is live before issuing secondary `-monitor N` commands so
+    // secondary screens never race or get dropped during initialization.
+    let first_args = build_open_args(project_json, Some(ordered[0] as i32));
+    Command::new(exe)
+        .args(&first_args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("Failed to invoke Wallpaper Engine: {e}"))?;
+
+    if ordered.len() > 1 {
+        let boot_wait = Instant::now();
+        let mut alive_since: Option<Instant> = None;
+        while boot_wait.elapsed() < Duration::from_millis(1600) {
+            if is_wallpaper_engine_running() {
+                let since = *alive_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= Duration::from_millis(480) {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(35));
+        }
+        for (i, &m) in ordered.iter().skip(1).enumerate() {
+            let args = build_open_args(project_json, Some(m as i32));
+            let _ = spawn_we_cli_brief(exe, &args, Duration::from_millis(280));
+            if i + 2 < ordered.len() {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parses Wallpaper Engine's `config.json` to find the currently selected wallpaper folder ID
+/// (e.g. `"3275519832"`) on `monitor_idx` (`"Monitor0"`, `"Monitor1"`, ...).
+pub fn parse_active_we_id_from_config(
+    raw_json: &str,
+    username_hint: Option<&str>,
+    monitor_idx: usize,
+) -> Option<String> {
+    let root: serde_json::Value = serde_json::from_str(raw_json).ok()?;
+    let obj = root.as_object()?;
+
+    let extract_from_user = |user_val: &serde_json::Value| -> Option<String> {
+        let selected = user_val
+            .get("general")?
+            .get("wallpaperconfig")?
+            .get("selectedwallpapers")?
+            .as_object()?;
+        let mon_key = format!("Monitor{monitor_idx}");
+        let entry = selected
+            .get(&mon_key)
+            .or_else(|| selected.get("Monitor0"))
+            .or_else(|| selected.values().next())?;
+        let file = entry.get("file")?.as_str()?.trim();
+        if file.is_empty() {
+            return None;
+        }
+        let norm = file.replace('/', "\\");
+        let p = Path::new(&norm);
+        p.parent()
+            .and_then(|dir| dir.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+    };
+
+    if let Some(u) = username_hint.filter(|s| !s.is_empty()) {
+        if let Some(val) = obj.get(u) {
+            if let Some(id) = extract_from_user(val) {
+                return Some(id);
+            }
+        }
+        for (k, v) in obj {
+            if k.eq_ignore_ascii_case(u) {
+                if let Some(id) = extract_from_user(v) {
+                    return Some(id);
+                }
+            }
+        }
+    }
+
+    for (k, v) in obj {
+        if k.starts_with('?') {
+            continue;
+        }
+        if let Some(id) = extract_from_user(v) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// Reads `<wallpaper_engine_dir>\config.json` (read-only, < 1 ms) to identify the active
+/// Wallpaper Engine wallpaper ID on `monitor_idx` so pressing `Alt+W` selects it automatically.
+pub fn detect_active_we_wallpaper_id(custom_exe: &str, monitor_idx: usize) -> Option<String> {
+    let exe = find_wallpaper_engine_exe(custom_exe)?;
+    let cfg_path = exe.parent()?.join("config.json");
+    let raw = fs::read_to_string(cfg_path).ok()?;
+    let user = std::env::var("USERNAME").ok();
+    parse_active_we_id_from_config(&raw, user.as_deref(), monitor_idx)
 }
 
 /// Sends a simple control command (`pause`, `play`, `mute`, `unmute`, `stop`) to Wallpaper Engine.
@@ -622,5 +821,42 @@ mod tests {
             build_close_args(Some(0)),
             vec!["-control", "closeWallpaper", "-monitor", "0"]
         );
+    }
+
+    #[test]
+    fn resolves_we_monitors_and_parses_active_config_id() {
+        let mons = vec![
+            MonitorRect {
+                bounds: windows::Win32::Foundation::RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+                work: windows::Win32::Foundation::RECT { left: 0, top: 0, right: 1920, bottom: 1040 },
+                is_primary: true,
+            },
+            MonitorRect {
+                bounds: windows::Win32::Foundation::RECT { left: 1920, top: 0, right: 3840, bottom: 1080 },
+                work: windows::Win32::Foundation::RECT { left: 1920, top: 0, right: 3840, bottom: 1040 },
+                is_primary: false,
+            },
+        ];
+        assert_eq!(resolve_we_target_monitors(WeMonitorMode::All, 0, Some(1), None, &mons), vec![0, 1]);
+        assert_eq!(resolve_we_target_monitors(WeMonitorMode::PrimaryOnly, -1, Some(1), None, &mons), vec![0]);
+        assert_eq!(resolve_we_target_monitors(WeMonitorMode::ActiveMonitor, -1, Some(1), None, &mons), vec![1]);
+        assert_eq!(resolve_we_target_monitors(WeMonitorMode::FollowGlobal, 1, Some(0), None, &mons), vec![1]);
+        assert_eq!(resolve_we_target_monitors(WeMonitorMode::All, -1, Some(0), Some(1), &mons), vec![1]);
+
+        let sample = r#"{
+            "?installdirectory": "C:/Steam/wallpaper_engine",
+            "user": {
+                "general": {
+                    "wallpaperconfig": {
+                        "selectedwallpapers": {
+                            "Monitor0": { "file": "C:/Steam/workshop/content/431960/3275519832/scene.pkg" },
+                            "Monitor1": { "file": "C:/Steam/workshop/content/431960/9988776655/video.mp4" }
+                        }
+                    }
+                }
+            }
+        }"#;
+        assert_eq!(parse_active_we_id_from_config(sample, Some("user"), 0).as_deref(), Some("3275519832"));
+        assert_eq!(parse_active_we_id_from_config(sample, Some("user"), 1).as_deref(), Some("9988776655"));
     }
 }

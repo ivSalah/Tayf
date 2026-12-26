@@ -739,6 +739,27 @@ unsafe fn decode_wic_source(
     Some(RgbaImage { width: w, height: h, orig_width, orig_height, pixels })
 }
 
+/// Returns the exact cached path that `prepare_wallpaper_for_windows` produces for `src`
+/// (without encoding anything). Used by the Picker to match Windows' active `WallpaperCache` JPEG
+/// back to the user's original PNG/WebP/large-JPG source file cleanly!
+pub fn expected_prepared_wallpaper_path(src: &Path) -> PathBuf {
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let meta = match fs::metadata(src) {
+        Ok(m) => m,
+        Err(_) => return src.to_path_buf(),
+    };
+    if (ext == "jpg" || ext == "jpeg") && meta.len() < 6 * 1024 * 1024 {
+        return src.to_path_buf();
+    }
+    let cache_dir = AppConfig::cache_dir().join("WallpaperCache");
+    let hash = fnv1a_hash(&format!("{}|{}", src.to_string_lossy(), meta.len()));
+    cache_dir.join(format!("{hash:016x}.jpg"))
+}
+
 /// Converts .webp or huge PNGs once into a fast cached JPEG so Windows applies wallpapers cleanly & rapidly.
 pub fn prepare_wallpaper_for_windows(src: &Path) -> PathBuf {
     let ext = src
@@ -1834,6 +1855,96 @@ pub fn parse_hotkey_spec(spec: &str) -> Option<(u32, u32)> {
         return None;
     }
     Some((mods, key))
+}
+
+// ---- Windows 11 DWM Titlebar Theme Sync (Dark / OLED Black / Light / Hyperglass) ----
+
+/// Synchronizes the native Windows 11 titlebar, caption fill, border hairline, and system
+/// backdrop on this process's Settings window so Dark, OLED Dark, Light, and Hyperglass feel
+/// seamlessly native from top frame to bottom edge (zero extra RAM / zero CPU).
+pub fn apply_settings_window_dwm_theme(theme: crate::config::SettingsTheme) {
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWINDOWATTRIBUTE, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    struct FindCtx {
+        pid: u32,
+        found: HWND,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut FindCtx);
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == ctx.pid {
+            let mut wr = RECT::default();
+            if GetWindowRect(hwnd, &mut wr).is_ok() && (wr.right - wr.left) >= 400 {
+                ctx.found = hwnd;
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = FindCtx {
+        pid: std::process::id(),
+        found: HWND::default(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
+        if ctx.found.0.is_null() {
+            return;
+        }
+        let hwnd = ctx.found;
+        let is_dark: BOOL = BOOL(if matches!(theme, crate::config::SettingsTheme::Light) {
+            0
+        } else {
+            1
+        });
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &is_dark as *const _ as *const _,
+            std::mem::size_of::<BOOL>() as u32,
+        );
+
+        // Windows COLORREF is 0x00BBGGRR
+        let bgr = |r: u32, g: u32, b: u32| -> u32 { (b << 16) | (g << 8) | r };
+        let (caption_col, border_col) = match theme {
+            crate::config::SettingsTheme::Dark => (bgr(10, 11, 15), bgr(36, 41, 54)),
+            crate::config::SettingsTheme::OledDark => (bgr(0, 0, 0), bgr(27, 30, 40)),
+            crate::config::SettingsTheme::Light => (bgr(243, 245, 249), bgr(214, 222, 236)),
+            crate::config::SettingsTheme::Hyperglass => (bgr(10, 15, 30), bgr(92, 128, 210)),
+        };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            &caption_col as *const _ as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &border_col as *const _ as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        // DWMWA_SYSTEMBACKDROP_TYPE = 38 (2 = MainWindow Mica, 3 = Transient Acrylic, 1 = None)
+        let backdrop_type: u32 = match theme {
+            crate::config::SettingsTheme::Hyperglass => 3,
+            _ => 1,
+        };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(38),
+            &backdrop_type as *const _ as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
 }
 
 #[cfg(test)]

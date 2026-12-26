@@ -62,15 +62,20 @@ fn main() {
             "--we-apply" => {
                 if let Some(arg) = args.get(2) {
                     let cfg = config::AppConfig::load();
+                    let mons = win_util::enum_monitors();
+                    let targets = wallpaper_engine::resolve_we_target_monitors(
+                        cfg.we_monitor_mode,
+                        cfg.target_monitor,
+                        None,
+                        None,
+                        &mons,
+                    );
                     let p = PathBuf::from(arg);
                     if p.is_file() {
                         if let Some(exe) = wallpaper_engine::find_wallpaper_engine_exe(&cfg.we_exe_path) {
-                            let mon = if cfg.target_monitor >= 0 {
-                                Some(cfg.target_monitor)
-                            } else {
-                                None
-                            };
-                            let _ = wallpaper_engine::apply_wallpaper_engine(&exe, &p, mon);
+                            let _ = wallpaper_engine::apply_wallpaper_engine_monitors(&exe, &p, &targets);
+                            let ps = p.to_string_lossy().into_owned();
+                            config::AppConfig::update_on_disk(|d| d.last_we_wallpaper = ps);
                         }
                     } else if let Ok((exe, entries)) = wallpaper_engine::scan_wallpaper_engine(
                         &cfg.we_exe_path,
@@ -81,12 +86,13 @@ fn main() {
                             .iter()
                             .find(|e| e.id.eq_ignore_ascii_case(arg) || e.title.eq_ignore_ascii_case(arg))
                         {
-                            let mon = if cfg.target_monitor >= 0 {
-                                Some(cfg.target_monitor)
-                            } else {
-                                None
-                            };
-                            let _ = wallpaper_engine::apply_wallpaper_engine(&exe, &found.project_json, mon);
+                            let _ = wallpaper_engine::apply_wallpaper_engine_monitors(
+                                &exe,
+                                &found.project_json,
+                                &targets,
+                            );
+                            let ps = found.project_json.to_string_lossy().into_owned();
+                            config::AppConfig::update_on_disk(|d| d.last_we_wallpaper = ps);
                         }
                     }
                 }

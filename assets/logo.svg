@@ -1,38 +1,85 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
   <defs>
-    <linearGradient id="bg" x1="12" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#191D28"/>
-      <stop offset="100%" stop-color="#0B0C0F"/>
+    <linearGradient id="bg" x1="28" y1="20" x2="232" y2="238" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#171E31"/>
+      <stop offset="100%" stop-color="#090B12"/>
     </linearGradient>
-    <linearGradient id="rim" x1="16" y1="10" x2="112" y2="118" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#7AA2F7" stop-opacity="0.72"/>
-      <stop offset="50%" stop-color="#7DCFFF" stop-opacity="0.45"/>
-      <stop offset="100%" stop-color="#BB9AF7" stop-opacity="0.65"/>
-    </linearGradient>
-    <linearGradient id="beam" x1="58" y1="62" x2="108" y2="66" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#7DCFFF" stop-opacity="0.95"/>
-      <stop offset="52%" stop-color="#7AA2F7" stop-opacity="0.88"/>
-      <stop offset="100%" stop-color="#BB9AF7" stop-opacity="0.92"/>
-    </linearGradient>
-    <linearGradient id="prism" x1="60" y1="28" x2="60" y2="96" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#ECEEF2" stop-opacity="0.22"/>
-      <stop offset="100%" stop-color="#7AA2F7" stop-opacity="0.08"/>
-    </linearGradient>
-    <radialGradient id="glow" cx="50%" cy="48%" r="48%">
-      <stop offset="0%" stop-color="#7AA2F7" stop-opacity="0.28"/>
-      <stop offset="100%" stop-color="#7AA2F7" stop-opacity="0"/>
+    <radialGradient id="auraL" cx="30%" cy="44%" r="42%">
+      <stop offset="0%" stop-color="#9B6BFF" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#9B6BFF" stop-opacity="0"/>
     </radialGradient>
+    <radialGradient id="auraR" cx="72%" cy="54%" r="42%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="128" y1="10" x2="128" y2="246" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#DCEBFF" stop-opacity="0.36"/>
+      <stop offset="55%" stop-color="#7AA2F7" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="cardLeft" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#E4A8FF"/>
+      <stop offset="55%" stop-color="#A855F7"/>
+      <stop offset="100%" stop-color="#6D28D9"/>
+    </linearGradient>
+    <linearGradient id="cardRight" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#67E8F9"/>
+      <stop offset="55%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0F766E"/>
+    </linearGradient>
+    <linearGradient id="heroSky" x1="0" y1="0" x2="0.3" y2="1">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="48%" stop-color="#4F7CF7"/>
+      <stop offset="100%" stop-color="#1E2B64"/>
+    </linearGradient>
+    <linearGradient id="heroWave1" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#293E78"/>
+      <stop offset="100%" stop-color="#101836"/>
+    </linearGradient>
+    <linearGradient id="heroRim" x1="128" y1="54" x2="128" y2="200" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#93C5FD" stop-opacity="0.24"/>
+    </linearGradient>
+    <filter id="cardShadow" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#03050B" flood-opacity="0.65"/>
+    </filter>
+    <clipPath id="heroClip">
+      <rect x="78" y="54" width="100" height="146" rx="16"/>
+    </clipPath>
   </defs>
-  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bg)" stroke="url(#rim)" stroke-width="2.5"/>
-  <circle cx="64" cy="64" r="48" fill="url(#glow)"/>
-  <!-- Incoming crisp white light ray -->
-  <line x1="18" y1="68" x2="46" y2="62" stroke="#ECEEF2" stroke-width="3.2" stroke-linecap="round" stroke-opacity="0.92"/>
-  <!-- Refracted spectral fan (طيف) -->
-  <path d="M68 58 L108 45" stroke="#7DCFFF" stroke-width="3.2" stroke-linecap="round"/>
-  <path d="M70 63 L110 62" stroke="#7AA2F7" stroke-width="3.4" stroke-linecap="round"/>
-  <path d="M68 68 L108 79" stroke="#BB9AF7" stroke-width="3.2" stroke-linecap="round"/>
-  <polygon points="66,57 109,44 109,80 66,69" fill="url(#beam)" fill-opacity="0.18"/>
-  <!-- Frosted glass prism -->
-  <polygon points="58,28 84,88 32,88" fill="url(#prism)" stroke="#ECEEF2" stroke-width="2.6" stroke-linejoin="round" stroke-opacity="0.9"/>
-  <line x1="58" y1="34" x2="40" y2="83" stroke="#FFFFFF" stroke-width="1.4" stroke-opacity="0.35" stroke-linecap="round"/>
+
+  <!-- Obsidian-Glass Squircle -->
+  <rect x="10" y="10" width="236" height="236" rx="56" fill="url(#bg)"/>
+  <rect x="10" y="10" width="236" height="236" rx="56" fill="url(#auraL)"/>
+  <rect x="10" y="10" width="236" height="236" rx="56" fill="url(#auraR)"/>
+  <rect x="11.5" y="11.5" width="233" height="233" rx="54.5" stroke="url(#rim)" stroke-width="2.5"/>
+
+  <!-- Left Tilted Spectral Card (Violet) -->
+  <g transform="rotate(-15 77 136)" filter="url(#cardShadow)">
+    <rect x="40" y="78" width="74" height="116" rx="14" fill="url(#cardLeft)" opacity="0.93"/>
+    <rect x="41" y="79" width="72" height="114" rx="13" stroke="#F5E1FF" stroke-opacity="0.38" stroke-width="1.5"/>
+  </g>
+
+  <!-- Right Tilted Spectral Card (Aurora Teal) -->
+  <g transform="rotate(15 179 136)" filter="url(#cardShadow)">
+    <rect x="142" y="78" width="74" height="116" rx="14" fill="url(#cardRight)" opacity="0.93"/>
+    <rect x="143" y="79" width="72" height="114" rx="13" stroke="#DCF9FF" stroke-opacity="0.40" stroke-width="1.5"/>
+  </g>
+
+  <!-- Center Hero Wallpaper Card -->
+  <g filter="url(#cardShadow)">
+    <rect x="78" y="54" width="100" height="146" rx="16" fill="url(#heroSky)"/>
+    <g clip-path="url(#heroClip)">
+      <!-- Celestial Pearl Orb -->
+      <circle cx="145" cy="94" r="20" fill="#E0F4FF" opacity="0.28"/>
+      <circle cx="145" cy="94" r="9.5" fill="#F8FCFF"/>
+      <!-- Glowing Aurora Horizon Wave -->
+      <path d="M74 148 Q106 118 134 138 T184 134 L184 206 L74 206 Z" fill="url(#heroWave1)"/>
+      <path d="M74 148 Q106 118 134 138 T184 134" stroke="#C6EEFF" stroke-width="3.5" stroke-opacity="0.82" fill="none"/>
+      <!-- Deep Foreground Ridge -->
+      <path d="M74 168 Q122 156 184 176 L184 206 L74 206 Z" fill="#0B1024"/>
+      <path d="M74 168 Q122 156 184 176" stroke="#A78BFA" stroke-width="2" stroke-opacity="0.55" fill="none"/>
+    </g>
+    <rect x="79" y="55" width="98" height="144" rx="15" stroke="url(#heroRim)" stroke-width="2"/>
+  </g>
 </svg>
