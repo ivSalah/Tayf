@@ -15,7 +15,8 @@ use crate::motion::{ease_out_cubic, expand_bezier};
 use crate::updater::{check_github_update, UpdateCheckResult, APP_VERSION};
 use crate::wallhaven::search_wallhaven;
 use crate::win_util::{
-    apply_settings_window_dwm_theme, enum_monitors, is_startup_enabled, set_startup_enabled,
+    apply_settings_window_dwm_theme, enum_monitors, find_exact_duplicate_images,
+    is_startup_enabled, move_file_to_recycle_bin, set_startup_enabled, DuplicateGroup,
 };
 use eframe::egui;
 use std::collections::HashMap;
@@ -308,6 +309,11 @@ struct SettingsApp {
     last_frame_time: Instant,
     window_visible: bool,
     new_collection_input: String,
+    dup_scanning: bool,
+    dup_rx: Option<Receiver<Vec<DuplicateGroup>>>,
+    dup_groups: Vec<DuplicateGroup>,
+    dup_status: String,
+    dup_confirm_path: Option<std::path::PathBuf>,
 }
 
 pub fn run_settings_window() {
@@ -389,6 +395,11 @@ pub fn run_settings_window() {
                 last_frame_time: now,
                 window_visible: true,
                 new_collection_input: String::new(),
+                dup_scanning: false,
+                dup_rx: None,
+                dup_groups: Vec::new(),
+                dup_status: String::new(),
+                dup_confirm_path: None,
             }))
         }),
     );
@@ -673,6 +684,36 @@ impl eframe::App for SettingsApp {
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.update_checking = false;
                     self.update_rx = None;
+                }
+            }
+        }
+
+        // Poll background Duplicate Image Finder scan
+        if let Some(ref rx) = self.dup_rx {
+            match rx.try_recv() {
+                Ok(groups) => {
+                    let dup_files: usize = groups.iter().map(|g| g.files.len().saturating_sub(1)).sum();
+                    self.dup_status = if groups.is_empty() {
+                        ui_tr(
+                            self.cfg.language,
+                            "No exact duplicate images found.",
+                            "لم يتم العثور على صور مكررة.",
+                        )
+                    } else {
+                        ui_tr(
+                            self.cfg.language,
+                            &format!("Found {} group(s) ({dup_files} extra copy/copies).", groups.len()),
+                            &format!("تم العثور على {} مجموعة ({dup_files} نسخة مكررة).", groups.len()),
+                        )
+                    };
+                    self.dup_groups = groups;
+                    self.dup_scanning = false;
+                    self.dup_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => needs_repaint = true,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.dup_scanning = false;
+                    self.dup_rx = None;
                 }
             }
         }
@@ -3235,6 +3276,167 @@ impl SettingsApp {
                         open_in_explorer(&self.cfg.wallpaper_folder);
                     }
                 });
+            });
+        }
+
+        if settings_card_matches(
+            query,
+            "duplicate finder clean recycle bin copies scan مكرر تكرار سلة المحذوفات تنظيف",
+        ) {
+            Self::show_card(ui, pal, |ui| {
+                Self::card_header(
+                    ui,
+                    pal,
+                    lang,
+                    &ui_tr(lang, "Duplicate image finder", "الباحث عن الصور المكررة"),
+                    &ui_tr_wrap(
+                        lang,
+                        "Finds byte-identical copies in your wallpaper folder. Never deletes without confirmation and always uses the Windows Recycle Bin.",
+                        "يكتشف النسخ المتطابقة في مجلد الخلفيات. لا يحذف أبداً دون تأكيد ويستخدم سلة محذوفات ويندوز دائماً.",
+                        66,
+                    ),
+                );
+                ui.horizontal(|ui| {
+                    let scan_lbl = if self.dup_scanning {
+                        ui_tr(lang, "Scanning...", "جاري الفحص...")
+                    } else {
+                        ui_tr(lang, "Scan for duplicates", "فحص التكرارات")
+                    };
+                    if Self::action_button(ui, pal, &scan_lbl, 172.0).clicked() && !self.dup_scanning {
+                        self.dup_scanning = true;
+                        self.dup_confirm_path = None;
+                        self.dup_status.clear();
+                        let folder = self.cfg.wallpaper_folder.clone();
+                        let (tx, rx) = mpsc::channel();
+                        self.dup_rx = Some(rx);
+                        std::thread::spawn(move || {
+                            let groups = find_exact_duplicate_images(&folder);
+                            let _ = tx.send(groups);
+                        });
+                    }
+                    if !self.dup_status.is_empty() {
+                        ui.label(
+                            egui::RichText::new(&self.dup_status)
+                                .size(12.5)
+                                .color(pal.muted),
+                        );
+                    }
+                });
+
+                if let Some(confirm_p) = self.dup_confirm_path.clone() {
+                    ui.add_space(6.0);
+                    let fname = confirm_p
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| confirm_p.to_string_lossy().into_owned());
+                    egui::Frame::none()
+                        .fill(pal.well)
+                        .stroke(egui::Stroke::new(1.2_f32, pal.err))
+                        .rounding(egui::Rounding::same(10.0))
+                        .inner_margin(egui::Margin::same(10.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(ui_tr(
+                                    lang,
+                                    &format!("Move \"{fname}\" to Windows Recycle Bin?"),
+                                    &format!("نقل \"{fname}\" إلى سلة محذوفات ويندوز؟"),
+                                ))
+                                .size(13.0)
+                                .color(pal.text),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                if Self::action_button(
+                                    ui,
+                                    pal,
+                                    &ui_tr(lang, "Confirm Recycle", "تأكيد النقل للسلة"),
+                                    148.0,
+                                )
+                                .clicked()
+                                {
+                                    match move_file_to_recycle_bin(&confirm_p) {
+                                        Ok(()) => {
+                                            for g in &mut self.dup_groups {
+                                                g.files.retain(|f| f != &confirm_p);
+                                            }
+                                            self.dup_groups.retain(|g| g.files.len() >= 2);
+                                            self.dup_status = ui_tr(
+                                                lang,
+                                                "Moved to Recycle Bin.",
+                                                "تم النقل إلى سلة المحذوفات.",
+                                            );
+                                        }
+                                        Err(e) => {
+                                            self.dup_status = e;
+                                        }
+                                    }
+                                    self.dup_confirm_path = None;
+                                }
+                                if Self::action_button(
+                                    ui,
+                                    pal,
+                                    &ui_tr(lang, "Cancel", "إلغاء"),
+                                    88.0,
+                                )
+                                .clicked()
+                                {
+                                    self.dup_confirm_path = None;
+                                }
+                            });
+                        });
+                }
+
+                if !self.dup_groups.is_empty() {
+                    ui.add_space(6.0);
+                    let mut ask_recycle: Option<std::path::PathBuf> = None;
+                    for (gi, grp) in self.dup_groups.iter().take(12).enumerate() {
+                        let mb = grp.size_bytes as f64 / (1024.0 * 1024.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "#{} · {:.2} MB · {} files",
+                                gi + 1,
+                                mb,
+                                grp.files.len()
+                            ))
+                            .family(egui::FontFamily::Name("semibold".into()))
+                            .size(12.5)
+                            .color(pal.accent),
+                        );
+                        for (fi, path) in grp.files.iter().enumerate() {
+                            let short = path
+                                .file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                            ui.horizontal(|ui| {
+                                let badge = if fi == 0 {
+                                    ui_tr(lang, "[Keep]", "[إبقاء]")
+                                } else {
+                                    ui_tr(lang, "[Copy]", "[مكرر]")
+                                };
+                                ui.label(
+                                    egui::RichText::new(format!("{badge}  {short}"))
+                                        .size(12.5)
+                                        .color(if fi == 0 { pal.ok } else { pal.text }),
+                                )
+                                .on_hover_text(path.to_string_lossy().as_ref());
+                                if fi > 0
+                                    && Self::action_button(
+                                        ui,
+                                        pal,
+                                        &ui_tr(lang, "Recycle", "للسلة"),
+                                        80.0,
+                                    )
+                                    .clicked()
+                                {
+                                    ask_recycle = Some(path.clone());
+                                }
+                            });
+                        }
+                    }
+                    if let Some(p) = ask_recycle {
+                        self.dup_confirm_path = Some(p);
+                    }
+                }
             });
         }
 

@@ -1160,6 +1160,143 @@ pub fn fnv1a_hash(s: &str) -> u64 {
     h
 }
 
+/// Group of byte-identical wallpaper images sharing identical size and content hash.
+#[derive(Debug, Clone)]
+pub struct DuplicateGroup {
+    pub size_bytes: u64,
+    pub files: Vec<PathBuf>,
+}
+
+fn hash_file_128(path: &Path) -> Option<(u64, u64)> {
+    use std::io::Read;
+    let mut f = fs::File::open(path).ok()?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut h1: u64 = 14695981039346656037;
+    let mut h2: u64 = 0x9E37_79B9_7F4A_7C15;
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        for &b in &buf[..n] {
+            h1 ^= u64::from(b);
+            h1 = h1.wrapping_mul(1099511628211);
+            h2 = h2.wrapping_mul(0x517C_C1B7_2722_0A95).wrapping_add(u64::from(b) ^ 0xA5);
+        }
+    }
+    Some((h1, h2))
+}
+
+fn files_identical_bytes(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+    let (Ok(mut fa), Ok(mut fb)) = (fs::File::open(a), fs::File::open(b)) else {
+        return false;
+    };
+    let mut ba = [0u8; 32 * 1024];
+    let mut bb = [0u8; 32 * 1024];
+    loop {
+        let (Ok(na), Ok(nb)) = (fa.read(&mut ba), fb.read(&mut bb)) else {
+            return false;
+        };
+        if na != nb {
+            return false;
+        }
+        if na == 0 {
+            return true;
+        }
+        if ba[..na] != bb[..nb] {
+            return false;
+        }
+    }
+}
+
+/// Scans `folder` recursively for byte-identical duplicate images (2-stage: size bucket -> 128-bit hash + byte verify).
+/// Never deletes or modifies any file.
+pub fn find_exact_duplicate_images(folder: &str) -> Vec<DuplicateGroup> {
+    use std::collections::HashMap;
+    let files = list_local_wallpapers(folder);
+    let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
+    for p in files {
+        if let Ok(meta) = fs::metadata(&p) {
+            if meta.is_file() && meta.len() > 0 {
+                by_size.entry(meta.len()).or_default().push(p);
+            }
+        }
+    }
+
+    let mut groups = Vec::new();
+    for (size, bucket) in by_size {
+        if bucket.len() < 2 {
+            continue;
+        }
+        let mut by_hash: HashMap<(u64, u64), Vec<PathBuf>> = HashMap::new();
+        for p in bucket {
+            if let Some(h) = hash_file_128(&p) {
+                by_hash.entry(h).or_default().push(p);
+            }
+        }
+        for (_, cand) in by_hash {
+            if cand.len() < 2 {
+                continue;
+            }
+            // Byte-verify against first file in each sub-cluster to guarantee zero hash-collision false positives
+            let mut clusters: Vec<Vec<PathBuf>> = Vec::new();
+            for p in cand {
+                if let Some(cl) = clusters.iter_mut().find(|c| files_identical_bytes(&c[0], &p)) {
+                    cl.push(p);
+                } else {
+                    clusters.push(vec![p]);
+                }
+            }
+            for cl in clusters {
+                if cl.len() >= 2 {
+                    groups.push(DuplicateGroup {
+                        size_bytes: size,
+                        files: cl,
+                    });
+                }
+            }
+        }
+    }
+    groups.sort_by(|a, b| {
+        let wa = a.size_bytes * (a.files.len() as u64 - 1);
+        let wb = b.size_bytes * (b.files.len() as u64 - 1);
+        wb.cmp(&wa)
+    });
+    groups
+}
+
+/// Safely moves a single file into the Windows Recycle Bin via `SHFileOperationW(FO_DELETE | FOF_ALLOWUNDO)`.
+/// Never permanently deletes files.
+pub fn move_file_to_recycle_bin(path: &Path) -> Result<(), String> {
+    use windows::Win32::UI::Shell::{
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
+        SHFILEOPSTRUCTW,
+    };
+    if !path.is_file() {
+        return Err("File no longer exists.".into());
+    }
+    let abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let cleaned = abs.to_string_lossy();
+    let cleaned = cleaned.strip_prefix(r"\\?\").unwrap_or(&cleaned);
+    let mut wide: Vec<u16> = OsStr::new(cleaned).encode_wide().collect();
+    wide.push(0);
+    wide.push(0); // SHFILEOPSTRUCTW requires double-null-terminated path list
+
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(wide.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_SILENT.0 | FOF_NOERRORUI.0) as u16,
+        ..Default::default()
+    };
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    if rc == 0 && !op.fAnyOperationsAborted.as_bool() {
+        Ok(())
+    } else {
+        Err(format!("Windows Recycle Bin operation failed (code {rc})."))
+    }
+}
+
 /// Enumerates all supported images in `folder` recursively with no silent file cap
 /// (depth-bounded to avoid symlink/junction loops).
 pub fn list_local_wallpapers(folder: &str) -> Vec<PathBuf> {
@@ -2490,5 +2627,29 @@ mod tests {
         assert!(!evaluate_game_battery_pause(true, false, false, true));
         assert!(evaluate_game_battery_pause(false, true, false, true));
         assert!(evaluate_game_battery_pause(true, true, true, true));
+    }
+
+    #[test]
+    fn duplicate_finder_groups_exact_matches_and_ignores_same_size_different_content() {
+        let dir = std::env::temp_dir().join(format!("tayf_dup_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let payload_a = vec![0xAAu8; 4096];
+        let mut payload_b = vec![0xAAu8; 4096];
+        payload_b[2048] = 0x55; // Same length, different byte!
+        let payload_c = vec![0xCCu8; 2048];
+
+        fs::write(dir.join("img1.jpg"), &payload_a).unwrap();
+        fs::write(dir.join("img1_copy.jpg"), &payload_a).unwrap();
+        fs::write(dir.join("img_same_size_diff.jpg"), &payload_b).unwrap();
+        fs::write(dir.join("unique.png"), &payload_c).unwrap();
+
+        let groups = find_exact_duplicate_images(&dir.to_string_lossy());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].size_bytes, 4096);
+        assert_eq!(groups[0].files.len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
