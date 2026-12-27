@@ -948,6 +948,7 @@ pub struct AppConfig {
     pub feature_surprise_me: bool,
     pub feature_collections: bool,
     pub feature_history: bool,
+    pub feature_drag_drop: bool,
     /// Opt-in: match the Windows accent color to each applied wallpaper (restorable).
     pub feature_accent_sync: bool,
     /// Exact original Windows accent registry values, captured once before the first sync.
@@ -1040,6 +1041,7 @@ impl Default for AppConfig {
             feature_surprise_me: true,
             feature_collections: false,
             feature_history: false,
+            feature_drag_drop: false,
             feature_accent_sync: false,
             saved_windows_accent: None,
             favorites: Vec::new(),

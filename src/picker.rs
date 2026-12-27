@@ -89,14 +89,15 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW,
     LoadCursorW, MsgWaitForMultipleObjects, PeekMessageW, RegisterClassW, SetCursor,
     SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_DBLCLKS,
-    GWLP_USERDATA, IDC_ARROW, IDC_HAND, MSG, PM_REMOVE, QS_ALLINPUT, SW_HIDE, SW_SHOW, WM_CHAR, WM_CLOSE,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETCURSOR,
-    WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GWLP_USERDATA, IDC_ARROW, IDC_HAND, MSG, PM_REMOVE, QS_ALLINPUT, SW_HIDE, SW_SHOW, WM_CHAR,
+    WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
+    WM_SETCURSOR, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 // Calm design palette tokens (base values refined per SettingsTheme)
@@ -1096,6 +1097,32 @@ enum PendingClose {
     OpenSettings,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DropAction {
+    Folder(PathBuf),
+    Image(PathBuf),
+}
+
+fn is_supported_image_ext(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "bmp" | "webp" | "jfif"))
+}
+
+fn classify_dropped_paths(paths: &[PathBuf]) -> Option<DropAction> {
+    for p in paths {
+        if p.is_dir() {
+            return Some(DropAction::Folder(p.clone()));
+        }
+    }
+    for p in paths {
+        if p.is_file() && is_supported_image_ext(p) {
+            return Some(DropAction::Image(p.clone()));
+        }
+    }
+    None
+}
+
 enum PickerEvent {
     Wheel(i32),
     KeyDown(u32, bool, bool), // (vk, shift, is_repeat)
@@ -1105,6 +1132,7 @@ enum PickerEvent {
     MouseDown(f32, f32),
     MouseUp(f32, f32),
     DoubleClick(f32, f32),
+    DropFiles(Vec<PathBuf>),
     LostFocus,
     CloseRequested,
 }
@@ -1666,6 +1694,30 @@ unsafe extern "system" fn picker_wndproc(
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
                 if let Ok(mut q) = evs.queue.lock() {
                     q.push(PickerEvent::DoubleClick(x, y));
+                }
+                return LRESULT(0);
+            }
+            WM_DROPFILES => {
+                let hdrop = HDROP(wparam.0 as *mut _);
+                let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+                let mut paths = Vec::with_capacity((count as usize).min(32));
+                for i in 0..count.min(32) {
+                    let needed = DragQueryFileW(hdrop, i, None);
+                    if needed > 0 && needed < 4096 {
+                        let mut buf = vec![0u16; needed as usize + 1];
+                        let written = DragQueryFileW(hdrop, i, Some(&mut buf));
+                        if written > 0 {
+                            paths.push(PathBuf::from(String::from_utf16_lossy(
+                                &buf[..written as usize],
+                            )));
+                        }
+                    }
+                }
+                DragFinish(hdrop);
+                if !paths.is_empty() {
+                    if let Ok(mut q) = evs.queue.lock() {
+                        q.push(PickerEvent::DropFiles(paths));
+                    }
                 }
                 return LRESULT(0);
             }
@@ -2316,6 +2368,9 @@ fn run_picker_loop(
             hover_clickable: AtomicBool::new(false),
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Arc::as_ptr(&shared) as isize);
+        if cfg.feature_drag_drop {
+            DragAcceptFiles(hwnd, true);
+        }
 
         let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: w,
@@ -4686,7 +4741,7 @@ fn run_picker_loop(
                                     }
                                 }
                             }
-                            0x43 if cfg.feature_collections
+                            0x47 if cfg.feature_collections
                                 && matches!(cfg.source_mode, SourceMode::Local | SourceMode::WallpaperEngine) =>
                             {
                                 ignore_next_char = true;
@@ -5138,6 +5193,45 @@ fn run_picker_loop(
                                 active_collection.as_deref(), &mut filtered_indices,
                             );
                             scroll_spring.snap(0.0);
+                        }
+                    }
+                    PickerEvent::DropFiles(paths) if cfg.feature_drag_drop => {
+                        match classify_dropped_paths(&paths) {
+                            Some(DropAction::Folder(dir)) => {
+                                let dir_s = dir.to_string_lossy().into_owned();
+                                cfg.source_mode = SourceMode::Local;
+                                cfg.wallpaper_folder = dir_s.clone();
+                                cfg.remember_folder(&dir_s);
+                                queue_cfg_save(cfg, baseline_cfg);
+                                history_view = false;
+                                folders_open = false;
+                                all_items.clear();
+                                filtered_indices.clear();
+                                scroll_spring.snap(0.0);
+                                load_state = LoadState::Loading;
+                                active_gen = start_source_load(cfg, None, wh_page, &source_gen, &src_tx);
+                                let short = dir
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().into_owned())
+                                    .unwrap_or(dir_s);
+                                toast_text = format!("{} · {short}", tr(cfg.language, "Loaded folder", "تم تحميل المجلد"));
+                                toast_until = Instant::now() + Duration::from_millis(1500);
+                                bg_dirty = true;
+                            }
+                            Some(DropAction::Image(img_path)) => {
+                                if download_rx.is_none() {
+                                    trigger_apply_local = Some((img_path, None, None));
+                                }
+                            }
+                            None => {
+                                toast_text = tr(
+                                    cfg.language,
+                                    "Drop a JPG, PNG, WebP, BMP image or a folder",
+                                    "أسقط صورة JPG أو PNG أو WebP أو BMP أو مجلداً",
+                                )
+                                .into();
+                                toast_until = Instant::now() + Duration::from_millis(1600);
+                            }
                         }
                     }
                     _ => {}
@@ -8704,5 +8798,21 @@ mod tests {
         let d_blue = accent_color_distance(blue, [0.35, 0.55, 0.95, 1.0]);
         let d_red = accent_color_distance(blue, [0.92, 0.22, 0.22, 1.0]);
         assert!(d_blue < 0.05 && d_red > 0.50);
+    }
+
+    #[test]
+    fn drag_drop_classifier_distinguishes_folders_images_and_unsupported_files() {
+        let dir = std::env::temp_dir().join(format!("tayf_dnd_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("drop.webp");
+        let txt = dir.join("readme.txt");
+        std::fs::write(&img, b"RIFF0000WEBP").unwrap();
+        std::fs::write(&txt, b"hello").unwrap();
+
+        assert_eq!(classify_dropped_paths(std::slice::from_ref(&dir)), Some(DropAction::Folder(dir.clone())));
+        assert_eq!(classify_dropped_paths(&[txt.clone(), img.clone()]), Some(DropAction::Image(img.clone())));
+        assert_eq!(classify_dropped_paths(&[txt]), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

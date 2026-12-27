@@ -3549,8 +3549,8 @@ impl SettingsApp {
                     &ui_tr(lang, "Collections & tags", "المجموعات والوسوم"),
                     &ui_tr_wrap(
                         lang,
-                        "Organize wallpapers beyond favorites. In Tayf press C to filter by collection, Shift+C to tag, or search #tag.",
-                        "نظم خلفياتك خارج المفضلة. داخل طيف اضغط C للتصفية، Shift+C لإضافة وسم، أو ابحث بـ #الوسم.",
+                        "Organize wallpapers beyond favorites. In Tayf press G to filter by collection, Shift+G to tag, or search #tag.",
+                        "نظم خلفياتك خارج المفضلة. داخل طيف اضغط G للتصفية، Shift+G لإضافة وسم، أو ابحث بـ #الوسم.",
                         66,
                     ),
                 );
@@ -3561,8 +3561,8 @@ impl SettingsApp {
                     &ui_tr(lang, "Enable collections & tags", "تفعيل المجموعات والوسوم"),
                     &ui_tr(
                         lang,
-                        "Adds collection filtering (C), tagging (Shift+C), and #tag search.",
-                        "يضيف تصفية المجموعات (C) والوسم (Shift+C) والبحث بـ #وسم.",
+                        "Adds collection filtering (G), tagging (Shift+G), and #tag search.",
+                        "يضيف تصفية المجموعات (G) والوسم (Shift+G) والبحث بـ #وسم.",
                     ),
                     &mut f_col,
                     dt,
@@ -4725,6 +4725,23 @@ impl SettingsApp {
                     needs_repaint,
                 ) {
                     self.cfg.feature_surprise_me = f_surp;
+                    dirty = true;
+                }
+                let mut f_dnd = self.cfg.feature_drag_drop;
+                if self.toggle_row(
+                    ui,
+                    pal,
+                    &ui_tr(lang, "Drag & drop into picker", "السحب والإفلات داخل العجلة"),
+                    &ui_tr(
+                        lang,
+                        "Drop any image to apply it or drop a folder to load it directly into Tayf.",
+                        "أسقط أي صورة لتطبيقها أو مجلداً لتحميله مباشرة داخل طيف.",
+                    ),
+                    &mut f_dnd,
+                    dt,
+                    needs_repaint,
+                ) {
+                    self.cfg.feature_drag_drop = f_dnd;
                     dirty = true;
                 }
                 let mut f_accent = self.cfg.feature_accent_sync;
