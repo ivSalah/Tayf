@@ -3634,7 +3634,26 @@ fn run_picker_loop(
             let had_events = !events.is_empty();
             for ev in events {
                 if closing_since.is_some() {
-                    continue;
+                    // Mid-flight dismiss interruptibility: scrolling or pressing any non-Esc key
+                    // during a Dismiss fade retargets smoothly back to open from live alpha!
+                    let can_reopen = matches!(pending_close, Some(PendingClose::Dismiss))
+                        && match ev {
+                            PickerEvent::Wheel(_) => true,
+                            PickerEvent::KeyDown(vk, _, _) => vk != 0x1B,
+                            _ => false,
+                        };
+                    if can_reopen {
+                        closing_since = None;
+                        pending_close = None;
+                        reverse_open_on_close = false;
+                        open_spring.pos = cur_vis_alpha.clamp(0.05, 1.0);
+                        open_spring.vel = 0.0;
+                        open_spring.omega = OMEGA_OPEN;
+                        open_spring.set_target(1.0);
+                        dismiss_spring.snap(1.0);
+                    } else {
+                        continue;
+                    }
                 }
                 // Any real user input interrupts a Surprise spin from its live position.
                 if surprise_spinning
