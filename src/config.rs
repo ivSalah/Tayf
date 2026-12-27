@@ -945,6 +945,7 @@ pub struct AppConfig {
     pub feature_monitor_throw: bool,
     pub feature_color_mood: bool,
     pub feature_surprise_me: bool,
+    pub feature_collections: bool,
     /// Opt-in: match the Windows accent color to each applied wallpaper (restorable).
     pub feature_accent_sync: bool,
     /// Exact original Windows accent registry values, captured once before the first sync.
@@ -953,6 +954,8 @@ pub struct AppConfig {
 
     // State
     pub favorites: Vec<String>,
+    pub collections: Vec<String>,
+    pub wallpaper_tags: BTreeMap<String, Vec<String>>,
     pub last_wallpaper: String,
     pub previous_wallpaper: String,
     pub last_we_wallpaper: String,
@@ -1031,9 +1034,12 @@ impl Default for AppConfig {
             feature_monitor_throw: true,
             feature_color_mood: true,
             feature_surprise_me: true,
+            feature_collections: false,
             feature_accent_sync: false,
             saved_windows_accent: None,
             favorites: Vec::new(),
+            collections: Vec::new(),
+            wallpaper_tags: BTreeMap::new(),
             last_wallpaper: String::new(),
             previous_wallpaper: String::new(),
             last_we_wallpaper: String::new(),
@@ -1196,6 +1202,72 @@ impl AppConfig {
             self.favorites.push(path.to_string());
             true
         }
+    }
+
+    pub fn add_collection(&mut self, raw_name: &str) -> bool {
+        let name = raw_name.trim().trim_start_matches('#').trim();
+        if name.is_empty() || name.len() > 32 {
+            return false;
+        }
+        if self.collections.iter().any(|c| c.eq_ignore_ascii_case(name)) {
+            return false;
+        }
+        if self.collections.len() >= 24 {
+            return false;
+        }
+        self.collections.push(name.to_string());
+        true
+    }
+
+    pub fn remove_collection(&mut self, name: &str) {
+        self.collections.retain(|c| !c.eq_ignore_ascii_case(name));
+        for tags in self.wallpaper_tags.values_mut() {
+            tags.retain(|t| !t.eq_ignore_ascii_case(name));
+        }
+        self.wallpaper_tags.retain(|_, tags| !tags.is_empty());
+    }
+
+    fn tag_key(path: &str) -> String {
+        path.trim().replace('/', "\\").to_ascii_lowercase()
+    }
+
+    pub fn tags_for_wallpaper(&self, path: &str) -> Vec<String> {
+        self.wallpaper_tags
+            .get(&Self::tag_key(path))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn wallpaper_has_tag(&self, path: &str, tag: &str) -> bool {
+        self.wallpaper_tags
+            .get(&Self::tag_key(path))
+            .is_some_and(|tags| tags.iter().any(|t| t.eq_ignore_ascii_case(tag)))
+    }
+
+    pub fn toggle_wallpaper_tag(&mut self, path: &str, raw_tag: &str) -> bool {
+        let tag = raw_tag.trim().trim_start_matches('#').trim();
+        if tag.is_empty() {
+            return false;
+        }
+        let key = Self::tag_key(path);
+        let entry = self.wallpaper_tags.entry(key.clone()).or_default();
+        if let Some(pos) = entry.iter().position(|t| t.eq_ignore_ascii_case(tag)) {
+            entry.remove(pos);
+            if entry.is_empty() {
+                self.wallpaper_tags.remove(&key);
+            }
+            false
+        } else {
+            entry.push(tag.to_string());
+            true
+        }
+    }
+
+    pub fn collection_item_count(&self, name: &str) -> usize {
+        self.wallpaper_tags
+            .values()
+            .filter(|tags| tags.iter().any(|t| t.eq_ignore_ascii_case(name)))
+            .count()
     }
 
     /// Remembers a wallpaper folder in `saved_folders` (capped at 9, case-insensitive deduplicated).
@@ -1425,5 +1497,24 @@ mod tests {
         assert!(cfg.is_daytime_hour(22));
         assert!(cfg.is_daytime_hour(3));
         assert!(!cfg.is_daytime_hour(12));
+    }
+
+    #[test]
+    fn collections_and_tags_add_toggle_and_remove_cleanly() {
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.feature_collections, "new feature must be OFF by default");
+        assert!(cfg.add_collection("Minimal"));
+        assert!(!cfg.add_collection("minimal"), "duplicate case-insensitive rejected");
+        assert!(cfg.add_collection("#Nature"));
+        assert_eq!(cfg.collections, vec!["Minimal", "Nature"]);
+
+        let wp = r"C:\Walls\Peak.jpg";
+        assert!(cfg.toggle_wallpaper_tag(wp, "Minimal"));
+        assert!(cfg.wallpaper_has_tag(r"c:/walls/peak.jpg", "minimal"));
+        assert_eq!(cfg.collection_item_count("Minimal"), 1);
+
+        cfg.remove_collection("Minimal");
+        assert!(!cfg.wallpaper_has_tag(wp, "Minimal"));
+        assert!(cfg.wallpaper_tags.is_empty());
     }
 }

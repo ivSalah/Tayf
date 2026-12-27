@@ -307,6 +307,7 @@ struct SettingsApp {
     toggle_anim: HashMap<u64, f32>,
     last_frame_time: Instant,
     window_visible: bool,
+    new_collection_input: String,
 }
 
 pub fn run_settings_window() {
@@ -387,6 +388,7 @@ pub fn run_settings_window() {
                 toggle_anim: HashMap::new(),
                 last_frame_time: now,
                 window_visible: true,
+                new_collection_input: String::new(),
             }))
         }),
     );
@@ -3233,6 +3235,79 @@ impl SettingsApp {
                         open_in_explorer(&self.cfg.wallpaper_folder);
                     }
                 });
+            });
+        }
+
+        if settings_card_matches(
+            query,
+            "collections tags organize favorites labels مجموعات وسوم تصنيفات",
+        ) {
+            Self::show_card(ui, pal, |ui| {
+                Self::card_header(
+                    ui,
+                    pal,
+                    lang,
+                    &ui_tr(lang, "Collections & tags", "المجموعات والوسوم"),
+                    &ui_tr_wrap(
+                        lang,
+                        "Organize wallpapers beyond favorites. In Tayf press C to filter by collection, Shift+C to tag, or search #tag.",
+                        "نظم خلفياتك خارج المفضلة. داخل طيف اضغط C للتصفية، Shift+C لإضافة وسم، أو ابحث بـ #الوسم.",
+                        66,
+                    ),
+                );
+                let mut f_col = self.cfg.feature_collections;
+                if self.toggle_row(
+                    ui,
+                    pal,
+                    &ui_tr(lang, "Enable collections & tags", "تفعيل المجموعات والوسوم"),
+                    &ui_tr(
+                        lang,
+                        "Adds collection filtering (C), tagging (Shift+C), and #tag search.",
+                        "يضيف تصفية المجموعات (C) والوسم (Shift+C) والبحث بـ #وسم.",
+                    ),
+                    &mut f_col,
+                    dt,
+                    needs_repaint,
+                ) {
+                    self.cfg.feature_collections = f_col;
+                    dirty = true;
+                }
+                if self.cfg.feature_collections {
+                    ui.add_space(4.0);
+                    let field_w = (ui.available_width() - 108.0).max(180.0);
+                    ui.horizontal(|ui| {
+                        let resp = Self::text_field(
+                            ui,
+                            &mut self.new_collection_input,
+                            &ui_tr(lang, "New collection name (e.g. Minimal, OLED)...", "اسم مجموعة جديدة..."),
+                            field_w,
+                        );
+                        let enter_add = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if (Self::action_button(ui, pal, &ui_tr(lang, "Add", "إضافة"), 92.0).clicked() || enter_add)
+                            && self.cfg.add_collection(&self.new_collection_input)
+                        {
+                            self.new_collection_input.clear();
+                            dirty = true;
+                        }
+                    });
+                    if !self.cfg.collections.is_empty() {
+                        ui.add_space(6.0);
+                        let mut remove_col: Option<String> = None;
+                        ui.horizontal_wrapped(|ui| {
+                            for col in &self.cfg.collections {
+                                let count = self.cfg.collection_item_count(col);
+                                let lbl = format!("#{col} ({count})  ×");
+                                if Self::choice_chip(ui, pal, count > 0, &shape_ar_for_egui(&lbl)).clicked() {
+                                    remove_col = Some(col.clone());
+                                }
+                            }
+                        });
+                        if let Some(rc) = remove_col {
+                            self.cfg.remove_collection(&rc);
+                            dirty = true;
+                        }
+                    }
+                }
             });
         }
 

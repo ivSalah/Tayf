@@ -2694,6 +2694,7 @@ fn run_picker_loop(
         let mut all_items: Vec<PickerItem> = Vec::new();
         let mut filtered_indices: Vec<usize> = Vec::new();
         let mut favorites_only = false;
+        let mut active_collection: Option<String> = None;
         let mut active_mood = ColorMood::All;
         let mut is_searching = false;
         let mut ignore_next_char = false;
@@ -2785,9 +2786,11 @@ fn run_picker_loop(
                               fav_only: bool,
                               mood: ColorMood,
                               query: &str,
+                              active_col: Option<&str>,
                               out: &mut Vec<usize>| {
             out.clear();
             let q = query.trim().to_lowercase();
+            let tag_only_q = q.strip_prefix('#').map(str::trim);
             for (i, item) in all.iter().enumerate() {
                 let fav_key = if item.is_we {
                     item.we_project_json.to_string_lossy()
@@ -2797,14 +2800,35 @@ fn run_picker_loop(
                 if !item.is_online && fav_only && !cfg.is_favorite(&fav_key) {
                     continue;
                 }
+                if !item.is_online && cfg.feature_collections {
+                    if let Some(col) = active_col {
+                        if !cfg.wallpaper_has_tag(&fav_key, col) {
+                            continue;
+                        }
+                    }
+                }
                 if mood != ColorMood::All
                     && (item.thumb_state != ThumbState::Loaded
                         || classify_color_mood(item.accent) != mood)
                 {
                     continue;
                 }
-                if !q.is_empty() && !item.is_online && !item.name_lower.contains(&q) {
-                    continue;
+                if !q.is_empty() && !item.is_online {
+                    if let Some(tq) = tag_only_q.filter(|_| cfg.feature_collections) {
+                        let tags = cfg.tags_for_wallpaper(&fav_key);
+                        if !tags.iter().any(|t| t.to_lowercase().contains(tq)) {
+                            continue;
+                        }
+                    } else {
+                        let tag_hit = cfg.feature_collections
+                            && cfg
+                                .tags_for_wallpaper(&fav_key)
+                                .iter()
+                                .any(|t| t.to_lowercase().contains(&q));
+                        if !item.name_lower.contains(&q) && !tag_hit {
+                            continue;
+                        }
+                    }
                 }
                 out.push(i);
             }
@@ -3253,7 +3277,7 @@ fn run_picker_loop(
                                 hover_spring: Spring1D::new(0.0, OMEGA_HOVER),
                             });
                         }
-                        rebuild_filter(&all_items, cfg, favorites_only, active_mood, &search_query, &mut filtered_indices);
+                        rebuild_filter(&all_items, cfg, favorites_only, active_mood, &search_query, active_collection.as_deref(), &mut filtered_indices);
                         load_state = if all_items.is_empty() {
                             LoadState::Empty
                         } else {
@@ -3328,7 +3352,7 @@ fn run_picker_loop(
                                 hover_spring: Spring1D::new(0.0, OMEGA_HOVER),
                             });
                         }
-                        rebuild_filter(&all_items, cfg, favorites_only, active_mood, &search_query, &mut filtered_indices);
+                        rebuild_filter(&all_items, cfg, favorites_only, active_mood, &search_query, active_collection.as_deref(), &mut filtered_indices);
                         load_state = if all_items.is_empty() {
                             LoadState::Empty
                         } else {
@@ -3374,7 +3398,7 @@ fn run_picker_loop(
                                 hover_spring: Spring1D::new(0.0, OMEGA_HOVER),
                             });
                         }
-                        rebuild_filter(&all_items, cfg, favorites_only, active_mood, &search_query, &mut filtered_indices);
+                        rebuild_filter(&all_items, cfg, favorites_only, active_mood, &search_query, active_collection.as_deref(), &mut filtered_indices);
                         load_state = if all_items.is_empty() {
                             LoadState::Empty
                         } else {
@@ -3396,7 +3420,7 @@ fn run_picker_loop(
                                     if active_mood != ColorMood::All
                                         && classify_color_mood(accent) == active_mood
                                     {
-                                        rebuild_filter(&all_items, cfg, favorites_only, active_mood, &search_query, &mut filtered_indices);
+                                        rebuild_filter(&all_items, cfg, favorites_only, active_mood, &search_query, active_collection.as_deref(), &mut filtered_indices);
                                     }
                                     bg_dirty = true;
                                 } else {
@@ -3437,7 +3461,7 @@ fn run_picker_loop(
                                 if active_mood != ColorMood::All
                                     && classify_color_mood(accent) == active_mood
                                 {
-                                    rebuild_filter(&all_items, cfg, favorites_only, active_mood, &search_query, &mut filtered_indices);
+                                    rebuild_filter(&all_items, cfg, favorites_only, active_mood, &search_query, active_collection.as_deref(), &mut filtered_indices);
                                 }
                                 bg_dirty = true;
                                 uploaded_this_frame += 1;
@@ -3467,7 +3491,7 @@ fn run_picker_loop(
                                     if active_mood != ColorMood::All
                                         && classify_color_mood(accent) == active_mood
                                     {
-                                        rebuild_filter(&all_items, cfg, favorites_only, active_mood, &search_query, &mut filtered_indices);
+                                        rebuild_filter(&all_items, cfg, favorites_only, active_mood, &search_query, active_collection.as_deref(), &mut filtered_indices);
                                     }
                                     bg_dirty = true;
                                 } else {
@@ -3891,7 +3915,7 @@ fn run_picker_loop(
                             search_query.clear();
                             is_searching = false;
                             if matches!(cfg.source_mode, SourceMode::Local | SourceMode::WallpaperEngine) {
-                                rebuild_filter(&all_items, cfg, favorites_only, active_mood, "", &mut filtered_indices);
+                                rebuild_filter(&all_items, cfg, favorites_only, active_mood, "", active_collection.as_deref(), &mut filtered_indices);
                                 scroll_spring.snap(0.0);
                             }
                             bg_dirty = true;
@@ -3935,7 +3959,7 @@ fn run_picker_loop(
                                 } else {
                                     dot.mood
                                 };
-                                rebuild_filter(&all_items, cfg, favorites_only, active_mood, &search_query, &mut filtered_indices);
+                                rebuild_filter(&all_items, cfg, favorites_only, active_mood, &search_query, active_collection.as_deref(), &mut filtered_indices);
                                 scroll_spring.snap(0.0);
                                 toast_text = format!("Mood · {}", active_mood.name());
                                 toast_until = Instant::now() + Duration::from_millis(1100);
@@ -4004,15 +4028,15 @@ fn run_picker_loop(
                                     StateAction::ClearSearch => {
                                         is_searching = false;
                                         search_query.clear();
-                                        rebuild_filter(&all_items, cfg, favorites_only, active_mood, "", &mut filtered_indices);
+                                        rebuild_filter(&all_items, cfg, favorites_only, active_mood, "", active_collection.as_deref(), &mut filtered_indices);
                                     }
                                     StateAction::ClearFavorites => {
                                         favorites_only = false;
-                                        rebuild_filter(&all_items, cfg, false, active_mood, &search_query, &mut filtered_indices);
+                                        rebuild_filter(&all_items, cfg, false, active_mood, &search_query, active_collection.as_deref(), &mut filtered_indices);
                                     }
                                     StateAction::ClearMood => {
                                         active_mood = ColorMood::All;
-                                        rebuild_filter(&all_items, cfg, favorites_only, ColorMood::All, &search_query, &mut filtered_indices);
+                                        rebuild_filter(&all_items, cfg, favorites_only, ColorMood::All, &search_query, active_collection.as_deref(), &mut filtered_indices);
                                     }
                                     StateAction::SwitchSource => {
                                         switch_source_to = Some(cfg.source_mode.next());
@@ -4178,11 +4202,12 @@ fn run_picker_loop(
                             } else if peek_active || peek_spring.pos > 0.05 {
                                 peek_active = false;
                                 peek_spring.set_target(0.0);
-                            } else if is_searching || !search_query.is_empty() || active_mood != ColorMood::All {
+                            } else if is_searching || !search_query.is_empty() || active_mood != ColorMood::All || active_collection.is_some() {
                                 is_searching = false;
                                 search_query.clear();
                                 active_mood = ColorMood::All;
-                                rebuild_filter(&all_items, cfg, favorites_only, ColorMood::All, "", &mut filtered_indices);
+                                active_collection = None;
+                                rebuild_filter(&all_items, cfg, favorites_only, ColorMood::All, "", active_collection.as_deref(), &mut filtered_indices);
                             } else {
                                 if !cfg.reduce_motion && open_spring.pos < 0.85 {
                                     reverse_open_on_close = true;
@@ -4277,7 +4302,7 @@ fn run_picker_loop(
                             if search_query.pop().is_none() {
                                 is_searching = false;
                             }
-                            rebuild_filter(&all_items, cfg, favorites_only, active_mood, &search_query, &mut filtered_indices);
+                            rebuild_filter(&all_items, cfg, favorites_only, active_mood, &search_query, active_collection.as_deref(), &mut filtered_indices);
                             scroll_spring.snap(0.0);
                         }
                         0x27 | 0x28 | 0x44 if !is_searching || vk != 0x44 => {
@@ -4486,6 +4511,78 @@ fn run_picker_loop(
                                 };
                                 toast_until = Instant::now() + Duration::from_millis(1200);
                             }
+                            0x43 if cfg.feature_collections
+                                && matches!(cfg.source_mode, SourceMode::Local | SourceMode::WallpaperEngine) =>
+                            {
+                                ignore_next_char = true;
+                                if cfg.collections.is_empty() {
+                                    toast_text = tr(
+                                        cfg.language,
+                                        "Add collections in Settings -> Library",
+                                        "أضف مجموعات من الإعدادات ← المكتبة",
+                                    )
+                                    .into();
+                                    toast_until = Instant::now() + Duration::from_millis(1600);
+                                } else if shift && !filtered_indices.is_empty() {
+                                    let target_col = active_collection
+                                        .clone()
+                                        .unwrap_or_else(|| cfg.collections[0].clone());
+                                    let ci = wrap_mod(scroll_spring.target.round() as i32, filtered_indices.len());
+                                    let it = &all_items[filtered_indices[ci]];
+                                    let p = if it.is_we {
+                                        it.we_project_json.to_string_lossy().into_owned()
+                                    } else {
+                                        it.full_path.to_string_lossy().into_owned()
+                                    };
+                                    let added = cfg.toggle_wallpaper_tag(&p, &target_col);
+                                    queue_cfg_save(cfg, baseline_cfg);
+                                    toast_text = if added {
+                                        format!("+#{target_col}")
+                                    } else {
+                                        format!("-#{target_col}")
+                                    };
+                                    toast_until = Instant::now() + Duration::from_millis(1200);
+                                    if active_collection.is_some() {
+                                        rebuild_filter(
+                                            &all_items,
+                                            cfg,
+                                            favorites_only,
+                                            active_mood,
+                                            &search_query,
+                                            active_collection.as_deref(),
+                                            &mut filtered_indices,
+                                        );
+                                    }
+                                } else {
+                                    let next_col = match active_collection.as_deref() {
+                                        None => Some(cfg.collections[0].clone()),
+                                        Some(cur) => {
+                                            let idx = cfg
+                                                .collections
+                                                .iter()
+                                                .position(|c| c.eq_ignore_ascii_case(cur))
+                                                .unwrap_or(0);
+                                            cfg.collections.get(idx + 1).cloned()
+                                        }
+                                    };
+                                    active_collection = next_col;
+                                    rebuild_filter(
+                                        &all_items,
+                                        cfg,
+                                        favorites_only,
+                                        active_mood,
+                                        &search_query,
+                                        active_collection.as_deref(),
+                                        &mut filtered_indices,
+                                    );
+                                    scroll_spring.snap(0.0);
+                                    toast_text = match active_collection.as_deref() {
+                                        Some(c) => format!("#{c} ({})", filtered_indices.len()),
+                                        None => tr(cfg.language, "All collections", "كل المجموعات").into(),
+                                    };
+                                    toast_until = Instant::now() + Duration::from_millis(1300);
+                                }
+                            }
                             0x56 if matches!(cfg.source_mode, SourceMode::Local | SourceMode::WallpaperEngine)
                                 && !filtered_indices.is_empty() =>
                             {
@@ -4512,7 +4609,7 @@ fn run_picker_loop(
                                         favorites_only,
                                         active_mood,
                                         &search_query,
-                                        &mut filtered_indices,
+                                        active_collection.as_deref(), &mut filtered_indices,
                                     );
                                 }
                             }
@@ -4525,7 +4622,7 @@ fn run_picker_loop(
                                     favorites_only,
                                     active_mood,
                                     &search_query,
-                                    &mut filtered_indices,
+                                    active_collection.as_deref(), &mut filtered_indices,
                                 );
                                 if favorites_only && filtered_indices.is_empty() {
                                     favorites_only = false;
@@ -4535,7 +4632,7 @@ fn run_picker_loop(
                                         false,
                                         active_mood,
                                         &search_query,
-                                        &mut filtered_indices,
+                                        active_collection.as_deref(), &mut filtered_indices,
                                     );
                                     toast_text = tr(
                                         cfg.language,
@@ -4863,7 +4960,7 @@ fn run_picker_loop(
                                 favorites_only,
                                 active_mood,
                                 &search_query,
-                                &mut filtered_indices,
+                                active_collection.as_deref(), &mut filtered_indices,
                             );
                             scroll_spring.snap(0.0);
                         }
@@ -6670,7 +6767,24 @@ fn run_picker_loop(
                 } else {
                     ""
                 };
-                let meta_line = if it.is_online {
+                let tag_suffix = if !it.is_online && cfg.feature_collections {
+                    let tags = cfg.tags_for_wallpaper(&fav_key);
+                    if tags.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "   ·   {}",
+                            tags.iter()
+                                .take(3)
+                                .map(|t| format!("#{t}"))
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        )
+                    }
+                } else {
+                    String::new()
+                };
+                let mut meta_line = if it.is_online {
                     format!(
                         "{}{}   ·   {} / {}   ·   {}   ·   {} {}  ([ / ])",
                         star,
@@ -6696,6 +6810,9 @@ fn run_picker_loop(
                 } else {
                     format!("{}{}   ·   {} / {}   ·   {}", star, it.name, ci + 1, count, it.resolution_label)
                 };
+                if !tag_suffix.is_empty() {
+                    meta_line.push_str(&tag_suffix);
+                }
                 let meta_layout_opt = if cached_meta.as_ref().is_some_and(|(s, _)| s == &meta_line) {
                     cached_meta.as_ref().map(|(_, l)| l.clone())
                 } else {
