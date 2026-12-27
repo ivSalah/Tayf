@@ -29,8 +29,9 @@ use crate::wallpaper_engine::{
 use crate::win_util::{
     blur_wallpaper_for_backdrop, decode_image_bytes_wic, decode_image_file_wic, enum_monitors,
     expected_prepared_wallpaper_path, extract_vibrant_accent, get_desktop_wallpaper_position,
-    get_wallpaper_for_monitor, init_dpi_and_com, list_local_wallpapers, monitor_at_cursor,
-    play_ui_sound, to_wide_null, transcoded_wallpaper_path, window_dpi_scale, ComGuard,
+    get_wallpaper_for_monitor, init_dpi_and_com, list_local_wallpapers, load_wallhaven_disk_cache,
+    monitor_at_cursor, play_ui_sound, save_wallhaven_disk_cache, to_wide_null,
+    transcoded_wallpaper_path, window_dpi_scale, ComGuard,
     DesktopWallpaperPosition, MonitorRect, RgbaImage, UiSound, WicDecoderSession,
 };
 use std::cell::RefCell;
@@ -605,23 +606,30 @@ impl WhHdQueue {
     }
 }
 
-/// Bounded in-memory LRU cache of decoded thumbnails inside the warm `--gpu-helper` process.
-/// Explicitly cleared in `release_cached_picker_factories()` on idle exit so idle RAM returns to ~3 MB.
+/// Byte-budgeted in-memory LRU cache of decoded thumbnails inside the warm `--gpu-helper` process.
+/// Caps BOTH total pixel bytes (`max_bytes`) and entry count so 1280px HD previews can never bloat RAM,
+/// and is explicitly cleared in `release_cached_picker_factories()` on idle exit.
 struct ThumbMemCache {
     max_entries: usize,
-    entries: VecDeque<(String, Arc<RgbaImage>, [f32; 4])>,
+    max_bytes: usize,
+    total_bytes: usize,
+    entries: VecDeque<(String, Arc<RgbaImage>, [f32; 4], usize)>,
 }
 
+const THUMB_MEM_CACHE_MAX_BYTES: usize = 48 * 1024 * 1024; // 48 MB strict RAM cap
+
 impl ThumbMemCache {
-    fn new(max_entries: usize) -> Self {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
             max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(1024 * 1024),
+            total_bytes: 0,
             entries: VecDeque::with_capacity(max_entries.min(128)),
         }
     }
 
     fn get(&mut self, key: &str) -> Option<(Arc<RgbaImage>, [f32; 4])> {
-        let idx = self.entries.iter().position(|(k, _, _)| k == key)?;
+        let idx = self.entries.iter().position(|(k, _, _, _)| k == key)?;
         let entry = self.entries.remove(idx)?;
         let out = (Arc::clone(&entry.1), entry.2);
         self.entries.push_front(entry);
@@ -629,17 +637,31 @@ impl ThumbMemCache {
     }
 
     fn insert(&mut self, key: String, img: Arc<RgbaImage>, accent: [f32; 4]) {
-        if let Some(idx) = self.entries.iter().position(|(k, _, _)| k == &key) {
-            self.entries.remove(idx);
+        let item_bytes = img.pixels.len();
+        if let Some(idx) = self.entries.iter().position(|(k, _, _, _)| k == &key) {
+            if let Some(old) = self.entries.remove(idx) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.3);
+            }
         }
-        while self.entries.len() >= self.max_entries {
-            self.entries.pop_back();
+        if item_bytes > self.max_bytes {
+            return;
         }
-        self.entries.push_front((key, img, accent));
+        while self.entries.len() >= self.max_entries
+            || self.total_bytes.saturating_add(item_bytes) > self.max_bytes
+        {
+            if let Some(evicted) = self.entries.pop_back() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.3);
+            } else {
+                break;
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(item_bytes);
+        self.entries.push_front((key, img, accent, item_bytes));
     }
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.total_bytes = 0;
     }
 }
 
@@ -649,7 +671,8 @@ static WARM_THUMB_MEM_CACHE: OnceLock<Mutex<ThumbMemCache>> = OnceLock::new();
 static WARM_DIR_CACHE: OnceLock<Mutex<Option<WarmDirEntry>>> = OnceLock::new();
 
 fn warm_thumb_cache() -> &'static Mutex<ThumbMemCache> {
-    WARM_THUMB_MEM_CACHE.get_or_init(|| Mutex::new(ThumbMemCache::new(96)))
+    WARM_THUMB_MEM_CACHE
+        .get_or_init(|| Mutex::new(ThumbMemCache::new(96, THUMB_MEM_CACHE_MAX_BYTES)))
 }
 
 fn warm_dir_cache() -> &'static Mutex<Option<WarmDirEntry>> {
@@ -1911,6 +1934,7 @@ fn spawn_wallhaven_hd_workers(
                 let decoded = if let Some(hit) = cached_mem {
                     Some(hit)
                 } else {
+                    let hd_cache_key = format!("hd_{}", job.wh_id);
                     let img_opt = if let Some(local_path) =
                         find_existing_download(&job.wh_id, &job.download_folder)
                     {
@@ -1919,11 +1943,22 @@ fn spawn_wallhaven_hd_workers(
                         } else {
                             decode_image_file_wic(&local_path, WH_HD_PREVIEW_MAX_W)
                         }
+                    } else if let Some(cached_bytes) = load_wallhaven_disk_cache(&hd_cache_key) {
+                        if let Some(ref session) = wic {
+                            session.decode_bytes(&cached_bytes, WH_HD_PREVIEW_MAX_W)
+                        } else {
+                            decode_image_bytes_wic(&cached_bytes, WH_HD_PREVIEW_MAX_W)
+                        }
                     } else if let Ok(bytes) = download_preview_bytes(&job.full_url) {
+                        save_wallhaven_disk_cache(&hd_cache_key, &bytes);
                         if gen_ref.load(Ordering::Acquire) != job.gen_id {
                             continue;
                         }
-                        decode_image_bytes_wic(&bytes, WH_HD_PREVIEW_MAX_W)
+                        if let Some(ref session) = wic {
+                            session.decode_bytes(&bytes, WH_HD_PREVIEW_MAX_W)
+                        } else {
+                            decode_image_bytes_wic(&bytes, WH_HD_PREVIEW_MAX_W)
+                        }
                     } else {
                         None
                     };
@@ -2036,17 +2071,29 @@ fn spawn_wallhaven_loader(
                     let wake_c = wake.clone();
                     joins.push(std::thread::spawn(move || {
                         let _com = ComGuard::new();
+                        let wic = WicDecoderSession::new();
                         loop {
                             if gen_ref.load(Ordering::Acquire) != gen_id {
                                 break;
                             }
                             let next = q_ref.lock().ok().and_then(|mut g| g.pop_front());
                             let Some((idx, e)) = next else { break; };
-                            if let Ok(bytes) = download_bytes(&e.thumb_url) {
+                            let cache_key = format!("th_{}", e.id);
+                            let bytes_opt = load_wallhaven_disk_cache(&cache_key).or_else(|| {
+                                let fetched = download_bytes(&e.thumb_url).ok()?;
+                                save_wallhaven_disk_cache(&cache_key, &fetched);
+                                Some(fetched)
+                            });
+                            if let Some(bytes) = bytes_opt {
                                 if gen_ref.load(Ordering::Acquire) != gen_id {
                                     break;
                                 }
-                                if let Some(img) = decode_image_bytes_wic(&bytes, 800) {
+                                let img_opt = if let Some(ref session) = wic {
+                                    session.decode_bytes(&bytes, 800)
+                                } else {
+                                    decode_image_bytes_wic(&bytes, 800)
+                                };
+                                if let Some(img) = img_opt {
                                     let accent = extract_vibrant_accent(&img);
                                     if tx_c
                                         .send(SourceMsg::WallhavenThumb {
@@ -8116,7 +8163,7 @@ mod tests {
 
     #[test]
     fn thumb_mem_cache_respects_lru_and_capacity_cap() {
-        let mut cache = ThumbMemCache::new(3);
+        let mut cache = ThumbMemCache::new(3, 16 * 1024 * 1024);
         cache.insert("a".into(), dummy_img(2, 2), DEFAULT_ACCENT);
         cache.insert("b".into(), dummy_img(2, 2), DEFAULT_ACCENT);
         cache.insert("c".into(), dummy_img(2, 2), DEFAULT_ACCENT);
@@ -8306,5 +8353,27 @@ mod tests {
             .filter(|s| s.to_lowercase().contains(&q_num))
             .collect();
         assert_eq!(matched_night, vec![&"سماء_الليل_١"]);
+    }
+
+    #[test]
+    fn thumb_mem_cache_respects_byte_budget() {
+        // 1 MB cap; each item is 400 KB -> at most 2 items fit in RAM regardless of max_entries=96.
+        let mut cache = ThumbMemCache::new(96, 1024 * 1024);
+        let mk_img = || {
+            Arc::new(RgbaImage {
+                width: 320,
+                height: 320,
+                orig_width: 1920,
+                orig_height: 1080,
+                pixels: vec![0u8; 320 * 320 * 4],
+            })
+        };
+        cache.insert("k1".into(), mk_img(), [1.0; 4]);
+        cache.insert("k2".into(), mk_img(), [1.0; 4]);
+        cache.insert("k3".into(), mk_img(), [1.0; 4]);
+        assert!(cache.total_bytes <= 1024 * 1024);
+        assert!(cache.get("k1").is_none(), "oldest LRU entry must be evicted by byte budget");
+        assert!(cache.get("k2").is_some());
+        assert!(cache.get("k3").is_some());
     }
 }

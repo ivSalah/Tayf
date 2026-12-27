@@ -17,10 +17,12 @@ use windows::Win32::Graphics::Imaging::{
     WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapInterpolationModeFant,
     WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
 };
+use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET,
 };
+use windows::Win32::Foundation::HGLOBAL;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::ProcessStatus::{
     K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
@@ -655,8 +657,88 @@ impl WicDecoderSession {
         }
     }
 
+    pub fn decode_bytes(&self, bytes: &[u8], max_width: u32) -> Option<RgbaImage> {
+        decode_bytes_with_factory(&self.factory, bytes, max_width)
+    }
+
     pub fn load_or_build_cached_thumb(&self, path: &Path, max_w: u32) -> Option<(RgbaImage, [f32; 4])> {
         load_or_build_cached_thumb_with_factory(Some(&self.factory), path, max_w)
+    }
+}
+
+fn decode_bytes_with_factory(
+    factory: &IWICImagingFactory,
+    bytes: &[u8],
+    max_width: u32,
+) -> Option<RgbaImage> {
+    unsafe {
+        let stream = factory.CreateStream().ok()?;
+        stream.InitializeFromMemory(bytes).ok()?;
+        let decoder = factory
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        decode_wic_source(factory, &frame.cast::<IWICBitmapSource>().ok()?, max_width)
+    }
+}
+
+/// Encodes an RGBA8 image into compact JPEG bytes in memory via the existing WIC factory
+/// (zero extra crates, zero temp files, ~20–30x smaller than raw RGBA on disk).
+fn encode_rgba_to_jpeg_bytes(factory: &IWICImagingFactory, img: &RgbaImage) -> Option<Vec<u8>> {
+    if img.width == 0 || img.height == 0 || img.pixels.len() < (img.width * img.height * 4) as usize {
+        return None;
+    }
+    unsafe {
+        let bmp = factory
+            .CreateBitmapFromMemory(
+                img.width,
+                img.height,
+                &GUID_WICPixelFormat32bppRGBA,
+                img.width * 4,
+                &img.pixels,
+            )
+            .ok()?;
+        let conv = factory.CreateFormatConverter().ok()?;
+        conv.Initialize(
+            &bmp,
+            &GUID_WICPixelFormat24bppBGR,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )
+        .ok()?;
+        let istream = CreateStreamOnHGlobal(HGLOBAL(std::ptr::null_mut()), true).ok()?;
+        let enc = factory
+            .CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())
+            .ok()?;
+        enc.Initialize(&istream, WICBitmapEncoderNoCache).ok()?;
+        let mut out_frame: Option<IWICBitmapFrameEncode> = None;
+        enc.CreateNewFrame(&mut out_frame, std::ptr::null_mut()).ok()?;
+        let out_frame = out_frame?;
+        out_frame.Initialize(None).ok()?;
+        out_frame.SetSize(img.width, img.height).ok()?;
+        let mut fmt = GUID_WICPixelFormat24bppBGR;
+        out_frame.SetPixelFormat(&mut fmt).ok()?;
+        out_frame.WriteSource(&conv, std::ptr::null()).ok()?;
+        out_frame.Commit().ok()?;
+        enc.Commit().ok()?;
+
+        let mut stat = STATSTG::default();
+        istream.Stat(&mut stat, STATFLAG_NONAME).ok()?;
+        let len = stat.cbSize as usize;
+        if len == 0 || len > 16 * 1024 * 1024 {
+            return None;
+        }
+        istream.Seek(0, STREAM_SEEK_SET, None).ok()?;
+        let mut buf = vec![0u8; len];
+        let mut read = 0u32;
+        let hr = istream.Read(buf.as_mut_ptr() as *mut _, len as u32, Some(&mut read));
+        if hr.is_err() || read == 0 {
+            return None;
+        }
+        buf.truncate(read as usize);
+        Some(buf)
     }
 }
 
@@ -668,17 +750,8 @@ pub fn decode_image_file_wic(path: &Path, max_width: u32) -> Option<RgbaImage> {
 
 pub fn decode_image_bytes_wic(bytes: &[u8], max_width: u32) -> Option<RgbaImage> {
     let _com = ComGuard::new();
-    unsafe {
-        let factory: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-        let stream = factory.CreateStream().ok()?;
-        stream.InitializeFromMemory(bytes).ok()?;
-        let decoder = factory
-            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
-            .ok()?;
-        let frame = decoder.GetFrame(0).ok()?;
-        decode_wic_source(&factory, &frame.cast::<IWICBitmapSource>().ok()?, max_width)
-    }
+    let session = WicDecoderSession::new()?;
+    session.decode_bytes(bytes, max_width)
 }
 
 unsafe fn decode_wic_source(
@@ -1082,8 +1155,107 @@ fn collect_images_recursive(dir: &Path, out: &mut Vec<PathBuf>, depth: usize, ma
 }
 
 const THUMB_MAGIC_V2: &[u8; 4] = b"WFT2";
+const THUMB_MAGIC_V3: &[u8; 4] = b"WFT3";
+const THUMB_CACHE_MAX_BYTES: u64 = 80 * 1024 * 1024;     // 80 MB hard cap for local ThumbCache
+const WALLHAVEN_CACHE_MAX_BYTES: u64 = 80 * 1024 * 1024; // 80 MB hard cap for Wallhaven disk cache
 
-/// Binary disk thumbnail cache storing original dimensions, scaled RGBA thumbnail, and accent color.
+static LAST_THUMB_PRUNE_EPOCH: AtomicU64 = AtomicU64::new(0);
+static LAST_WH_PRUNE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Evicts oldest-modified files in `dir` until total disk usage is at or below `max_bytes`.
+pub fn prune_dir_to_max_bytes(dir: &Path, max_bytes: u64) -> usize {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total: u64 = 0;
+    for entry in rd.flatten() {
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                let len = meta.len();
+                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                total = total.saturating_add(len);
+                files.push((entry.path(), len, mtime));
+            }
+        }
+    }
+    if total <= max_bytes {
+        return 0;
+    }
+    // Sort oldest first; prune down to 85% of budget to avoid thrashing on every write.
+    files.sort_by_key(|(_, _, mtime)| *mtime);
+    let target = (max_bytes * 85) / 100;
+    let mut removed = 0usize;
+    for (p, len, _) in files {
+        if total <= target {
+            break;
+        }
+        if fs::remove_file(&p).is_ok() {
+            total = total.saturating_sub(len);
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn maybe_spawn_cache_prune(dir: PathBuf, max_bytes: u64, stamp: &'static AtomicU64) {
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let prev = stamp.load(Ordering::Relaxed);
+    if now_s.saturating_sub(prev) < 60 {
+        return;
+    }
+    if stamp
+        .compare_exchange(prev, now_s, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+    {
+        std::thread::spawn(move || {
+            let _ = prune_dir_to_max_bytes(&dir, max_bytes);
+        });
+    }
+}
+
+fn serialize_wft3(factory: &IWICImagingFactory, img: &RgbaImage, accent: [f32; 4]) -> Option<Vec<u8>> {
+    let jpeg = encode_rgba_to_jpeg_bytes(factory, img)?;
+    let mut raw = Vec::with_capacity(28 + jpeg.len());
+    raw.extend_from_slice(THUMB_MAGIC_V3);
+    raw.extend_from_slice(&img.orig_width.to_le_bytes());
+    raw.extend_from_slice(&img.orig_height.to_le_bytes());
+    for c in accent {
+        raw.extend_from_slice(&c.to_le_bytes());
+    }
+    raw.extend_from_slice(&jpeg);
+    Some(raw)
+}
+
+fn parse_wft3(factory: &IWICImagingFactory, bytes: &[u8]) -> Option<(RgbaImage, [f32; 4])> {
+    if bytes.len() < 32 || &bytes[0..4] != THUMB_MAGIC_V3 {
+        return None;
+    }
+    let orig_width = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    let orig_height = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+    let r = f32::from_le_bytes(bytes[12..16].try_into().ok()?);
+    let g = f32::from_le_bytes(bytes[16..20].try_into().ok()?);
+    let b = f32::from_le_bytes(bytes[20..24].try_into().ok()?);
+    let a = f32::from_le_bytes(bytes[24..28].try_into().ok()?);
+    let mut img = decode_bytes_with_factory(factory, &bytes[28..], 0)?;
+    img.orig_width = orig_width;
+    img.orig_height = orig_height;
+    Some((img, [r, g, b, a]))
+}
+
+fn write_wft3_atomic(cache_dir: &Path, cache_file: &Path, key: u64, raw: &[u8]) {
+    let _ = fs::create_dir_all(cache_dir);
+    let tmp = cache_dir.join(format!("{key:016x}.{}", unique_tmp_suffix()));
+    if fs::write(&tmp, raw).is_ok() {
+        let _ = fs::rename(&tmp, cache_file);
+    }
+}
+
+/// Compressed, size-limited disk thumbnail cache (`WFT3` JPEG + original dimensions + accent).
+/// Automatically reads & compacts legacy uncompressed `WFT2` files into `WFT3` (~25x smaller).
 pub fn load_or_build_cached_thumb(path: &Path, max_w: u32) -> Option<(RgbaImage, [f32; 4])> {
     load_or_build_cached_thumb_with_factory(None, path, max_w)
 }
@@ -1110,7 +1282,21 @@ fn load_or_build_cached_thumb_with_factory(
     let cache_dir = AppConfig::cache_dir().join("ThumbCache");
     let cache_file = cache_dir.join(format!("{key:016x}.wft"));
 
+    let (_owned_com, owned_session) = if factory.is_some() {
+        (None, None)
+    } else {
+        (Some(ComGuard::new()), WicDecoderSession::new())
+    };
+    let wic_factory: &IWICImagingFactory = match factory {
+        Some(f) => f,
+        None => &owned_session.as_ref()?.factory,
+    };
+
     if let Ok(bytes) = fs::read(&cache_file) {
+        if let Some(hit) = parse_wft3(wic_factory, &bytes) {
+            return Some(hit);
+        }
+        // Seamless migration from legacy uncompressed WFT2 -> compact WFT3 JPEG on disk
         if bytes.len() >= 36 && &bytes[0..4] == THUMB_MAGIC_V2 {
             let w = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
             let h = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
@@ -1129,56 +1315,95 @@ fn load_or_build_cached_thumb_with_factory(
                 && h <= 4096
                 && expected.is_some_and(|exp| bytes.len() == 36usize.saturating_add(exp))
             {
-                return Some((
-                    RgbaImage {
-                        width: w,
-                        height: h,
-                        orig_width,
-                        orig_height,
-                        pixels: bytes[36..].to_vec(),
-                    },
-                    [r, g, b, a],
-                ));
+                let img = RgbaImage {
+                    width: w,
+                    height: h,
+                    orig_width,
+                    orig_height,
+                    pixels: bytes[36..].to_vec(),
+                };
+                let accent = [r, g, b, a];
+                if let Some(compact) = serialize_wft3(wic_factory, &img, accent) {
+                    write_wft3_atomic(&cache_dir, &cache_file, key, &compact);
+                    maybe_spawn_cache_prune(cache_dir, THUMB_CACHE_MAX_BYTES, &LAST_THUMB_PRUNE_EPOCH);
+                }
+                return Some((img, accent));
             }
         }
     }
 
-    let img = if let Some(f) = factory {
-        unsafe {
-            let wide = to_wide_null(&path.to_string_lossy());
-            let decoder = f
-                .CreateDecoderFromFilename(
-                    PCWSTR(wide.as_ptr()),
-                    None,
-                    windows::Win32::Foundation::GENERIC_READ,
-                    WICDecodeMetadataCacheOnLoad,
-                )
-                .ok()?;
-            let frame = decoder.GetFrame(0).ok()?;
-            decode_wic_source(f, &frame.cast::<IWICBitmapSource>().ok()?, max_w)?
-        }
-    } else {
-        decode_image_file_wic(path, max_w)?
+    let img = unsafe {
+        let wide = to_wide_null(&path.to_string_lossy());
+        let decoder = wic_factory
+            .CreateDecoderFromFilename(
+                PCWSTR(wide.as_ptr()),
+                None,
+                windows::Win32::Foundation::GENERIC_READ,
+                WICDecodeMetadataCacheOnLoad,
+            )
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        decode_wic_source(wic_factory, &frame.cast::<IWICBitmapSource>().ok()?, max_w)?
     };
     let accent = extract_vibrant_accent(&img);
 
-    let _ = fs::create_dir_all(&cache_dir);
-    let mut raw = Vec::with_capacity(36 + img.pixels.len());
-    raw.extend_from_slice(THUMB_MAGIC_V2);
-    raw.extend_from_slice(&img.width.to_le_bytes());
-    raw.extend_from_slice(&img.height.to_le_bytes());
-    raw.extend_from_slice(&img.orig_width.to_le_bytes());
-    raw.extend_from_slice(&img.orig_height.to_le_bytes());
-    for c in accent {
-        raw.extend_from_slice(&c.to_le_bytes());
-    }
-    raw.extend_from_slice(&img.pixels);
-    let tmp = cache_dir.join(format!("{key:016x}.{}", unique_tmp_suffix()));
-    if fs::write(&tmp, raw).is_ok() {
-        let _ = fs::rename(&tmp, &cache_file);
+    if let Some(compact) = serialize_wft3(wic_factory, &img, accent) {
+        write_wft3_atomic(&cache_dir, &cache_file, key, &compact);
+        maybe_spawn_cache_prune(cache_dir, THUMB_CACHE_MAX_BYTES, &LAST_THUMB_PRUNE_EPOCH);
     }
 
     Some((img, accent))
+}
+
+/// Size-limited disk cache for Wallhaven thumbnails and HD previews (`%LOCALAPPDATA%\Tayf\WallhavenCache`).
+/// Strictly sanitizes `cache_key` to ASCII alphanumeric / `-` / `_` so untrusted IDs can never escape.
+pub fn load_wallhaven_disk_cache(cache_key: &str) -> Option<Vec<u8>> {
+    load_wallhaven_disk_cache_in(&AppConfig::cache_dir().join("WallhavenCache"), cache_key)
+}
+
+pub fn save_wallhaven_disk_cache(cache_key: &str, bytes: &[u8]) {
+    let dir = AppConfig::cache_dir().join("WallhavenCache");
+    save_wallhaven_disk_cache_in(&dir, cache_key, bytes);
+    maybe_spawn_cache_prune(dir, WALLHAVEN_CACHE_MAX_BYTES, &LAST_WH_PRUNE_EPOCH);
+}
+
+fn sanitize_cache_key(key: &str) -> Option<&str> {
+    let k = key.trim();
+    if k.is_empty() || k.len() > 64 {
+        return None;
+    }
+    if k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        Some(k)
+    } else {
+        None
+    }
+}
+
+fn load_wallhaven_disk_cache_in(dir: &Path, cache_key: &str) -> Option<Vec<u8>> {
+    let safe = sanitize_cache_key(cache_key)?;
+    let p = dir.join(format!("{safe}.img"));
+    let bytes = fs::read(&p).ok()?;
+    if bytes.len() >= 16 && crate::wallhaven::validate_image_magic(&bytes) {
+        Some(bytes)
+    } else {
+        let _ = fs::remove_file(&p);
+        None
+    }
+}
+
+fn save_wallhaven_disk_cache_in(dir: &Path, cache_key: &str, bytes: &[u8]) {
+    let Some(safe) = sanitize_cache_key(cache_key) else {
+        return;
+    };
+    if bytes.len() < 16 || bytes.len() > 25 * 1024 * 1024 || !crate::wallhaven::validate_image_magic(bytes) {
+        return;
+    }
+    let _ = fs::create_dir_all(dir);
+    let target = dir.join(format!("{safe}.img"));
+    let tmp = dir.join(format!("{safe}.{}", unique_tmp_suffix()));
+    if fs::write(&tmp, bytes).is_ok() {
+        let _ = fs::rename(&tmp, &target);
+    }
 }
 
 // ---- Windows DPAPI Secret Encryption (Zero External Crates) ----
@@ -2134,5 +2359,80 @@ mod tests {
             assert!(c.starts_with('#'));
             assert!(c[1..].chars().all(|ch| ch.is_ascii_hexdigit()));
         }
+    }
+
+    #[test]
+    fn wft3_compressed_thumb_roundtrip_beats_raw_rgba_size() {
+        let _com = ComGuard::new();
+        let wic = WicDecoderSession::new().expect("WIC factory");
+        let (w, h) = (320u32, 180u32);
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                pixels[i] = ((x * 255) / w) as u8;
+                pixels[i + 1] = ((y * 255) / h) as u8;
+                pixels[i + 2] = 160;
+                pixels[i + 3] = 255;
+            }
+        }
+        let img = RgbaImage {
+            width: w,
+            height: h,
+            orig_width: 3840,
+            orig_height: 2160,
+            pixels,
+        };
+        let accent = [0.25, 0.55, 0.92, 1.0];
+        let raw_rgba_len = img.pixels.len() + 36;
+        let wft3 = serialize_wft3(&wic.factory, &img, accent).expect("serialize WFT3");
+        assert!(
+            wft3.len() * 8 < raw_rgba_len,
+            "expected >=8x compression, got {} vs raw {}",
+            wft3.len(),
+            raw_rgba_len
+        );
+        let (decoded, dec_accent) = parse_wft3(&wic.factory, &wft3).expect("parse WFT3");
+        assert_eq!(decoded.width, w);
+        assert_eq!(decoded.height, h);
+        assert_eq!(decoded.orig_width, 3840);
+        assert_eq!(decoded.orig_height, 2160);
+        assert_eq!(dec_accent, accent);
+    }
+
+    #[test]
+    fn prune_dir_to_max_bytes_evicts_oldest_files_first() {
+        let dir = std::env::temp_dir().join(format!("tayf_prune_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for i in 0..5 {
+            fs::write(dir.join(format!("f{i}.wft")), vec![b'x'; 2000]).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let removed = prune_dir_to_max_bytes(&dir, 5000);
+        assert!(removed >= 2);
+        let remaining_bytes: u64 = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+            .sum();
+        assert!(remaining_bytes <= 5000);
+        assert!(dir.join("f4.wft").exists(), "newest file should survive eviction");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wallhaven_disk_cache_roundtrip_and_sanitization() {
+        let dir = std::env::temp_dir().join(format!("tayf_whcache_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let fake_jpg = b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00";
+        save_wallhaven_disk_cache_in(&dir, "t_6l7zpl", fake_jpg);
+        assert_eq!(load_wallhaven_disk_cache_in(&dir, "t_6l7zpl").as_deref(), Some(&fake_jpg[..]));
+        // Traversal and invalid magic must be rejected
+        save_wallhaven_disk_cache_in(&dir, "../evil", fake_jpg);
+        assert!(load_wallhaven_disk_cache_in(&dir, "../evil").is_none());
+        save_wallhaven_disk_cache_in(&dir, "t_html", b"<html>not an image</html>");
+        assert!(load_wallhaven_disk_cache_in(&dir, "t_html").is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
