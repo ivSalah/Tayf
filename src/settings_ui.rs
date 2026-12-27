@@ -694,7 +694,7 @@ impl eframe::App for SettingsApp {
         let recently_saved = self
             .last_saved_at
             .is_some_and(|t| t.elapsed().as_secs_f32() < 1.6);
-        if recently_saved {
+        if recently_saved && self.window_visible {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
 
@@ -1969,12 +1969,14 @@ impl SettingsApp {
         tile_w: f32,
         needs_repaint: &mut bool,
     ) -> bool {
+        let rtl = self.cfg.language.is_arabic();
         let size = egui::vec2(tile_w, 108.0);
         let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
         let hovered = resp.hovered();
         let focused = resp.has_focus();
+        let active = hovered || selected;
         let phase =
-            self.hover_phase(hash_key(&format!("st_{}", style.name())), hovered, needs_repaint);
+            self.hover_phase(hash_key(&format!("st_{}", style.name())), active, needs_repaint);
 
         let bg = if selected {
             pal.accent_soft
@@ -1984,15 +1986,24 @@ impl SettingsApp {
             pal.well
         };
         let border = if selected || focused {
-            egui::Stroke::new(1.5_f32, pal.accent)
+            egui::Stroke::new(1.6_f32, pal.accent)
         } else if hovered {
-            egui::Stroke::new(1.0_f32, pal.accent.linear_multiply(0.65))
+            egui::Stroke::new(1.1_f32, pal.accent.linear_multiply(0.68))
         } else {
             egui::Stroke::new(1.0_f32, pal.border)
         };
 
         let painter = ui.painter();
         painter.rect(rect, egui::Rounding::same(12.0), bg, border);
+        if active && !pal.is_light {
+            painter.line_segment(
+                [
+                    egui::pos2(rect.left() + 12.0, rect.top() + 1.0),
+                    egui::pos2(rect.right() - 12.0, rect.top() + 1.0),
+                ],
+                egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(if selected { 36 } else { 22 })),
+            );
+        }
 
         let canvas = egui::Rect::from_min_max(
             egui::pos2(rect.left() + 8.0, rect.top() + 8.0),
@@ -2007,6 +2018,16 @@ impl SettingsApp {
             phase,
             selected,
         );
+        if selected {
+            let dot_x = if rtl {
+                canvas.left() + 9.0
+            } else {
+                canvas.right() - 9.0
+            };
+            let dot_c = egui::pos2(dot_x, canvas.top() + 9.0);
+            painter.circle_filled(dot_c, 5.0, egui::Color32::from_black_alpha(120));
+            painter.circle_filled(dot_c, 3.2, pal.accent);
+        }
 
         painter.text(
             egui::pos2(rect.center().x, rect.bottom() - 15.0),
@@ -2602,10 +2623,12 @@ impl SettingsApp {
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(avail_w, 140.0), egui::Sense::hover());
                 draw_live_clock_canvas(ui.painter(), rect, pal, lang, &self.cfg.clock);
-                // Tick preview smoothly at 1 s when seconds are shown, or 15 s otherwise.
-                ui.ctx().request_repaint_after(Duration::from_millis(
-                    if self.cfg.clock.show_seconds { 1000 } else { 15_000 },
-                ));
+                // Tick preview smoothly at 1 s when seconds are shown, or 15 s otherwise — stopped when hidden.
+                if self.window_visible {
+                    ui.ctx().request_repaint_after(Duration::from_millis(
+                        if self.cfg.clock.show_seconds { 1000 } else { 15_000 },
+                    ));
+                }
             });
         }
 
