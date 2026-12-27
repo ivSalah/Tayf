@@ -2,7 +2,7 @@ use crate::brand_icon::generate_brand_icon_rgba;
 use crate::config::{
     AccentPreset, AppConfig, AppLanguage, BackdropMode, CardEdges, ClockAlign, ClockColorMode,
     ClockLanguage, ClockMonitorMode, ClockPreset, DesktopClockConfig, HyperglassMaterial,
-    OriginKind, PickerStyle, SettingsTheme, TransitionKind, WallFlowPreset, WeMonitorMode,
+    OriginKind, PickerStyle, SettingsTheme, TransitionKind, WeMonitorMode,
 };
 use crate::daemon::{notify_daemon_reload_hotkeys, spawn_self, spawn_self_args};
 use crate::i18n::{
@@ -5011,11 +5011,11 @@ impl SettingsApp {
                     ui,
                     pal,
                     lang,
-                    &ui_tr(lang, "Presets, cache & files", "القوالب والكاش والملفات"),
+                    &ui_tr(lang, "Settings export, cache & files", "تصدير الإعدادات والكاش والملفات"),
                     &ui_tr_wrap(
                         lang,
-                        "Share your visual setup safely (API keys and folder paths are never exported).",
-                        "شارك إعداداتك البصرية بأمان (مفاتيح API ومساراتك الشخصية لا تصدر أبدا).",
+                        "Back up or share your Tayf settings cleanly — Wallhaven API keys are never exported or overwritten.",
+                        "انسخ أو شارك إعدادات طيف بأمان — مفاتيح Wallhaven API لا تُصدّر ولا تُستبدل أبداً.",
                         66,
                     ),
                 );
@@ -5023,23 +5023,22 @@ impl SettingsApp {
                     if Self::action_button(
                         ui,
                         pal,
-                        &ui_tr(lang, "Export preset", "تصدير الإعدادات"),
-                        136.0,
+                        &ui_tr(lang, "Export settings", "تصدير الإعدادات"),
+                        144.0,
                     )
                     .clicked()
                     {
                         if let Some(p) = rfd::FileDialog::new()
-                            .set_file_name("tayf-preset.json")
-                            .add_filter("JSON Preset", &["json"])
+                            .set_file_name("tayf-settings.json")
+                            .add_filter("Tayf Settings JSON", &["json"])
                             .save_file()
                         {
-                            let preset = WallFlowPreset::from_config(&self.cfg);
-                            if let Ok(text) = serde_json::to_string_pretty(&preset) {
+                            if let Ok(text) = self.cfg.export_sanitized_json() {
                                 if fs::write(&p, text).is_ok() {
                                     self.cache_status = ui_tr(
                                         lang,
-                                        "Preset exported cleanly (no secrets included).",
-                                        "تم تصدير القالب بأمان (بدون أي مفاتيح خاصة).",
+                                        "Settings exported cleanly (no API keys included).",
+                                        "تم تصدير الإعدادات بأمان (بدون أي مفاتيح API).",
                                     );
                                 }
                             }
@@ -5048,30 +5047,33 @@ impl SettingsApp {
                     if Self::action_button(
                         ui,
                         pal,
-                        &ui_tr(lang, "Import preset", "استيراد الإعدادات"),
-                        136.0,
+                        &ui_tr(lang, "Import settings", "استيراد الإعدادات"),
+                        144.0,
                     )
                     .clicked()
                     {
                         if let Some(p) = rfd::FileDialog::new()
-                            .add_filter("JSON Preset", &["json"])
+                            .add_filter("Tayf Settings / Preset JSON", &["json"])
                             .pick_file()
                         {
                             if let Ok(text) = fs::read_to_string(&p) {
-                                if let Ok(preset) = serde_json::from_str::<WallFlowPreset>(&text) {
-                                    preset.apply_to(&mut self.cfg);
-                                    dirty = true;
-                                    self.cache_status = ui_tr(
-                                        lang,
-                                        "Preset imported and applied.",
-                                        "تم استيراد وتطبيق الإعدادات بنجاح.",
-                                    );
-                                } else {
-                                    self.cache_status = ui_tr(
-                                        lang,
-                                        "Could not parse preset file.",
-                                        "تعذر قراءة ملف القالب.",
-                                    );
+                                match self.cfg.import_sanitized_json(&text) {
+                                    Ok(_) => {
+                                        dirty = true;
+                                        notify_daemon_reload_hotkeys();
+                                        self.cache_status = ui_tr(
+                                            lang,
+                                            "Settings imported cleanly (your API key was preserved).",
+                                            "تم استيراد وتطبيق الإعدادات بنجاح (مع حفظ مفتاح API الخاص بك).",
+                                        );
+                                    }
+                                    Err(_) => {
+                                        self.cache_status = ui_tr(
+                                            lang,
+                                            "Could not parse settings file.",
+                                            "تعذر قراءة ملف الإعدادات.",
+                                        );
+                                    }
                                 }
                             }
                         }

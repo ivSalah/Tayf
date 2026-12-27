@@ -1319,6 +1319,72 @@ impl AppConfig {
             .retain(|f| !f.eq_ignore_ascii_case(folder));
     }
 
+    /// Exports full user settings as formatted JSON with ALL secrets (`wallhaven_api_key`,
+    /// `wallhaven_api_key_enc`), machine-specific Windows accent snapshots, and transient
+    /// wallpaper history strictly stripped.
+    pub fn export_sanitized_json(&self) -> Result<String, String> {
+        let mut clean = self.clone();
+        clean.wallhaven_api_key.clear();
+        clean.wallhaven_api_key_enc.clear();
+        clean.saved_windows_accent = None;
+        clean.last_wallpaper.clear();
+        clean.previous_wallpaper.clear();
+        clean.last_we_wallpaper.clear();
+        clean.last_wallpapers_by_monitor.clear();
+        clean.wallpaper_history.clear();
+
+        let mut val = serde_json::to_value(&clean).map_err(|e| e.to_string())?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert(
+                "export_format".into(),
+                serde_json::Value::String("tayf-settings-v1".into()),
+            );
+            obj.remove("wallhaven_api_key");
+            obj.remove("wallhaven_api_key_enc");
+            obj.remove("saved_windows_accent");
+        }
+        serde_json::to_string_pretty(&val).map_err(|e| e.to_string())
+    }
+
+    /// Imports either a full `tayf-settings-v1` settings export or a legacy `WallFlowPreset` JSON.
+    /// Always preserves the local user's existing API keys and saved Windows accent backup.
+    pub fn import_sanitized_json(&mut self, text: &str) -> Result<bool, String> {
+        let val: serde_json::Value =
+            serde_json::from_str(text.trim_start_matches('\u{FEFF}')).map_err(|e| e.to_string())?;
+        let is_full = val
+            .get("export_format")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s == "tayf-settings-v1")
+            || val.get("clock").is_some()
+            || val.get("hotkey_picker").is_some();
+
+        if is_full {
+            let mut imported: AppConfig =
+                serde_json::from_value(val).map_err(|e| e.to_string())?;
+            // Preserve local secrets and machine-specific runtime state!
+            imported.wallhaven_api_key = self.wallhaven_api_key.clone();
+            imported.wallhaven_api_key_enc = self.wallhaven_api_key_enc.clone();
+            imported.saved_windows_accent = self.saved_windows_accent.clone();
+            imported.last_wallpaper = self.last_wallpaper.clone();
+            imported.previous_wallpaper = self.previous_wallpaper.clone();
+            imported.last_we_wallpaper = self.last_we_wallpaper.clone();
+            imported.last_wallpapers_by_monitor = self.last_wallpapers_by_monitor.clone();
+            imported.wallpaper_history = self.wallpaper_history.clone();
+            imported.duration_secs = imported.duration_secs.clamp(0.25, 2.0);
+            imported.hyperglass_opacity = imported.hyperglass_opacity.clamp(0.08, 0.70);
+            imported.hyperglass_refraction = imported.hyperglass_refraction.clamp(0.0, 1.0);
+            imported.day_start_hour %= 24;
+            imported.night_start_hour %= 24;
+            *self = imported;
+            Ok(true)
+        } else {
+            let preset: WallFlowPreset =
+                serde_json::from_value(val).map_err(|e| e.to_string())?;
+            preset.apply_to(self);
+            Ok(false)
+        }
+    }
+
     /// Returns `true` when `hour` (0..=23) falls inside the configured `[day_start_hour, night_start_hour)` window.
     pub fn is_daytime_hour(&self, hour: u8) -> bool {
         let d = self.day_start_hour % 24;
@@ -1560,5 +1626,53 @@ mod tests {
         cfg.record_wallpaper_history(r"c:\walls\w40.jpg");
         assert_eq!(cfg.wallpaper_history[0], r"c:\walls\w40.jpg");
         assert_eq!(cfg.wallpaper_history.len(), 40);
+    }
+
+    #[test]
+    fn full_settings_export_import_strips_api_keys_and_preserves_local_secrets() {
+        let mut src = AppConfig {
+            language: AppLanguage::Arabic,
+            settings_theme: SettingsTheme::OledDark,
+            picker_style: PickerStyle::FilmRoll,
+            transition: TransitionKind::Wave,
+            hotkey_picker: "Ctrl+Alt+P".into(),
+            day_start_hour: 7,
+            night_start_hour: 19,
+            feature_collections: true,
+            wallhaven_api_key: "TOP_SECRET_API_KEY_XYZ".into(),
+            wallhaven_api_key_enc: "dpapi:ENCRYPTED_SECRET".into(),
+            ..AppConfig::default()
+        };
+        src.add_collection("Nature");
+
+        let json = src.export_sanitized_json().expect("export settings");
+        assert!(!json.contains("TOP_SECRET_API_KEY_XYZ"), "plaintext key leaked");
+        assert!(!json.contains("dpapi:ENCRYPTED_SECRET"), "encrypted key leaked");
+        assert!(json.contains("tayf-settings-v1"));
+
+        let mut dst = AppConfig {
+            wallhaven_api_key: "KEEP_DEST_SECRET".into(),
+            wallhaven_api_key_enc: "dpapi:KEEP_DEST".into(),
+            ..AppConfig::default()
+        };
+        let was_full = dst.import_sanitized_json(&json).expect("import full settings");
+        assert!(was_full);
+        assert_eq!(dst.language, AppLanguage::Arabic);
+        assert_eq!(dst.settings_theme, SettingsTheme::OledDark);
+        assert_eq!(dst.hotkey_picker, "Ctrl+Alt+P");
+        assert_eq!(dst.day_start_hour, 7);
+        assert_eq!(dst.night_start_hour, 19);
+        assert_eq!(dst.collections, vec!["Nature"]);
+        assert_eq!(dst.wallhaven_api_key, "KEEP_DEST_SECRET");
+        assert_eq!(dst.wallhaven_api_key_enc, "dpapi:KEEP_DEST");
+
+        // Legacy WallFlowPreset JSON must still import cleanly
+        let legacy_preset_json = serde_json::to_string(&WallFlowPreset::from_config(&src)).unwrap();
+        let mut dst2 = AppConfig::default();
+        let was_full_2 = dst2
+            .import_sanitized_json(&legacy_preset_json)
+            .expect("import legacy preset");
+        assert!(!was_full_2);
+        assert_eq!(dst2.picker_style, PickerStyle::FilmRoll);
     }
 }
