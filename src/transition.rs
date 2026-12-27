@@ -851,6 +851,7 @@ fn execute_accent_sync_work(
                 disk.previous_wallpaper = disk.last_wallpaper.clone();
             }
             disk.last_wallpaper = new_path_str.clone();
+            disk.record_wallpaper_history(&new_path_str);
             for k in &mon_keys {
                 disk.last_wallpapers_by_monitor
                     .insert(k.clone(), new_path_str.clone());

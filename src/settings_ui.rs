@@ -4,7 +4,7 @@ use crate::config::{
     ClockLanguage, ClockMonitorMode, ClockPreset, DesktopClockConfig, HyperglassMaterial,
     OriginKind, PickerStyle, SettingsTheme, TransitionKind, WallFlowPreset, WeMonitorMode,
 };
-use crate::daemon::{notify_daemon_reload_hotkeys, spawn_self};
+use crate::daemon::{notify_daemon_reload_hotkeys, spawn_self, spawn_self_args};
 use crate::i18n::{
     accent_preset_label, backdrop_label, card_edges_label, clock_align_label,
     clock_color_mode_label, clock_lang_label, clock_monitor_mode_label, clock_preset_label,
@@ -3276,6 +3276,103 @@ impl SettingsApp {
                         open_in_explorer(&self.cfg.wallpaper_folder);
                     }
                 });
+            });
+        }
+
+        if settings_card_matches(
+            query,
+            "history recent wallpapers previous undo back سجل خلفيات سابقة حديثة",
+        ) {
+            Self::show_card(ui, pal, |ui| {
+                Self::card_header(
+                    ui,
+                    pal,
+                    lang,
+                    &ui_tr(lang, "Wallpaper history", "سجل الخلفيات"),
+                    &ui_tr_wrap(
+                        lang,
+                        "Remember up to 40 recently applied wallpapers so you can return to any of them (press H in Tayf or apply below).",
+                        "يحفظ آخر 40 خلفية تم تطبيقها للعودة لأي منها بسهولة (اضغط H داخل طيف أو طبقها أدناه).",
+                        66,
+                    ),
+                );
+                let mut f_hist = self.cfg.feature_history;
+                if self.toggle_row(
+                    ui,
+                    pal,
+                    &ui_tr(lang, "Enable wallpaper history", "تفعيل سجل الخلفيات"),
+                    &ui_tr(
+                        lang,
+                        "Tracks applied wallpapers locally on this PC (never uploaded).",
+                        "يحفظ سجل الخلفيات محلياً على جهازك فقط.",
+                    ),
+                    &mut f_hist,
+                    dt,
+                    needs_repaint,
+                ) {
+                    self.cfg.feature_history = f_hist;
+                    dirty = true;
+                }
+                if self.cfg.feature_history {
+                    if self.cfg.wallpaper_history.is_empty() {
+                        ui.label(
+                            egui::RichText::new(ui_tr(
+                                lang,
+                                "No history entries yet. Apply any wallpaper to populate this list.",
+                                "لا توجد عناصر في السجل بعد. طبق أي خلفية لتظهر هنا.",
+                            ))
+                            .size(12.5)
+                            .color(pal.muted),
+                        );
+                    } else {
+                        ui.add_space(4.0);
+                        let mut apply_p: Option<String> = None;
+                        for path_s in self.cfg.wallpaper_history.iter().take(10) {
+                            let name = Path::new(path_s)
+                                .file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path_s.clone());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(shape_ar_for_egui(&name))
+                                        .size(12.5)
+                                        .color(pal.text),
+                                )
+                                .on_hover_text(path_s);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if Self::action_button(
+                                            ui,
+                                            pal,
+                                            &ui_tr(lang, "Apply", "تطبيق"),
+                                            76.0,
+                                        )
+                                        .clicked()
+                                        {
+                                            apply_p = Some(path_s.clone());
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                        if let Some(p) = apply_p {
+                            spawn_self_args(&["--apply", &p]);
+                        }
+                        ui.add_space(4.0);
+                        if Self::action_button(
+                            ui,
+                            pal,
+                            &ui_tr(lang, "Clear history", "مسح السجل"),
+                            126.0,
+                        )
+                        .clicked()
+                        {
+                            self.cfg.wallpaper_history.clear();
+                            dirty = true;
+                        }
+                    }
+                }
             });
         }
 

@@ -947,6 +947,7 @@ pub struct AppConfig {
     pub feature_color_search: bool,
     pub feature_surprise_me: bool,
     pub feature_collections: bool,
+    pub feature_history: bool,
     /// Opt-in: match the Windows accent color to each applied wallpaper (restorable).
     pub feature_accent_sync: bool,
     /// Exact original Windows accent registry values, captured once before the first sync.
@@ -957,6 +958,7 @@ pub struct AppConfig {
     pub favorites: Vec<String>,
     pub collections: Vec<String>,
     pub wallpaper_tags: BTreeMap<String, Vec<String>>,
+    pub wallpaper_history: Vec<String>,
     pub last_wallpaper: String,
     pub previous_wallpaper: String,
     pub last_we_wallpaper: String,
@@ -1037,11 +1039,13 @@ impl Default for AppConfig {
             feature_color_search: false,
             feature_surprise_me: true,
             feature_collections: false,
+            feature_history: false,
             feature_accent_sync: false,
             saved_windows_accent: None,
             favorites: Vec::new(),
             collections: Vec::new(),
             wallpaper_tags: BTreeMap::new(),
+            wallpaper_history: Vec::new(),
             last_wallpaper: String::new(),
             previous_wallpaper: String::new(),
             last_we_wallpaper: String::new(),
@@ -1270,6 +1274,24 @@ impl AppConfig {
             .values()
             .filter(|tags| tags.iter().any(|t| t.eq_ignore_ascii_case(name)))
             .count()
+    }
+
+    /// Prepends `path` to recent wallpaper history (deduplicated case-insensitively, max 40 entries).
+    /// No-op unless `feature_history` is enabled.
+    pub fn record_wallpaper_history(&mut self, path: &str) {
+        if !self.feature_history {
+            return;
+        }
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.wallpaper_history
+            .retain(|p| !p.eq_ignore_ascii_case(trimmed));
+        self.wallpaper_history.insert(0, trimmed.to_string());
+        if self.wallpaper_history.len() > 40 {
+            self.wallpaper_history.truncate(40);
+        }
     }
 
     /// Remembers a wallpaper folder in `saved_folders` (capped at 9, case-insensitive deduplicated).
@@ -1518,5 +1540,23 @@ mod tests {
         cfg.remove_collection("Minimal");
         assert!(!cfg.wallpaper_has_tag(wp, "Minimal"));
         assert!(cfg.wallpaper_tags.is_empty());
+    }
+
+    #[test]
+    fn wallpaper_history_is_opt_in_deduplicated_and_capped() {
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.feature_history, "history must be OFF by default");
+        cfg.record_wallpaper_history(r"C:\Walls\a.jpg");
+        assert!(cfg.wallpaper_history.is_empty());
+
+        cfg.feature_history = true;
+        for i in 0..45 {
+            cfg.record_wallpaper_history(&format!(r"C:\Walls\w{i}.jpg"));
+        }
+        assert_eq!(cfg.wallpaper_history.len(), 40);
+        assert_eq!(cfg.wallpaper_history[0], r"C:\Walls\w44.jpg");
+        cfg.record_wallpaper_history(r"c:\walls\w40.jpg");
+        assert_eq!(cfg.wallpaper_history[0], r"c:\walls\w40.jpg");
+        assert_eq!(cfg.wallpaper_history.len(), 40);
     }
 }

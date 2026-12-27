@@ -2754,6 +2754,7 @@ fn run_picker_loop(
         let mut all_items: Vec<PickerItem> = Vec::new();
         let mut filtered_indices: Vec<usize> = Vec::new();
         let mut favorites_only = false;
+        let mut history_view = false;
         let mut active_collection: Option<String> = None;
         let mut active_mood = ColorMood::All;
         let mut is_searching = false;
@@ -4289,6 +4290,15 @@ fn run_picker_loop(
                             } else if peek_active || peek_spring.pos > 0.05 {
                                 peek_active = false;
                                 peek_spring.set_target(0.0);
+                            } else if history_view {
+                                history_view = false;
+                                all_items.clear();
+                                filtered_indices.clear();
+                                scroll_spring.snap(0.0);
+                                load_state = LoadState::Loading;
+                                active_gen = start_source_load(cfg, None, wh_page, &source_gen, &src_tx);
+                                toast_text = tr(cfg.language, "Back to folder", "العودة للمجلد").into();
+                                toast_until = Instant::now() + Duration::from_millis(1100);
                             } else if is_searching || !search_query.is_empty() || active_mood != ColorMood::All || active_collection.is_some() {
                                 is_searching = false;
                                 search_query.clear();
@@ -4597,6 +4607,84 @@ fn run_picker_loop(
                                     format!("{} · {}", tr(cfg.language, "Monitor", "الشاشة"), next + 1)
                                 };
                                 toast_until = Instant::now() + Duration::from_millis(1200);
+                            }
+                            0x48 if cfg.feature_history && cfg.source_mode == SourceMode::Local => {
+                                ignore_next_char = true;
+                                if history_view {
+                                    history_view = false;
+                                    all_items.clear();
+                                    filtered_indices.clear();
+                                    scroll_spring.snap(0.0);
+                                    load_state = LoadState::Loading;
+                                    active_gen = start_source_load(cfg, None, wh_page, &source_gen, &src_tx);
+                                    toast_text = tr(cfg.language, "Back to folder", "العودة للمجلد").into();
+                                    toast_until = Instant::now() + Duration::from_millis(1100);
+                                } else {
+                                    let paths: Vec<PathBuf> = cfg
+                                        .wallpaper_history
+                                        .iter()
+                                        .map(PathBuf::from)
+                                        .collect();
+                                    if paths.is_empty() {
+                                        toast_text = tr(
+                                            cfg.language,
+                                            "No wallpaper history yet",
+                                            "لا يوجد سجل خلفيات بعد",
+                                        )
+                                        .into();
+                                        toast_until = Instant::now() + Duration::from_millis(1300);
+                                    } else {
+                                        history_view = true;
+                                        active_gen = source_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                                        all_items.clear();
+                                        for path in paths {
+                                            let name = path
+                                                .file_stem()
+                                                .unwrap_or_default()
+                                                .to_string_lossy()
+                                                .into_owned();
+                                            let name_lower = name.to_lowercase();
+                                            all_items.push(PickerItem {
+                                                name,
+                                                name_lower,
+                                                full_path: path,
+                                                is_online: false,
+                                                is_we: false,
+                                                we_id: String::new(),
+                                                we_project_json: PathBuf::new(),
+                                                we_badge: "",
+                                                wh_id: String::new(),
+                                                wh_full_url: String::new(),
+                                                resolution_label: String::new(),
+                                                img_w: 16,
+                                                img_h: 9,
+                                                accent: preset_accent,
+                                                srv: None,
+                                                thumb_state: ThumbState::Unloaded,
+                                                hd_state: HdState::Idle,
+                                                hover_spring: Spring1D::new(0.0, OMEGA_HOVER),
+                                            });
+                                        }
+                                        rebuild_filter(
+                                            &all_items,
+                                            cfg,
+                                            false,
+                                            ColorMood::All,
+                                            "",
+                                            None,
+                                            &mut filtered_indices,
+                                        );
+                                        scroll_spring.snap(0.0);
+                                        load_state = LoadState::Ready;
+                                        toast_text = format!(
+                                            "{} ({})",
+                                            tr(cfg.language, "History", "السجل"),
+                                            filtered_indices.len()
+                                        );
+                                        toast_until = Instant::now() + Duration::from_millis(1300);
+                                        bg_dirty = true;
+                                    }
+                                }
                             }
                             0x43 if cfg.feature_collections
                                 && matches!(cfg.source_mode, SourceMode::Local | SourceMode::WallpaperEngine) =>
