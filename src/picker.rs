@@ -1123,6 +1123,41 @@ fn classify_dropped_paths(paths: &[PathBuf]) -> Option<DropAction> {
     None
 }
 
+const FIRST_RUN_GUIDE_STEPS: u8 = 3;
+
+fn first_run_guide_step(step: u8, lang: AppLanguage) -> Option<(&'static str, &'static str, &'static str)> {
+    match step {
+        1 => Some((
+            tr(lang, "Welcome to Tayf", "أهلاً بك في طيف"),
+            tr(
+                lang,
+                "Scroll or type anywhere to search by name, #tag, or color. Press S to switch layouts.",
+                "مرّر بالعجلة أو اكتب للبحث بالاسم أو الوسم # أو اللون. اضغط S لتبديل التخطيطات.",
+            ),
+            tr(lang, "Next", "التالي"),
+        )),
+        2 => Some((
+            tr(lang, "Apply & Preview", "التطبيق والمعاينة"),
+            tr(
+                lang,
+                "Enter applies smoothly. Hold Space to Peek, 1/2 to target a monitor, or Z to Undo.",
+                "Enter يطبّق بسلاسة. استمر على Space للمعاينة، 1/2 لتحديد الشاشة، أو Z للتراجع.",
+            ),
+            tr(lang, "Next", "التالي"),
+        )),
+        3 => Some((
+            tr(lang, "Sources & Settings", "المصادر والإعدادات"),
+            tr(
+                lang,
+                "Press W for Local, Wallhaven, or Wallpaper Engine, H for History, and C for Settings.",
+                "اضغط W للمحلي أو Wallhaven أو Wallpaper Engine، و H للسجل، و C للإعدادات واللغة.",
+            ),
+            tr(lang, "Done", "تم"),
+        )),
+        _ => None,
+    }
+}
+
 enum PickerEvent {
     Wheel(i32),
     KeyDown(u32, bool, bool), // (vk, shift, is_repeat)
@@ -4000,8 +4035,8 @@ fn run_picker_loop(
                             scroll_spring.vel = drag_vel_ema.clamp(-24.0, 24.0);
                             scroll_spring.set_target(proj);
                         } else if intro_step > 0 && rect_contains(intro_next_rect, mx, my) {
-                            if intro_step == 1 {
-                                intro_step = 2;
+                            if intro_step < FIRST_RUN_GUIDE_STEPS {
+                                intro_step += 1;
                             } else {
                                 intro_step = 0;
                                 cfg.intro_seen = true;
@@ -7185,92 +7220,130 @@ fn run_picker_loop(
             }
             }
 
-            // 6b. Calm skippable 2-step first-run intro pill (shown once until dismissed, bottom-right).
+            // 6b. Calm skippable 3-step bilingual (EN/AR, RTL-aware) first-run guide card.
             intro_next_rect = D2D_RECT_F::default();
             intro_skip_rect = D2D_RECT_F::default();
-            if intro_step > 0 && count > 0 {
-                let iw = (370.0 * ui_s).min(wf - 32.0 * ui_s);
-                let ih = 128.0 * ui_s;
-                let ir = D2D_RECT_F {
-                    left: wf - iw - 24.0 * ui_s,
-                    top: bottom_meta_rect.top - ih - 14.0 * ui_s,
-                    right: wf - 24.0 * ui_s,
-                    bottom: bottom_meta_rect.top - 14.0 * ui_s,
-                };
-                let irad = (14.0 * ui_s).min(radius_card);
-                draw_rounded_soft_shadow(&d2d_rt, ir, irad, &brush_shadow, ui_s, shadow_strength * 0.78 * open_ease);
-                let irr = D2D1_ROUNDED_RECT { rect: ir, radiusX: irad, radiusY: irad };
-                d2d_rt.FillRoundedRectangle(&irr, &brush_surface);
-                d2d_rt.DrawRoundedRectangle(&irr, &brush_accent, 1.1 * ui_s, None);
-                draw_top_specular_line(&d2d_rt, ir, irad, &brush_hover_fill, ui_s);
+            if let Some((ititle, ibody, inext)) = first_run_guide_step(intro_step, cfg.language) {
+                if !folders_open {
+                    let is_rtl = cfg.language.is_arabic();
+                    let iw = (388.0 * ui_s).min(wf - 32.0 * ui_s);
+                    let ih = 136.0 * ui_s;
+                    let ir_left = if is_rtl {
+                        24.0 * ui_s
+                    } else {
+                        wf - iw - 24.0 * ui_s
+                    };
+                    let ir = D2D_RECT_F {
+                        left: ir_left,
+                        top: bottom_meta_rect.top - ih - 14.0 * ui_s,
+                        right: ir_left + iw,
+                        bottom: bottom_meta_rect.top - 14.0 * ui_s,
+                    };
+                    let irad = (14.0 * ui_s).min(radius_card);
+                    draw_rounded_soft_shadow(&d2d_rt, ir, irad, &brush_shadow, ui_s, shadow_strength * 0.78 * open_ease);
+                    let irr = D2D1_ROUNDED_RECT { rect: ir, radiusX: irad, radiusY: irad };
+                    d2d_rt.FillRoundedRectangle(&irr, &brush_surface);
+                    d2d_rt.DrawRoundedRectangle(&irr, &brush_accent, 1.1 * ui_s, None);
+                    draw_top_specular_line(&d2d_rt, ir, irad, &brush_hover_fill, ui_s);
 
-                let (ititle, ibody, inext) = if intro_step == 1 {
-                    (
-                        tr(cfg.language, "Welcome to Tayf  (1 / 2)", "أهلاً بك في طيف  (1 / 2)"),
-                        tr(
-                            cfg.language,
-                            "Scroll or type anywhere to search. Press S to explore 6 layouts including Accordion, Film Roll, and Radial Fan.",
-                            "مرّر بالعجلة أو اكتب مباشرة للبحث. اضغط S لتجربة 6 تخطيطات منها Accordion و Film Roll و Radial Fan.",
-                        ),
-                        tr(cfg.language, "Next", "التالي"),
-                    )
-                } else {
-                    (
-                        tr(cfg.language, "Quick shortcuts  (2 / 2)", "اختصارات سريعة  (2 / 2)"),
-                        tr(
-                            cfg.language,
-                            "Enter applies your transition. Hold Space to Peek, 1/2 to throw to a monitor, Z to Undo, W to switch source.",
-                            "Enter يطبّق الانتقال. اضغط مطولاً Space للمعاينة، 1/2 للشاشات، Z للتراجع، و W لتبديل المصدر.",
-                        ),
-                        tr(cfg.language, "Got it", "حسناً"),
-                    )
-                };
-                let tr = D2D_RECT_F {
-                    left: ir.left + 16.0 * ui_s,
-                    top: ir.top + 12.0 * ui_s,
-                    right: ir.right - 16.0 * ui_s,
-                    bottom: ir.top + 34.0 * ui_s,
-                };
-                let br = D2D_RECT_F {
-                    left: ir.left + 16.0 * ui_s,
-                    top: ir.top + 36.0 * ui_s,
-                    right: ir.right - 16.0 * ui_s,
-                    bottom: ir.bottom - 40.0 * ui_s,
-                };
-                let tt: Vec<u16> = ititle.encode_utf16().collect();
-                d2d_rt.DrawText(&tt, &fmt_title, &tr, &brush_text, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-                if let Some((bl, _)) = create_text_layout(&dwrite, &fmt_body, ibody, br.right - br.left, br.bottom - br.top, true) {
-                    d2d_rt.DrawTextLayout(D2D_POINT_2F { x: br.left, y: br.top }, &bl, &brush_muted, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-                }
+                    let title_rect = D2D_RECT_F {
+                        left: ir.left + 16.0 * ui_s,
+                        top: ir.top + 12.0 * ui_s,
+                        right: ir.right - 16.0 * ui_s,
+                        bottom: ir.top + 36.0 * ui_s,
+                    };
+                    let body_rect = D2D_RECT_F {
+                        left: ir.left + 16.0 * ui_s,
+                        top: ir.top + 38.0 * ui_s,
+                        right: ir.right - 16.0 * ui_s,
+                        bottom: ir.bottom - 44.0 * ui_s,
+                    };
+                    let step_badge = format!("{ititle}  ({intro_step} / {FIRST_RUN_GUIDE_STEPS})");
+                    let tt: Vec<u16> = step_badge.encode_utf16().collect();
+                    d2d_rt.DrawText(&tt, &fmt_title, &title_rect, &brush_text, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                    if let Some((bl, _)) = create_text_layout(&dwrite, &fmt_body, ibody, body_rect.right - body_rect.left, body_rect.bottom - body_rect.top, true) {
+                        d2d_rt.DrawTextLayout(D2D_POINT_2F { x: body_rect.left, y: body_rect.top }, &bl, &brush_muted, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    }
 
-                let btn_h = 28.0 * ui_s;
-                intro_next_rect = D2D_RECT_F {
-                    left: ir.right - 84.0 * ui_s,
-                    top: ir.bottom - btn_h - 10.0 * ui_s,
-                    right: ir.right - 14.0 * ui_s,
-                    bottom: ir.bottom - 10.0 * ui_s,
-                };
-                intro_skip_rect = D2D_RECT_F {
-                    left: intro_next_rect.left - 66.0 * ui_s,
-                    top: intro_next_rect.top,
-                    right: intro_next_rect.left - 8.0 * ui_s,
-                    bottom: intro_next_rect.bottom,
-                };
-                let nrr = D2D1_ROUNDED_RECT { rect: intro_next_rect, radiusX: 7.0 * ui_s, radiusY: 7.0 * ui_s };
-                d2d_rt.FillRoundedRectangle(&nrr, &brush_accent_fill);
-                if rect_contains(intro_next_rect, mouse_x, mouse_y) {
-                    d2d_rt.FillRoundedRectangle(&nrr, &brush_hover_fill);
-                }
-                d2d_rt.DrawRoundedRectangle(&nrr, &brush_accent, 1.0 * ui_s, None);
-                let nu: Vec<u16> = inext.encode_utf16().collect();
-                d2d_rt.DrawText(&nu, &fmt_seg, &intro_next_rect, &brush_text, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                    // Step indicator dots (bottom-left in LTR, bottom-right in Arabic RTL).
+                    let btn_h = 28.0 * ui_s;
+                    let btn_top = ir.bottom - btn_h - 10.0 * ui_s;
+                    let dot_cy = btn_top + btn_h * 0.5;
+                    let dot_h = 5.0 * ui_s;
+                    let dot_gap = 6.0 * ui_s;
+                    let mut dot_cursor = if is_rtl { ir.right - 16.0 * ui_s } else { ir.left + 16.0 * ui_s };
+                    for s in 1..=FIRST_RUN_GUIDE_STEPS {
+                        let active = s == intro_step;
+                        let dw = if active { 16.0 * ui_s } else { 5.0 * ui_s };
+                        let dr = if is_rtl {
+                            let r = D2D_RECT_F {
+                                left: dot_cursor - dw,
+                                top: dot_cy - dot_h * 0.5,
+                                right: dot_cursor,
+                                bottom: dot_cy + dot_h * 0.5,
+                            };
+                            dot_cursor -= dw + dot_gap;
+                            r
+                        } else {
+                            let r = D2D_RECT_F {
+                                left: dot_cursor,
+                                top: dot_cy - dot_h * 0.5,
+                                right: dot_cursor + dw,
+                                bottom: dot_cy + dot_h * 0.5,
+                            };
+                            dot_cursor += dw + dot_gap;
+                            r
+                        };
+                        let drr = D2D1_ROUNDED_RECT { rect: dr, radiusX: dot_h * 0.5, radiusY: dot_h * 0.5 };
+                        d2d_rt.FillRoundedRectangle(&drr, if active { &brush_accent } else { &brush_border });
+                    }
 
-                if rect_contains(intro_skip_rect, mouse_x, mouse_y) {
-                    let srr = D2D1_ROUNDED_RECT { rect: intro_skip_rect, radiusX: 7.0 * ui_s, radiusY: 7.0 * ui_s };
-                    d2d_rt.FillRoundedRectangle(&srr, &brush_hover_fill);
+                    // Action buttons mirrored cleanly for Arabic RTL.
+                    let next_w = 74.0 * ui_s;
+                    let skip_w = 58.0 * ui_s;
+                    if is_rtl {
+                        intro_next_rect = D2D_RECT_F {
+                            left: ir.left + 14.0 * ui_s,
+                            top: btn_top,
+                            right: ir.left + 14.0 * ui_s + next_w,
+                            bottom: btn_top + btn_h,
+                        };
+                        intro_skip_rect = D2D_RECT_F {
+                            left: intro_next_rect.right + 8.0 * ui_s,
+                            top: btn_top,
+                            right: intro_next_rect.right + 8.0 * ui_s + skip_w,
+                            bottom: btn_top + btn_h,
+                        };
+                    } else {
+                        intro_next_rect = D2D_RECT_F {
+                            left: ir.right - 14.0 * ui_s - next_w,
+                            top: btn_top,
+                            right: ir.right - 14.0 * ui_s,
+                            bottom: btn_top + btn_h,
+                        };
+                        intro_skip_rect = D2D_RECT_F {
+                            left: intro_next_rect.left - 8.0 * ui_s - skip_w,
+                            top: btn_top,
+                            right: intro_next_rect.left - 8.0 * ui_s,
+                            bottom: btn_top + btn_h,
+                        };
+                    }
+                    let nrr = D2D1_ROUNDED_RECT { rect: intro_next_rect, radiusX: 7.0 * ui_s, radiusY: 7.0 * ui_s };
+                    d2d_rt.FillRoundedRectangle(&nrr, &brush_accent_fill);
+                    if rect_contains(intro_next_rect, mouse_x, mouse_y) {
+                        d2d_rt.FillRoundedRectangle(&nrr, &brush_hover_fill);
+                    }
+                    d2d_rt.DrawRoundedRectangle(&nrr, &brush_accent, 1.0 * ui_s, None);
+                    let nu: Vec<u16> = inext.encode_utf16().collect();
+                    d2d_rt.DrawText(&nu, &fmt_seg, &intro_next_rect, &brush_text, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+
+                    if rect_contains(intro_skip_rect, mouse_x, mouse_y) {
+                        let srr = D2D1_ROUNDED_RECT { rect: intro_skip_rect, radiusX: 7.0 * ui_s, radiusY: 7.0 * ui_s };
+                        d2d_rt.FillRoundedRectangle(&srr, &brush_hover_fill);
+                    }
+                    let su: Vec<u16> = crate::i18n::tr(cfg.language, "Skip", "تخطي").encode_utf16().collect();
+                    d2d_rt.DrawText(&su, &fmt_seg, &intro_skip_rect, &brush_muted, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
                 }
-                let su: Vec<u16> = crate::i18n::tr(cfg.language, "Skip", "تخطي").encode_utf16().collect();
-                d2d_rt.DrawText(&su, &fmt_seg, &intro_skip_rect, &brush_muted, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
             }
 
             // 7b. Saved Folders Quick Switcher overlay (Tab in Local mode, keys 1-9 or click).
@@ -8814,5 +8887,21 @@ mod tests {
         assert_eq!(classify_dropped_paths(&[txt.clone(), img.clone()]), Some(DropAction::Image(img.clone())));
         assert_eq!(classify_dropped_paths(&[txt]), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_run_guide_steps_are_bilingual_and_bounded() {
+        for lang in [AppLanguage::English, AppLanguage::Arabic] {
+            assert!(first_run_guide_step(0, lang).is_none());
+            for step in 1..=FIRST_RUN_GUIDE_STEPS {
+                let (title, body, next) = first_run_guide_step(step, lang).expect("valid step");
+                assert!(!title.is_empty() && !body.is_empty() && !next.is_empty());
+            }
+            assert!(first_run_guide_step(FIRST_RUN_GUIDE_STEPS + 1, lang).is_none());
+        }
+        assert_ne!(
+            first_run_guide_step(1, AppLanguage::English).unwrap().0,
+            first_run_guide_step(1, AppLanguage::Arabic).unwrap().0
+        );
     }
 }

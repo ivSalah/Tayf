@@ -917,7 +917,7 @@ pub struct AppConfig {
     pub show_picker_hints: bool,
     /// Optional whisper-quiet procedural UI sounds (off by default, 0 cost when off).
     pub ui_sounds: bool,
-    /// Marks whether the 2-step first-run intro has been dismissed.
+    /// Marks whether the 3-step bilingual (EN/AR) first-run guide has been dismissed.
     pub intro_seen: bool,
     /// Custom global hotkeys (e.g. "Alt+W", "Alt+Shift+W").
     pub hotkey_picker: String,
