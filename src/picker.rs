@@ -86,7 +86,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Threading::WaitForSingleObject;
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW,
@@ -886,6 +886,51 @@ impl Drop for WaitableHandle {
     }
 }
 
+/// Event-driven Win32 auto-reset wake handle so idle picker sleeps at 0 wakeups/sec
+/// until input arrives, a background worker delivers results, or the next clock minute ticks.
+struct WakeEvent(HANDLE);
+unsafe impl Send for WakeEvent {}
+unsafe impl Sync for WakeEvent {}
+
+impl WakeEvent {
+    fn new() -> Option<Arc<Self>> {
+        unsafe {
+            CreateEventW(None, false, false, PCWSTR::null())
+                .ok()
+                .map(|h| Arc::new(Self(h)))
+        }
+    }
+
+    #[inline]
+    fn signal(&self) {
+        unsafe {
+            let _ = SetEvent(self.0);
+        }
+    }
+
+    #[inline]
+    fn handle(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for WakeEvent {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+fn ms_until_next_clock_minute() -> u32 {
+    let st = unsafe { GetLocalTime() };
+    let rem_secs = 60u32.saturating_sub(u32::from(st.wSecond));
+    let rem_ms = rem_secs
+        .saturating_mul(1000)
+        .saturating_sub(u32::from(st.wMilliseconds).min(999));
+    rem_ms.clamp(50, 60_000)
+}
+
 enum PendingClose {
     Dismiss,
     ApplyLocal(PathBuf, Option<i32>),
@@ -1649,7 +1694,7 @@ pub fn list_local_wallpapers_cached(folder: &str) -> Vec<PathBuf> {
     paths
 }
 
-fn spawn_local_scan(folder: String, gen_id: u64, tx: Sender<SourceMsg>) {
+fn spawn_local_scan(folder: String, gen_id: u64, tx: Sender<SourceMsg>, wake: Option<Arc<WakeEvent>>) {
     std::thread::spawn(move || {
         let p = std::path::Path::new(&folder);
         if folder.trim().is_empty() || !p.exists() {
@@ -1658,15 +1703,22 @@ fn spawn_local_scan(folder: String, gen_id: u64, tx: Sender<SourceMsg>) {
                 message: "Your wallpaper folder could not be found.".into(),
                 missing_folder: true,
             });
+            if let Some(w) = wake {
+                w.signal();
+            }
             return;
         }
         let paths = list_local_wallpapers_cached(&folder);
         let _ = tx.send(SourceMsg::LocalPaths { gen_id, paths });
+        if let Some(w) = wake {
+            w.signal();
+        }
     });
 }
 
 fn spawn_local_thumb_workers(
     active_gen: Arc<AtomicU64>,
+    wake: Option<Arc<WakeEvent>>,
 ) -> (Arc<PriorityThumbQueue>, Receiver<LocalThumbResult>) {
     let queue = PriorityThumbQueue::new();
     let (res_tx, res_rx) = mpsc::channel::<LocalThumbResult>();
@@ -1678,6 +1730,7 @@ fn spawn_local_thumb_workers(
         let q = queue.clone();
         let tx = res_tx.clone();
         let gen_ref = active_gen.clone();
+        let wake_c = wake.clone();
         std::thread::spawn(move || {
             let _com = ComGuard::new();
             let wic = WicDecoderSession::new();
@@ -1720,6 +1773,9 @@ fn spawn_local_thumb_workers(
                 {
                     break;
                 }
+                if let Some(ref w) = wake_c {
+                    w.signal();
+                }
             }
         });
     }
@@ -1728,6 +1784,7 @@ fn spawn_local_thumb_workers(
 
 fn spawn_wallhaven_hd_workers(
     active_gen: Arc<AtomicU64>,
+    wake: Option<Arc<WakeEvent>>,
 ) -> (Arc<WhHdQueue>, Receiver<WhHdResult>) {
     let queue = WhHdQueue::new();
     let (res_tx, res_rx) = mpsc::channel::<WhHdResult>();
@@ -1735,6 +1792,7 @@ fn spawn_wallhaven_hd_workers(
         let q = queue.clone();
         let tx = res_tx.clone();
         let gen_ref = active_gen.clone();
+        let wake_c = wake.clone();
         std::thread::spawn(move || {
             let _com = ComGuard::new();
             let wic = WicDecoderSession::new();
@@ -1788,6 +1846,9 @@ fn spawn_wallhaven_hd_workers(
                 {
                     break;
                 }
+                if let Some(ref w) = wake_c {
+                    w.signal();
+                }
             }
         });
     }
@@ -1800,22 +1861,28 @@ fn spawn_we_scan(
     custom_thumbs: std::collections::BTreeMap<String, String>,
     gen_id: u64,
     tx: Sender<SourceMsg>,
+    wake: Option<Arc<WakeEvent>>,
 ) {
     // Pure local disk scan of Steam Workshop project.json files — NEVER spawns wallpaper64.exe!
-    std::thread::spawn(move || match scan_wallpaper_engine(&custom_exe, include_defaults, &custom_thumbs) {
-        Ok((exe, entries)) => {
-            let _ = tx.send(SourceMsg::WeEntries {
-                gen_id,
-                exe,
-                entries,
-            });
+    std::thread::spawn(move || {
+        match scan_wallpaper_engine(&custom_exe, include_defaults, &custom_thumbs) {
+            Ok((exe, entries)) => {
+                let _ = tx.send(SourceMsg::WeEntries {
+                    gen_id,
+                    exe,
+                    entries,
+                });
+            }
+            Err(message) => {
+                let _ = tx.send(SourceMsg::Error {
+                    gen_id,
+                    message,
+                    missing_folder: true,
+                });
+            }
         }
-        Err(message) => {
-            let _ = tx.send(SourceMsg::Error {
-                gen_id,
-                message,
-                missing_folder: true,
-            });
+        if let Some(w) = wake {
+            w.signal();
         }
     });
 }
@@ -1827,6 +1894,7 @@ fn spawn_wallhaven_loader(
     gen_id: u64,
     active_gen: Arc<AtomicU64>,
     tx: Sender<SourceMsg>,
+    wake: Option<Arc<WakeEvent>>,
 ) {
     let q = query_override.unwrap_or_else(|| cfg.wallhaven_query.clone());
     let sort = cfg.wallhaven_sorting.clone();
@@ -1847,6 +1915,9 @@ fn spawn_wallhaven_loader(
                     page,
                     entries: entries.clone(),
                 });
+                if let Some(ref w) = wake {
+                    w.signal();
+                }
                 // Bounded 3-worker thumbnail downloader (no global rayon thread-pool bloat!)
                 let queue = Arc::new(Mutex::new(
                     entries.into_iter().enumerate().collect::<std::collections::VecDeque<_>>(),
@@ -1856,6 +1927,7 @@ fn spawn_wallhaven_loader(
                     let q_ref = queue.clone();
                     let gen_ref = active_gen.clone();
                     let tx_c = tx.clone();
+                    let wake_c = wake.clone();
                     joins.push(std::thread::spawn(move || {
                         let _com = ComGuard::new();
                         loop {
@@ -1881,6 +1953,9 @@ fn spawn_wallhaven_loader(
                                     {
                                         break;
                                     }
+                                    if let Some(ref w) = wake_c {
+                                        w.signal();
+                                    }
                                 }
                             }
                         }
@@ -1897,6 +1972,9 @@ fn spawn_wallhaven_loader(
                         message,
                         missing_folder: false,
                     });
+                    if let Some(w) = wake {
+                        w.signal();
+                    }
                 }
             }
         }
@@ -2299,6 +2377,9 @@ fn run_picker_loop(
                 .flatten()
                 .any(|cand| cand.replace('/', "\\").to_ascii_lowercase().starts_with(&folder_norm_lc)));
 
+        // Event-driven wake handle signaled by all background workers so idle sleeps at 0 wakeups/sec.
+        let bg_wake = WakeEvent::new();
+
         // 2. Background current-monitor wallpaper & cached blurred backdrop loader.
         // Smart optimization: only decodes 4K backdrop / runs Gaussian blur when actually needed
         // (Blurred/Wallpaper backdrop OR Local open zoom-out), spawning lazily on `B` otherwise!
@@ -2306,11 +2387,13 @@ fn run_picker_loop(
         let (sharp_tx, sharp_rx) = mpsc::channel::<(Arc<RgbaImage>, Option<PathBuf>, DesktopWallpaperPosition)>();
         let (blur_tx, blur_rx) = mpsc::channel::<RgbaImage>();
         let mut backdrop_worker_started = false;
-        let spawn_backdrop_worker = |backdrop_mode: BackdropMode,
-                                     sharp_tx: Sender<(Arc<RgbaImage>, Option<PathBuf>, DesktopWallpaperPosition)>,
-                                     blur_tx: Sender<RgbaImage>,
-                                     slot: Arc<Mutex<Option<PredecodedOldMonitors>>>| {
-            let mon_rects: Vec<RECT> = all_monitors.iter().map(|m| m.bounds).collect();
+        let bg_wake_bd = bg_wake.clone();
+        let all_mon_rects_bd: Vec<RECT> = all_monitors.iter().map(|m| m.bounds).collect();
+        let spawn_backdrop_worker = move |backdrop_mode: BackdropMode,
+                                          sharp_tx: Sender<(Arc<RgbaImage>, Option<PathBuf>, DesktopWallpaperPosition)>,
+                                          blur_tx: Sender<RgbaImage>,
+                                          slot: Arc<Mutex<Option<PredecodedOldMonitors>>>| {
+            let mon_rects = all_mon_rects_bd.clone();
             let active_bounds = mon.bounds;
             let backdrop_decode_w = if backdrop_mode == BackdropMode::Wallpaper {
                 max_mon_w
@@ -2318,6 +2401,7 @@ fn run_picker_loop(
                 max_mon_w.min(1600)
             };
             let need_blur = backdrop_mode == BackdropMode::Blurred;
+            let wake_c = bg_wake_bd.clone();
             std::thread::spawn(move || {
                 let _com = ComGuard::new();
                 let wic = WicDecoderSession::new();
@@ -2339,6 +2423,9 @@ fn run_picker_loop(
                     if let Some((p, arc_img)) = get_recent_visual_wallpaper(r) {
                         if active_idx_for_blur.is_none() {
                             let _ = sharp_tx.send((Arc::clone(&arc_img), Some(p), pos_mode));
+                            if let Some(ref w) = wake_c {
+                                w.signal();
+                            }
                             active_idx_for_blur = Some(decoded.len());
                         }
                         decoded.push((r, arc_img));
@@ -2359,6 +2446,9 @@ fn run_picker_loop(
                             let arc_img = Arc::new(img);
                             if active_idx_for_blur.is_none() {
                                 let _ = sharp_tx.send((Arc::clone(&arc_img), Some(p.clone()), pos_mode));
+                                if let Some(ref w) = wake_c {
+                                    w.signal();
+                                }
                                 active_idx_for_blur = Some(decoded.len());
                             }
                             decoded.push((r, arc_img));
@@ -2369,6 +2459,9 @@ fn run_picker_loop(
                     if let Some(idx) = active_idx_for_blur {
                         let blurred = blur_wallpaper_for_backdrop(&decoded[idx].1);
                         let _ = blur_tx.send(blurred);
+                        if let Some(ref w) = wake_c {
+                            w.signal();
+                        }
                     }
                 }
                 if let Ok(mut guard) = slot.lock() {
@@ -2392,27 +2485,37 @@ fn run_picker_loop(
         // 3. Source channel + center-priority windowed streaming thumbnail workers + Wallhaven HD upgrader.
         let source_gen = Arc::new(AtomicU64::new(1));
         let (src_tx, src_rx) = mpsc::channel::<SourceMsg>();
-        let (thumb_queue, thumb_res_rx) = spawn_local_thumb_workers(source_gen.clone());
-        let (wh_hd_queue, wh_hd_rx) = spawn_wallhaven_hd_workers(source_gen.clone());
+        let (thumb_queue, thumb_res_rx) = spawn_local_thumb_workers(source_gen.clone(), bg_wake.clone());
+        let (wh_hd_queue, wh_hd_rx) = spawn_wallhaven_hd_workers(source_gen.clone(), bg_wake.clone());
 
-        let start_source_load = |cfg: &AppConfig,
-                                 query_override: Option<String>,
-                                 wh_page: u32,
-                                 gen_counter: &Arc<AtomicU64>,
-                                 tx: &Sender<SourceMsg>|
+        let bg_wake_src = bg_wake.clone();
+        let start_source_load = move |cfg: &AppConfig,
+                                      query_override: Option<String>,
+                                      wh_page: u32,
+                                      gen_counter: &Arc<AtomicU64>,
+                                      tx: &Sender<SourceMsg>|
          -> u64 {
             let g = gen_counter.fetch_add(1, Ordering::AcqRel) + 1;
             match cfg.source_mode {
-                SourceMode::Local => spawn_local_scan(cfg.wallpaper_folder.clone(), g, tx.clone()),
-                SourceMode::Wallhaven => {
-                    spawn_wallhaven_loader(cfg, query_override, wh_page, g, gen_counter.clone(), tx.clone())
+                SourceMode::Local => {
+                    spawn_local_scan(cfg.wallpaper_folder.clone(), g, tx.clone(), bg_wake_src.clone())
                 }
+                SourceMode::Wallhaven => spawn_wallhaven_loader(
+                    cfg,
+                    query_override,
+                    wh_page,
+                    g,
+                    gen_counter.clone(),
+                    tx.clone(),
+                    bg_wake_src.clone(),
+                ),
                 SourceMode::WallpaperEngine => spawn_we_scan(
                     cfg.we_exe_path.clone(),
                     cfg.we_include_defaults,
                     cfg.we_custom_thumbs.clone(),
                     g,
                     tx.clone(),
+                    bg_wake_src.clone(),
                 ),
             }
             g
@@ -2632,17 +2735,22 @@ fn run_picker_loop(
             })
             .collect();
 
-        let begin_online_download = |id: String,
-                                     url: String,
-                                     folder: String,
-                                     dl_rx: &mut Option<Receiver<DownloadMsg>>,
-                                     dl_status: &mut Option<String>| {
+        let bg_wake_dl = bg_wake.clone();
+        let begin_online_download = move |id: String,
+                                          url: String,
+                                          folder: String,
+                                          dl_rx: &mut Option<Receiver<DownloadMsg>>,
+                                          dl_status: &mut Option<String>| {
             let (tx, rx) = mpsc::channel();
             *dl_rx = Some(rx);
             *dl_status = Some("Downloading wallpaper...".into());
+            let wake_c = bg_wake_dl.clone();
             std::thread::spawn(move || {
                 let res = download_to_folder_with_progress(&id, &url, &folder, |got, total| {
                     let _ = tx.send(DownloadMsg::Progress { downloaded: got, total });
+                    if let Some(ref w) = wake_c {
+                        w.signal();
+                    }
                 });
                 match res {
                     Ok(path) => {
@@ -2651,6 +2759,9 @@ fn run_picker_loop(
                     Err(err) => {
                         let _ = tx.send(DownloadMsg::Failed(err));
                     }
+                }
+                if let Some(w) = wake_c {
+                    w.signal();
                 }
             });
         };
@@ -2749,12 +2860,25 @@ fn run_picker_loop(
         };
 
         while running {
-            // When actively animating, lock DirectComposition 1:1 to native refresh rate (VBlank).
-            // When settled and idle, skip redundant 180 Hz GPU redraws and wake immediately on input!
+            // Event-driven idle wait (0 polling wakeups/sec!) + low-latency waitable swapchain pacing.
             let woke_from_idle = if was_idle_sleeping {
-                let _ = MsgWaitForMultipleObjects(None, false, 35, QS_ALLINPUT);
+                let now_sleep = Instant::now();
+                let mut wait_ms = ms_until_next_clock_minute();
+                if toast_until > now_sleep {
+                    let toast_rem = toast_until
+                        .saturating_duration_since(now_sleep)
+                        .as_millis()
+                        .clamp(16, 60_000) as u32;
+                    wait_ms = wait_ms.min(toast_rem);
+                }
+                if let Some(ref wake) = bg_wake {
+                    let handles = [wake.handle()];
+                    let _ = MsgWaitForMultipleObjects(Some(&handles), false, wait_ms, QS_ALLINPUT);
+                } else {
+                    let _ = MsgWaitForMultipleObjects(None, false, wait_ms, QS_ALLINPUT);
+                }
                 if let Some(fw) = frame_waitable.0 {
-                    // Drain any already-signaled waitable handle without blocking so DWM stays synced
+                    // Drain any already-signaled waitable handle without blocking so DWM stays synced.
                     let _ = WaitForSingleObject(fw, 0);
                 }
                 was_idle_sleeping = false;
@@ -2763,10 +2887,14 @@ fn run_picker_loop(
                 }
                 true
             } else {
-                let _ = DwmFlush();
+                // Low-latency waitable swapchain + VBlank pacing for DirectComposition:
+                // 1) Wait on frame_waitable first (strict <=1 frame GPU queue depth)
+                // 2) DwmFlush locks cadence 1:1 to native refresh rate (180 Hz = 5.56 ms; avoids 1000 FPS spin)
+                // 3) PeekMessageW immediately after captures the freshest input before rendering!
                 if let Some(fw) = frame_waitable.0 {
-                    let _ = WaitForSingleObject(fw, 20);
+                    let _ = WaitForSingleObject(fw, 16);
                 }
+                let _ = DwmFlush();
                 false
             };
             let frame_cpu_start = Instant::now();
@@ -4451,6 +4579,7 @@ fn run_picker_loop(
                                     blur_worker_spawned = true;
                                     let slot_c = predecoded_old_slot.clone();
                                     let btx = blur_tx.clone();
+                                    let wake_c = bg_wake.clone();
                                     let ab = mon.bounds;
                                     std::thread::spawn(move || {
                                         let src_img = slot_c.lock().ok().and_then(|g| {
@@ -4463,6 +4592,9 @@ fn run_picker_loop(
                                         });
                                         if let Some(img) = src_img {
                                             let _ = btx.send(blur_wallpaper_for_backdrop(&img));
+                                            if let Some(w) = wake_c {
+                                                w.signal();
+                                            }
                                         }
                                     });
                                 }
