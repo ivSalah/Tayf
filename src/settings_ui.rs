@@ -11,7 +11,7 @@ use crate::i18n::{
     hyperglass_material_label, origin_label, settings_theme_label, shape_ar_for_egui, style_label,
     transition_label, ui_tr, ui_tr_wrap, we_monitor_mode_label, wh_sort_label,
 };
-use crate::motion::ease_out_cubic;
+use crate::motion::{ease_out_cubic, expand_bezier};
 use crate::updater::{check_github_update, UpdateCheckResult, APP_VERSION};
 use crate::wallhaven::search_wallhaven;
 use crate::win_util::{
@@ -306,6 +306,7 @@ struct SettingsApp {
     tile_hover_started: HashMap<u64, Instant>,
     toggle_anim: HashMap<u64, f32>,
     last_frame_time: Instant,
+    window_visible: bool,
 }
 
 pub fn run_settings_window() {
@@ -385,6 +386,7 @@ pub fn run_settings_window() {
                 tile_hover_started: HashMap::new(),
                 toggle_anim: HashMap::new(),
                 last_frame_time: now,
+                window_visible: true,
             }))
         }),
     );
@@ -568,6 +570,11 @@ impl eframe::App for SettingsApp {
 
         let mut dirty = false;
         let mut needs_repaint = false;
+
+        // Track viewport visibility so tile & clock preview animations stop completely when minimized/hidden.
+        let screen_check = ctx.screen_rect();
+        let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
+        self.window_visible = !minimized && screen_check.width() > 16.0 && screen_check.height() > 16.0;
 
         // Global keyboard shortcuts (Ctrl+F search, Ctrl+1..5 tabs, Alt+Up/Down cycle, Esc clear/close)
         let wants_kb = ctx.wants_keyboard_input();
@@ -962,7 +969,7 @@ impl eframe::App for SettingsApp {
                 needs_repaint = true;
             }
         }
-        if needs_repaint {
+        if needs_repaint && self.window_visible {
             ctx.request_repaint();
         }
     }
@@ -973,6 +980,7 @@ impl SettingsApp {
         if self.tab != next {
             self.tab = next;
             self.page_anim_start = Instant::now();
+            self.tile_hover_started.clear();
         }
     }
 
@@ -1552,8 +1560,8 @@ impl SettingsApp {
         changed
     }
 
-    fn hover_phase(&mut self, id_key: u64, hovered: bool, needs_repaint: &mut bool) -> f32 {
-        if !hovered || self.cfg.reduce_motion {
+    fn hover_phase(&mut self, id_key: u64, active: bool, needs_repaint: &mut bool) -> f32 {
+        if !active || !self.window_visible || self.cfg.reduce_motion {
             self.tile_hover_started.remove(&id_key);
             return 0.0;
         }
@@ -1562,7 +1570,27 @@ impl SettingsApp {
             .entry(id_key)
             .or_insert_with(Instant::now);
         *needs_repaint = true;
-        (start.elapsed().as_secs_f32() % 1.4) / 1.4
+        (start.elapsed().as_secs_f32() % 2.2) / 2.2
+    }
+
+    /// Seamless transition preview loop phase `(progress, reset_fade, cycle_idx)`.
+    /// Animates ONLY when hovered or selected AND window is visible AND reduce_motion is OFF.
+    fn transition_preview_phase(
+        &mut self,
+        id_key: u64,
+        active: bool,
+        needs_repaint: &mut bool,
+    ) -> (f32, f32, usize) {
+        if !active || !self.window_visible || self.cfg.reduce_motion {
+            self.tile_hover_started.remove(&id_key);
+            return (0.56, 0.0, 0);
+        }
+        let start = *self
+            .tile_hover_started
+            .entry(id_key)
+            .or_insert_with(Instant::now);
+        *needs_repaint = true;
+        seamless_transition_loop_phase(start.elapsed().as_secs_f32())
     }
 
     /// Interactive mini-window visual selector card for `Dark`, `OLED Dark`, `Light`, and `Hyperglass`.
@@ -1843,12 +1871,17 @@ impl SettingsApp {
         tile_w: f32,
         needs_repaint: &mut bool,
     ) -> bool {
-        let size = egui::vec2(tile_w, 94.0);
+        let rtl = self.cfg.language.is_arabic();
+        let size = egui::vec2(tile_w, 104.0);
         let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
         let hovered = resp.hovered();
         let focused = resp.has_focus();
-        let phase =
-            self.hover_phase(hash_key(&format!("tr_{}", kind.name())), hovered, needs_repaint);
+        let active = hovered || selected;
+        let (progress, reset_fade, cycle_idx) = self.transition_preview_phase(
+            hash_key(&format!("tr_{}", kind.name())),
+            active,
+            needs_repaint,
+        );
 
         let bg = if selected {
             pal.accent_soft
@@ -1858,9 +1891,9 @@ impl SettingsApp {
             pal.well
         };
         let border = if selected || focused {
-            egui::Stroke::new(1.5_f32, pal.accent)
+            egui::Stroke::new(1.6_f32, pal.accent)
         } else if hovered {
-            egui::Stroke::new(1.0_f32, pal.accent.linear_multiply(0.65))
+            egui::Stroke::new(1.1_f32, pal.accent.linear_multiply(0.68))
         } else {
             egui::Stroke::new(1.0_f32, pal.border)
         };
@@ -1868,14 +1901,49 @@ impl SettingsApp {
         let painter = ui.painter();
         painter.rect(rect, egui::Rounding::same(12.0), bg, border);
 
+        // Subtle top specular highlight on hover/selection
+        if active && !pal.is_light {
+            painter.line_segment(
+                [
+                    egui::pos2(rect.left() + 12.0, rect.top() + 1.0),
+                    egui::pos2(rect.right() - 12.0, rect.top() + 1.0),
+                ],
+                egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(if selected { 36 } else { 22 })),
+            );
+        }
+
         let canvas = egui::Rect::from_min_max(
             egui::pos2(rect.left() + 8.0, rect.top() + 8.0),
-            egui::pos2(rect.right() - 8.0, rect.bottom() - 28.0),
+            egui::pos2(rect.right() - 8.0, rect.bottom() - 30.0),
         );
-        draw_transition_preview(painter, canvas, pal, kind, phase, selected);
+        draw_transition_preview(
+            painter,
+            canvas,
+            pal,
+            kind,
+            TransitionPreviewParams {
+                progress,
+                reset_fade,
+                cycle_idx,
+                selected,
+                rtl,
+            },
+        );
+
+        // Selected status indicator dot on the trailing top corner (RTL-aware)
+        if selected {
+            let dot_x = if rtl {
+                canvas.left() + 9.0
+            } else {
+                canvas.right() - 9.0
+            };
+            let dot_c = egui::pos2(dot_x, canvas.top() + 9.0);
+            painter.circle_filled(dot_c, 5.0, egui::Color32::from_black_alpha(130));
+            painter.circle_filled(dot_c, 3.2, pal.accent);
+        }
 
         painter.text(
-            egui::pos2(rect.center().x, rect.bottom() - 14.0),
+            egui::pos2(rect.center().x, rect.bottom() - 15.0),
             egui::Align2::CENTER_CENTER,
             shape_ar_for_egui(transition_label(self.cfg.language, kind)),
             egui::FontId::new(
@@ -3662,26 +3730,10 @@ impl SettingsApp {
     ) -> bool {
         let mut dirty = false;
         let lang = self.cfg.language;
+        let rtl = lang.is_arabic();
         if query.is_empty() {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        egui::RichText::new(ui_tr(lang, "Transitions", "الانتقالات"))
-                            .family(egui::FontFamily::Name("semibold".into()))
-                            .size(23.0)
-                            .color(pal.text),
-                    );
-                    ui.label(
-                        egui::RichText::new(ui_tr(
-                            lang,
-                            "Hover any tile to preview its motion.",
-                            "مرر الماوس على أي تأثير لمعاينة حركته.",
-                        ))
-                        .size(13.0)
-                        .color(pal.muted),
-                    );
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if rtl {
+                ui.horizontal(|ui| {
                     if gradient_cta_button(
                         ui,
                         pal,
@@ -3693,8 +3745,64 @@ impl SettingsApp {
                         self.cfg.save_diff(&mut self.baseline_cfg);
                         spawn_self("--random");
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.vertical(|ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                                ui.label(
+                                    egui::RichText::new(ui_tr(lang, "Transitions", "الانتقالات"))
+                                        .family(egui::FontFamily::Name("semibold".into()))
+                                        .size(23.0)
+                                        .color(pal.text),
+                                );
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                                ui.label(
+                                    egui::RichText::new(ui_tr(
+                                        lang,
+                                        "Selected and hovered tiles preview their live shader motion.",
+                                        "المربع المحدد أو تحت المؤشر يعرض معاينة حقيقية للتأثير.",
+                                    ))
+                                    .size(13.0)
+                                    .color(pal.muted),
+                                );
+                            });
+                        });
+                    });
                 });
-            });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new(ui_tr(lang, "Transitions", "الانتقالات"))
+                                .family(egui::FontFamily::Name("semibold".into()))
+                                .size(23.0)
+                                .color(pal.text),
+                        );
+                        ui.label(
+                            egui::RichText::new(ui_tr(
+                                lang,
+                                "Selected and hovered tiles preview their live shader motion.",
+                                "المربع المحدد أو تحت المؤشر يعرض معاينة حقيقية للتأثير.",
+                            ))
+                            .size(13.0)
+                            .color(pal.muted),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if gradient_cta_button(
+                            ui,
+                            pal,
+                            &ui_tr(lang, "Preview Now", "معاينة الآن"),
+                            136.0,
+                        )
+                        .clicked()
+                        {
+                            self.cfg.save_diff(&mut self.baseline_cfg);
+                            spawn_self("--random");
+                        }
+                    });
+                });
+            }
             ui.add_space(6.0);
         }
 
@@ -4834,148 +4942,438 @@ fn draw_tab_icon(painter: &egui::Painter, tab: Tab, r: egui::Rect, col: egui::Co
     }
 }
 
+/// Seamless 2.6-second transition loop timing:
+/// `0.00..0.52` smooth forward shader reveal (`0 -> 1`),
+/// `0.52..0.72` calm hold on the new wallpaper (`1.0`),
+/// `0.72..0.92` soft crossfade back to old wallpaper (`reset_fade: 0 -> 1`, zero snap/pop),
+/// `0.92..1.00` calm beat before next cycle.
+fn seamless_transition_loop_phase(elapsed_secs: f32) -> (f32, f32, usize) {
+    const CYCLE_SECS: f32 = 2.6;
+    let total = elapsed_secs.max(0.0);
+    let cycle_idx = (total / CYCLE_SECS).floor() as usize;
+    let u = (total % CYCLE_SECS) / CYCLE_SECS;
+    if u < 0.52 {
+        let p = (u / 0.52).clamp(0.0, 1.0);
+        (p, 0.0, cycle_idx)
+    } else if u < 0.72 {
+        (1.0, 0.0, cycle_idx)
+    } else if u < 0.92 {
+        let rf = ease_out_cubic(((u - 0.72) / 0.20).clamp(0.0, 1.0));
+        (1.0, rf, cycle_idx)
+    } else {
+        (0.0, 0.0, cycle_idx)
+    }
+}
+
+/// Paints a miniature twilight "Old" wallpaper scene inside `r` so transition previews look like
+/// real wallpaper-to-wallpaper shaders rather than flat geometric shapes.
+fn paint_preview_old_scene(painter: &egui::Painter, r: egui::Rect, pal: ThemePalette, scale: f32) {
+    let sky_top = if pal.is_light {
+        egui::Color32::from_rgb(198, 208, 224)
+    } else {
+        egui::Color32::from_rgb(18, 22, 34)
+    };
+    let sky_bot = if pal.is_light {
+        egui::Color32::from_rgb(220, 228, 240)
+    } else {
+        egui::Color32::from_rgb(29, 36, 54)
+    };
+    let ridge_far = if pal.is_light {
+        egui::Color32::from_rgb(165, 178, 200)
+    } else {
+        egui::Color32::from_rgb(24, 30, 44)
+    };
+    let ridge_near = if pal.is_light {
+        egui::Color32::from_rgb(138, 152, 178)
+    } else {
+        egui::Color32::from_rgb(14, 18, 27)
+    };
+
+    painter.rect_filled(r, egui::Rounding::ZERO, sky_top);
+    let mid_r = egui::Rect::from_min_max(
+        egui::pos2(r.left(), r.top() + r.height() * 0.45),
+        r.max,
+    );
+    painter.rect_filled(mid_r, egui::Rounding::ZERO, sky_bot);
+
+    let c = r.center();
+    let sw = r.width() * scale;
+    let sh = r.height() * scale;
+    let pt = |fx: f32, fy: f32| egui::pos2(c.x + (fx - 0.5) * sw, c.y + (fy - 0.5) * sh);
+
+    // Subtle moon/star dot in old dusk scene
+    painter.circle_filled(
+        pt(0.24, 0.28),
+        (r.height() * 0.075 * scale).max(2.0),
+        if pal.is_light {
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 190)
+        } else {
+            egui::Color32::from_rgba_unmultiplied(210, 224, 248, 120)
+        },
+    );
+
+    // Distant twilight ridge
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            pt(-0.08, 1.08),
+            pt(-0.08, 0.68),
+            pt(0.28, 0.50),
+            pt(0.62, 0.64),
+            pt(1.08, 0.48),
+            pt(1.08, 1.08),
+        ],
+        ridge_far,
+        egui::Stroke::NONE,
+    ));
+    // Foreground slate peak
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            pt(-0.08, 1.08),
+            pt(-0.08, 0.80),
+            pt(0.42, 0.62),
+            pt(0.76, 0.78),
+            pt(1.08, 0.72),
+            pt(1.08, 1.08),
+        ],
+        ridge_near,
+        egui::Stroke::NONE,
+    ));
+}
+
+/// Computes the rich spectral "New" wallpaper color palette for transition previews.
+fn preview_new_colors(pal: ThemePalette, selected: bool) -> (egui::Color32, egui::Color32, egui::Color32) {
+    let base_sky = if pal.is_light {
+        mix_opaque(egui::Color32::from_rgb(212, 224, 246), pal.accent, if selected { 0.48 } else { 0.36 })
+    } else {
+        mix_opaque(egui::Color32::from_rgb(26, 36, 62), pal.accent, if selected { 0.56 } else { 0.42 })
+    };
+    let horizon = mix_opaque(base_sky, pal.accent_alt, 0.44);
+    let ridge = if pal.is_light {
+        mix_opaque(egui::Color32::from_rgb(92, 112, 152), pal.accent, 0.28)
+    } else {
+        mix_opaque(egui::Color32::from_rgb(18, 24, 42), pal.accent, 0.24)
+    };
+    (base_sky, horizon, ridge)
+}
+
+struct TransitionPreviewParams {
+    progress: f32,
+    reset_fade: f32,
+    cycle_idx: usize,
+    selected: bool,
+    rtl: bool,
+}
+
 fn draw_transition_preview(
     painter: &egui::Painter,
     canvas: egui::Rect,
     pal: ThemePalette,
     kind: TransitionKind,
-    phase: f32,
-    selected: bool,
+    params: TransitionPreviewParams,
 ) {
-    let p = if phase > 0.0 {
-        ease_out_cubic(phase)
+    let TransitionPreviewParams {
+        progress,
+        reset_fade,
+        cycle_idx,
+        selected,
+        rtl,
+    } = params;
+    let effective_kind = if kind == TransitionKind::Random {
+        const DEMO: [TransitionKind; 4] = [
+            TransitionKind::Ripple,
+            TransitionKind::Wave,
+            TransitionKind::Diagonal,
+            TransitionKind::Burn,
+        ];
+        DEMO[cycle_idx % DEMO.len()]
     } else {
-        0.48
-    };
-    let old_col = if pal.is_light {
-        egui::Color32::from_rgb(230, 236, 246)
-    } else {
-        egui::Color32::from_rgb(20, 24, 34)
-    };
-    let new_col = if selected {
-        pal.accent.linear_multiply(0.55)
-    } else if pal.is_light {
-        mix_opaque(old_col, pal.accent, 0.32)
-    } else {
-        mix_opaque(old_col, pal.accent, 0.34)
-    };
-    let hi_col = if selected {
-        pal.accent
-    } else {
-        pal.text.linear_multiply(0.75)
+        kind
     };
 
-    painter.rect_filled(canvas, egui::Rounding::same(7.0), old_col);
+    let raw_p = progress.clamp(0.0, 1.0);
+    let p_ease = if effective_kind == TransitionKind::Expand {
+        expand_bezier(raw_p)
+    } else {
+        ease_out_cubic(raw_p)
+    };
+    let wave_env = (raw_p * std::f32::consts::PI).sin().max(0.0);
+    let new_alpha = (1.0 - reset_fade).clamp(0.0, 1.0);
+
+    let (new_sky_raw, new_hor_raw, new_ridge_raw) = preview_new_colors(pal, selected);
+    let fade_col = |c: egui::Color32| {
+        egui::Color32::from_rgba_unmultiplied(
+            c.r(),
+            c.g(),
+            c.b(),
+            (c.a() as f32 * new_alpha).round() as u8,
+        )
+    };
+    let new_sky = fade_col(new_sky_raw);
+    let new_hor = fade_col(new_hor_raw);
+    let new_ridge = fade_col(new_ridge_raw);
+    let hi_col = fade_col(if selected {
+        pal.accent
+    } else {
+        pal.text.linear_multiply(0.85)
+    });
+
     let clipped = painter.with_clip_rect(canvas);
     let c = canvas.center();
     let (w, h) = (canvas.width(), canvas.height());
+    let max_rad = (w * w + h * h).sqrt() * 0.55;
 
-    match kind {
-        TransitionKind::Expand => {
-            let cw = egui::lerp((w * 0.24)..=w, p);
-            let ch = egui::lerp((h * 0.56)..=h, p);
-            let r = egui::Rect::from_center_size(c, egui::vec2(cw, ch));
-            clipped.rect(
-                r,
-                egui::Rounding::same((1.0 - p) * 5.0),
-                new_col,
-                egui::Stroke::new(1.1_f32, hi_col),
-            );
-        }
-        TransitionKind::Ripple => {
-            let rad = p * (w * 0.72);
-            clipped.circle_filled(c, rad, new_col);
-            clipped.circle_stroke(c, rad, egui::Stroke::new(1.5_f32, hi_col));
-            if rad > 7.0 {
+    // 1. Always paint the "Old" wallpaper scene underneath (with Zoom recede if Zoom active)
+    let old_scale = if effective_kind == TransitionKind::Zoom && reset_fade <= 0.01 {
+        1.0 - 0.12 * p_ease
+    } else {
+        1.0
+    };
+    paint_preview_old_scene(&clipped, canvas, pal, old_scale);
+
+    // Helper: paints subtle aurora horizon + alpine silhouette inside a clipped sub-rect for New scene
+    let paint_new_accents = |sub_clip: &egui::Painter, rect: egui::Rect, sc: f32| {
+        let rc = rect.center();
+        let sw = rect.width() * sc;
+        let sh = rect.height() * sc;
+        let pt = |fx: f32, fy: f32| egui::pos2(rc.x + (fx - 0.5) * sw, rc.y + (fy - 0.5) * sh);
+        sub_clip.circle_filled(pt(0.74, 0.30), (rect.height() * 0.24 * sc).max(3.0), new_hor.linear_multiply(0.55));
+        sub_clip.add(egui::Shape::convex_polygon(
+            vec![
+                pt(-0.08, 1.08),
+                pt(-0.08, 0.72),
+                pt(0.32, 0.54),
+                pt(0.68, 0.68),
+                pt(1.08, 0.52),
+                pt(1.08, 1.08),
+            ],
+            new_ridge,
+            egui::Stroke::NONE,
+        ));
+    };
+
+    if new_alpha > 0.01 && raw_p > 0.001 {
+        match effective_kind {
+            TransitionKind::Expand => {
+                // Match Expand storyboard: subtle flanking cards drift outward & fade while hero card morphs
+                let side_alpha = (1.0 - (p_ease * 1.65).min(1.0)) * new_alpha * 0.55;
+                if side_alpha > 0.02 {
+                    let drift = p_ease * w * 0.26;
+                    let sw_s = w * 0.18;
+                    let sh_s = h * 0.46;
+                    let sc = egui::Color32::from_rgba_unmultiplied(
+                        pal.text.r(),
+                        pal.text.g(),
+                        pal.text.b(),
+                        (side_alpha * 110.0) as u8,
+                    );
+                    for dir in [-1.0_f32, 1.0] {
+                        let sr = egui::Rect::from_center_size(
+                            egui::pos2(c.x + dir * (w * 0.27 + drift), c.y),
+                            egui::vec2(sw_s, sh_s),
+                        );
+                        clipped.rect_filled(sr, egui::Rounding::same(3.5), sc);
+                    }
+                }
+                let cw = egui::lerp((w * 0.28)..=w, p_ease);
+                let ch = egui::lerp((h * 0.62)..=h, p_ease);
+                let r = egui::Rect::from_center_size(c, egui::vec2(cw, ch));
+                let card_rad = (1.0 - p_ease) * 6.0;
+                clipped.rect_filled(r, egui::Rounding::same(card_rad), new_sky);
+                let sub = clipped.with_clip_rect(r);
+                paint_new_accents(&sub, r, 1.0);
+                clipped.rect_stroke(
+                    r,
+                    egui::Rounding::same(card_rad),
+                    egui::Stroke::new(1.1_f32, hi_col.linear_multiply(1.0 - p_ease * 0.65)),
+                );
+            }
+            TransitionKind::Ripple => {
+                // Match mode==1: circular reveal + 3 concentric refractive caustic shockwave rings
+                let rad = p_ease * (max_rad + 6.0);
+                clipped.circle_filled(c, rad, new_sky);
+                if rad > 4.0 {
+                    clipped.circle_filled(
+                        egui::pos2(c.x + w * 0.14, c.y - h * 0.10),
+                        (rad * 0.42).min(h * 0.30),
+                        new_hor.linear_multiply(0.45),
+                    );
+                }
+                let caustic = fade_col(egui::Color32::from_rgb(218, 238, 255));
+                for (dr, stroke_w, alpha_k) in [
+                    (0.0_f32, 1.7_f32, 0.88_f32),
+                    (6.5_f32, 1.2_f32, 0.55_f32),
+                    (12.5_f32, 0.9_f32, 0.30_f32),
+                ] {
+                    let rr = rad - dr;
+                    if rr > 1.5 {
+                        clipped.circle_stroke(
+                            c,
+                            rr,
+                            egui::Stroke::new(stroke_w, caustic.linear_multiply(alpha_k * wave_env.max(0.25))),
+                        );
+                    }
+                }
+            }
+            TransitionKind::Circle => {
+                // Match mode==0: razor-clean circular iris bloom with soft luminous rim
+                let rad = p_ease * (max_rad + 4.0);
+                clipped.circle_filled(c, rad, new_sky);
+                if rad > 5.0 {
+                    clipped.circle_filled(
+                        egui::pos2(c.x + w * 0.16, c.y - h * 0.12),
+                        (rad * 0.38).min(h * 0.28),
+                        new_hor.linear_multiply(0.42),
+                    );
+                }
                 clipped.circle_stroke(
                     c,
-                    rad - 5.0,
-                    egui::Stroke::new(1.0_f32, hi_col.linear_multiply(0.45)),
+                    rad,
+                    egui::Stroke::new(1.3_f32, hi_col.linear_multiply(0.45 + 0.55 * wave_env)),
                 );
             }
-        }
-        TransitionKind::Circle => {
-            let rad = p * (w * 0.72);
-            clipped.circle_filled(c, rad, new_col);
-            clipped.circle_stroke(c, rad, egui::Stroke::new(1.1_f32, hi_col));
-        }
-        TransitionKind::Wave => {
-            let edge_x = canvas.left() + p * w;
-            let mut pts = Vec::with_capacity(14);
-            pts.push(egui::pos2(canvas.left(), canvas.top()));
-            for i in 0..=10 {
-                let fy = i as f32 / 10.0;
-                let x = edge_x + (fy * std::f32::consts::TAU + p * 6.0).sin() * 5.0;
-                pts.push(egui::pos2(x, canvas.top() + fy * h));
+            TransitionKind::Wave => {
+                // Match mode==2: smooth double-sine S-curve liquid wave curtain with crest sheen
+                let steps = 24usize;
+                let amp = w * 0.115 * wave_env.max(0.18);
+                let mut front_pts = Vec::with_capacity(steps + 1);
+                for i in 0..=steps {
+                    let fy = i as f32 / steps as f32;
+                    let wv = ((fy * 7.5 + p_ease * 8.5).sin() * 0.68
+                        + (fy * 15.0 - p_ease * 11.0).sin() * 0.32)
+                        * amp;
+                    let base_x = if rtl {
+                        canvas.right() - p_ease * (w + amp * 2.2) + amp - wv
+                    } else {
+                        canvas.left() + p_ease * (w + amp * 2.2) - amp + wv
+                    };
+                    front_pts.push(egui::pos2(base_x, canvas.top() + fy * h));
+                }
+                // Fill horizontal strips cleanly (concave wave boundary safe — convex_polygon would clip!)
+                let anchor_x = if rtl { canvas.right() } else { canvas.left() };
+                for i in 0..steps {
+                    let p0 = front_pts[i];
+                    let p1 = front_pts[i + 1];
+                    let quad = if rtl {
+                        vec![
+                            egui::pos2(p0.x.min(anchor_x), p0.y),
+                            egui::pos2(anchor_x, p0.y),
+                            egui::pos2(anchor_x, p1.y),
+                            egui::pos2(p1.x.min(anchor_x), p1.y),
+                        ]
+                    } else {
+                        vec![
+                            egui::pos2(anchor_x, p0.y),
+                            egui::pos2(p0.x.max(anchor_x), p0.y),
+                            egui::pos2(p1.x.max(anchor_x), p1.y),
+                            egui::pos2(anchor_x, p1.y),
+                        ]
+                    };
+                    clipped.add(egui::Shape::convex_polygon(quad, new_sky, egui::Stroke::NONE));
+                }
+                let crest_col = fade_col(egui::Color32::from_rgb(212, 236, 255))
+                    .linear_multiply(0.35 + 0.65 * wave_env);
+                clipped.add(egui::Shape::line(front_pts, egui::Stroke::new(1.6_f32, crest_col)));
             }
-            pts.push(egui::pos2(canvas.left(), canvas.bottom()));
-            clipped.add(egui::Shape::convex_polygon(pts, new_col, egui::Stroke::NONE));
-            clipped.line_segment(
-                [
-                    egui::pos2(edge_x, canvas.top()),
-                    egui::pos2(edge_x, canvas.bottom()),
-                ],
-                egui::Stroke::new(1.0_f32, hi_col.linear_multiply(0.55)),
-            );
-        }
-        TransitionKind::Diagonal => {
-            let x_top = canvas.left() + p * (w + h * 0.6);
-            let x_bot = x_top - h * 0.55;
-            let poly = vec![
-                egui::pos2(canvas.left(), canvas.top()),
-                egui::pos2(x_top, canvas.top()),
-                egui::pos2(x_bot, canvas.bottom()),
-                egui::pos2(canvas.left(), canvas.bottom()),
-            ];
-            clipped.add(egui::Shape::convex_polygon(poly, new_col, egui::Stroke::NONE));
-            clipped.line_segment(
-                [
-                    egui::pos2(x_top, canvas.top()),
-                    egui::pos2(x_bot, canvas.bottom()),
-                ],
-                egui::Stroke::new(1.3_f32, hi_col),
-            );
-        }
-        TransitionKind::Zoom => {
-            let sc = 0.55 + p * 0.45;
-            let r = egui::Rect::from_center_size(c, egui::vec2(w * sc, h * sc));
-            clipped.rect_filled(r, egui::Rounding::same(4.0), new_col);
-            clipped.rect_stroke(r, egui::Rounding::same(4.0), egui::Stroke::new(1.1_f32, hi_col));
-        }
-        TransitionKind::Burn => {
-            let rad = p * (w * 0.68);
-            clipped.circle_filled(c, rad, new_col);
-            clipped.circle_stroke(
-                c,
-                rad,
-                egui::Stroke::new(2.2_f32, egui::Color32::from_rgb(245, 130, 62)),
-            );
-            clipped.circle_stroke(
-                c,
-                (rad - 1.8).max(0.0),
-                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(252, 224, 148)),
-            );
-        }
-        TransitionKind::Random => {
-            let shift = (p * std::f32::consts::TAU).sin() * 3.0;
-            for (dx, dy, r) in [(-14.0, -4.0, 7.0), (0.0, 2.0, 9.0), (14.0, -3.0, 7.0)] {
-                clipped.circle_filled(
-                    egui::pos2(c.x + dx, c.y + dy + shift * (dx / 14.0)),
+            TransitionKind::Diagonal => {
+                // Match mode==3: sharp 45° glass blade with white specular sheen
+                let slant = h * 0.47;
+                let span = w + slant + 4.0;
+                let (poly, blade) = if rtl {
+                    let x_top = canvas.right() - p_ease * span + slant * 0.4;
+                    let x_bot = x_top + slant;
+                    (
+                        vec![
+                            egui::pos2(x_top, canvas.top()),
+                            egui::pos2(canvas.right() + 2.0, canvas.top()),
+                            egui::pos2(canvas.right() + 2.0, canvas.bottom()),
+                            egui::pos2(x_bot, canvas.bottom()),
+                        ],
+                        [egui::pos2(x_top, canvas.top()), egui::pos2(x_bot, canvas.bottom())],
+                    )
+                } else {
+                    let x_top = canvas.left() + p_ease * span;
+                    let x_bot = x_top - slant;
+                    (
+                        vec![
+                            egui::pos2(canvas.left() - 2.0, canvas.top()),
+                            egui::pos2(x_top, canvas.top()),
+                            egui::pos2(x_bot, canvas.bottom()),
+                            egui::pos2(canvas.left() - 2.0, canvas.bottom()),
+                        ],
+                        [egui::pos2(x_top, canvas.top()), egui::pos2(x_bot, canvas.bottom())],
+                    )
+                };
+                clipped.add(egui::Shape::convex_polygon(poly, new_sky, egui::Stroke::NONE));
+                let blade_col = fade_col(egui::Color32::from_rgb(236, 245, 255))
+                    .linear_multiply(0.45 + 0.55 * wave_env);
+                clipped.line_segment(blade, egui::Stroke::new(2.0_f32, blade_col));
+            }
+            TransitionKind::Zoom => {
+                // Match mode==4: dramatic depth zoom-in of New over receding Old
+                let box_sc = egui::lerp(0.34..=1.02, p_ease);
+                let img_sc = egui::lerp(1.24..=1.0, p_ease);
+                let r = egui::Rect::from_center_size(c, egui::vec2(w * box_sc, h * box_sc));
+                let rad = (1.0 - p_ease) * 6.0;
+                clipped.rect_filled(r, egui::Rounding::same(rad), new_sky);
+                let sub = clipped.with_clip_rect(r);
+                paint_new_accents(&sub, r, img_sc);
+                clipped.rect_stroke(
                     r,
-                    new_col,
-                );
-                clipped.circle_stroke(
-                    egui::pos2(c.x + dx, c.y + dy + shift * (dx / 14.0)),
-                    r,
-                    egui::Stroke::new(1.0_f32, hi_col),
+                    egui::Rounding::same(rad),
+                    egui::Stroke::new(1.1_f32, hi_col.linear_multiply(0.85 * (1.0 - p_ease * 0.5))),
                 );
             }
+            TransitionKind::Burn => {
+                // Match mode==5: jagged organic volcanic contour + charred margin + glowing embers
+                let base_r = p_ease * (max_rad + 6.0);
+                let segs = 36usize;
+                let mut outer = Vec::with_capacity(segs + 1);
+                let mut inner = Vec::with_capacity(segs + 1);
+                for i in 0..=segs {
+                    let a = (i as f32 / segs as f32) * std::f32::consts::TAU;
+                    // Multi-harmonic organic noise matching fbm contour feel
+                    let jag = 1.0
+                        + 0.14 * (a * 3.0 + p_ease * 2.4).sin()
+                        + 0.09 * (a * 7.0 - p_ease * 3.1).cos()
+                        + 0.05 * (a * 13.0 + 1.2).sin();
+                    let rr = (base_r * jag).max(0.5);
+                    let ri = (rr - 2.2).max(0.2);
+                    outer.push(egui::pos2(c.x + a.cos() * rr, c.y + a.sin() * rr));
+                    inner.push(egui::pos2(c.x + a.cos() * ri, c.y + a.sin() * ri));
+                }
+                // Fill organic burn region via triangle fan from center (concave-safe!)
+                for i in 0..segs {
+                    clipped.add(egui::Shape::convex_polygon(
+                        vec![c, outer[i], outer[i + 1]],
+                        new_sky,
+                        egui::Stroke::NONE,
+                    ));
+                }
+                let char_c = fade_col(egui::Color32::from_rgba_unmultiplied(18, 8, 4, 210));
+                let ember_c = fade_col(egui::Color32::from_rgb(255, 88, 16))
+                    .linear_multiply(0.50 + 0.50 * wave_env);
+                let hot_c = fade_col(egui::Color32::from_rgb(255, 240, 148))
+                    .linear_multiply(0.45 + 0.55 * wave_env);
+                clipped.add(egui::Shape::line(outer.clone(), egui::Stroke::new(3.6_f32, char_c)));
+                clipped.add(egui::Shape::line(outer, egui::Stroke::new(2.2_f32, ember_c)));
+                clipped.add(egui::Shape::line(inner, egui::Stroke::new(1.0_f32, hot_c)));
+            }
+            TransitionKind::Random => unreachable!(),
         }
     }
+
+    // Rounded corner frame mask + clean subtle border matching the rounded card chrome
     painter.rect_stroke(
         canvas,
-        egui::Rounding::same(7.0),
-        egui::Stroke::new(1.0_f32, pal.border_subtle),
+        egui::Rounding::same(8.0),
+        egui::Stroke::new(
+            1.0_f32,
+            if selected {
+                pal.accent.linear_multiply(0.55)
+            } else {
+                pal.border_subtle
+            },
+        ),
     );
 }
 
@@ -5933,5 +6331,21 @@ mod tests {
         assert_eq!(parse_hex_color("ffffff"), Some(egui::Color32::WHITE));
         assert_eq!(parse_hex_color("#FFF"), None);
         assert_eq!(parse_hex_color("#ZZZZZZ"), None);
+    }
+
+    #[test]
+    fn seamless_transition_loop_ramps_holds_fades_and_cycles() {
+        let (p0, rf0, c0) = seamless_transition_loop_phase(0.0);
+        assert_eq!((p0, rf0, c0), (0.0, 0.0, 0));
+        let (pm, rfm, _) = seamless_transition_loop_phase(0.65);
+        assert!(pm > 0.4 && pm < 0.6 && rfm == 0.0);
+        let (ph, rfh, _) = seamless_transition_loop_phase(1.60);
+        assert_eq!((ph, rfh), (1.0, 0.0));
+        let (pf, rff, _) = seamless_transition_loop_phase(2.15);
+        assert_eq!(pf, 1.0);
+        assert!(rff > 0.2 && rff < 0.99);
+        let (p_next, rf_next, c1) = seamless_transition_loop_phase(2.61);
+        assert_eq!(c1, 1);
+        assert!(p_next < 0.05 && rf_next == 0.0);
     }
 }
