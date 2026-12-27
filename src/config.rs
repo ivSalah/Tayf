@@ -930,6 +930,8 @@ pub struct AppConfig {
     pub pause_on_battery: bool,
     pub pause_effects_in_game_battery: bool,
     pub use_day_night_folders: bool,
+    pub day_start_hour: u8,
+    pub night_start_hour: u8,
     pub day_folder: String,
     pub night_folder: String,
 
@@ -1018,6 +1020,8 @@ impl Default for AppConfig {
             pause_on_battery: false,
             pause_effects_in_game_battery: false,
             use_day_night_folders: false,
+            day_start_hour: 6,
+            night_start_hour: 18,
             day_folder: String::new(),
             night_folder: String::new(),
             instant_mode: true,
@@ -1216,6 +1220,20 @@ impl AppConfig {
         self.saved_folders
             .retain(|f| !f.eq_ignore_ascii_case(folder));
     }
+
+    /// Returns `true` when `hour` (0..=23) falls inside the configured `[day_start_hour, night_start_hour)` window.
+    pub fn is_daytime_hour(&self, hour: u8) -> bool {
+        let d = self.day_start_hour % 24;
+        let n = self.night_start_hour % 24;
+        let h = hour % 24;
+        if d == n {
+            true
+        } else if d < n {
+            h >= d && h < n
+        } else {
+            h >= d || h < n
+        }
+    }
 }
 
 fn backup_corrupt_config(path: &Path) {
@@ -1384,5 +1402,28 @@ mod tests {
         assert!(dst.ui_sounds);
         assert_eq!(dst.wallpaper_folder, "C:\\User\\KeepThis");
         assert_eq!(dst.wallhaven_api_key, "KEEP_USER_KEY");
+    }
+
+    #[test]
+    fn day_night_schedule_handles_normal_and_wraparound_hours() {
+        let mut cfg = AppConfig::default();
+        assert_eq!((cfg.day_start_hour, cfg.night_start_hour), (6, 18));
+        assert!(cfg.is_daytime_hour(6));
+        assert!(cfg.is_daytime_hour(12));
+        assert!(!cfg.is_daytime_hour(18));
+        assert!(!cfg.is_daytime_hour(2));
+
+        cfg.day_start_hour = 7;
+        cfg.night_start_hour = 20;
+        assert!(!cfg.is_daytime_hour(6));
+        assert!(cfg.is_daytime_hour(19));
+        assert!(!cfg.is_daytime_hour(20));
+
+        // Wraparound (e.g. night-shift user: "day" 20:00..05:00)
+        cfg.day_start_hour = 20;
+        cfg.night_start_hour = 5;
+        assert!(cfg.is_daytime_hour(22));
+        assert!(cfg.is_daytime_hour(3));
+        assert!(!cfg.is_daytime_hour(12));
     }
 }

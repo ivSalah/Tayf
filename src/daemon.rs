@@ -72,6 +72,7 @@ const GPU_EVT_SHUTDOWN: &str = "Local\\WallFlow_GpuCmd_Shutdown_v1";
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static LAST_AUTO_TICK: Mutex<Option<Instant>> = Mutex::new(None);
+static LAST_DAY_PHASE: Mutex<Option<bool>> = Mutex::new(None);
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static TRAY_HICON_RAW: Mutex<isize> = Mutex::new(0);
 
@@ -491,7 +492,38 @@ unsafe extern "system" fn daemon_wndproc(
         }
         WM_TIMER if wparam.0 == AUTO_TIMER_ID => {
             let cfg = AppConfig::load();
-            if cfg.auto_switch_minutes > 0 {
+            let mut switched_now = false;
+
+            // Scheduled Day/Night boundary switch (fires automatically when crossing day/night hour)
+            if cfg.use_day_night_folders {
+                let st = windows::Win32::System::SystemInformation::GetLocalTime();
+                let is_day = cfg.is_daytime_hour(st.wHour as u8);
+                let target_dir = if is_day { &cfg.day_folder } else { &cfg.night_folder };
+                let phase_changed = LAST_DAY_PHASE
+                    .lock()
+                    .ok()
+                    .map(|mut g| {
+                        let changed = g.is_some_and(|prev| prev != is_day);
+                        *g = Some(is_day);
+                        changed
+                    })
+                    .unwrap_or(false);
+                if phase_changed
+                    && !target_dir.trim().is_empty()
+                    && std::path::Path::new(target_dir).exists()
+                    && !should_pause_automation(&cfg)
+                {
+                    if let Ok(mut guard) = LAST_AUTO_TICK.lock() {
+                        *guard = Some(Instant::now());
+                    }
+                    trigger_random_inprocess();
+                    switched_now = true;
+                }
+            } else if let Ok(mut g) = LAST_DAY_PHASE.lock() {
+                *g = None;
+            }
+
+            if !switched_now && cfg.auto_switch_minutes > 0 {
                 let due = LAST_AUTO_TICK
                     .lock()
                     .ok()

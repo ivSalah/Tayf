@@ -2743,7 +2743,7 @@ pub fn run_random_transition(cfg: &mut AppConfig) {
 fn resolve_auto_folder(cfg: &AppConfig) -> String {
     if cfg.use_day_night_folders {
         let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-        let candidate = if st.wHour >= 6 && st.wHour < 18 {
+        let candidate = if cfg.is_daytime_hour(st.wHour as u8) {
             &cfg.day_folder
         } else {
             &cfg.night_folder

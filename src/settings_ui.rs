@@ -4416,6 +4416,62 @@ impl SettingsApp {
                     dirty = true;
                 }
                 if self.cfg.use_day_night_folders {
+                    let fmt_hour = |h: u8| -> String {
+                        let h24 = h % 24;
+                        let (h12, ap) = match h24 {
+                            0 => (12, if lang.is_arabic() { "ص" } else { "AM" }),
+                            1..=11 => (h24, if lang.is_arabic() { "ص" } else { "AM" }),
+                            12 => (12, if lang.is_arabic() { "م" } else { "PM" }),
+                            _ => (h24 - 12, if lang.is_arabic() { "م" } else { "PM" }),
+                        };
+                        format!("{h12:02}:00 {ap}")
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(ui_tr(lang, "Day starts:", "بداية النهار:"))
+                                .size(13.0)
+                                .color(pal.muted),
+                        );
+                        if Self::action_button(ui, pal, "-", 34.0).clicked() {
+                            self.cfg.day_start_hour = (self.cfg.day_start_hour + 23) % 24;
+                            dirty = true;
+                        }
+                        ui.label(
+                            egui::RichText::new(shape_ar_for_egui(&fmt_hour(
+                                self.cfg.day_start_hour,
+                            )))
+                            .family(egui::FontFamily::Name("semibold".into()))
+                            .size(13.0)
+                            .color(pal.text),
+                        );
+                        if Self::action_button(ui, pal, "+", 34.0).clicked() {
+                            self.cfg.day_start_hour = (self.cfg.day_start_hour + 1) % 24;
+                            dirty = true;
+                        }
+                        ui.add_space(12.0);
+                        ui.label(
+                            egui::RichText::new(ui_tr(lang, "Night starts:", "بداية الليل:"))
+                                .size(13.0)
+                                .color(pal.muted),
+                        );
+                        if Self::action_button(ui, pal, "-", 34.0).clicked() {
+                            self.cfg.night_start_hour = (self.cfg.night_start_hour + 23) % 24;
+                            dirty = true;
+                        }
+                        ui.label(
+                            egui::RichText::new(shape_ar_for_egui(&fmt_hour(
+                                self.cfg.night_start_hour,
+                            )))
+                            .family(egui::FontFamily::Name("semibold".into()))
+                            .size(13.0)
+                            .color(pal.text),
+                        );
+                        if Self::action_button(ui, pal, "+", 34.0).clicked() {
+                            self.cfg.night_start_hour = (self.cfg.night_start_hour + 1) % 24;
+                            dirty = true;
+                        }
+                    });
+                    ui.add_space(4.0);
                     let field_w = (ui.available_width() - 168.0).max(200.0);
                     ui.horizontal(|ui| {
                         ui.add_sized(
