@@ -1480,6 +1480,114 @@ unsafe extern "system" fn picker_wndproc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+pub struct MeasureSession {
+    pub run_start: Instant,
+    pub first_frame_ms: f64,
+    pub active_frame_deltas_ms: Vec<f64>,
+    pub cpu_render_ms: Vec<f64>,
+    pub idle_wakeups: u32,
+    pub idle_duration_ms: f64,
+    pub idle_started_at: Option<Instant>,
+    pub working_set_mb: f64,
+    pub private_commit_mb: f64,
+    pub was_warm_device: bool,
+}
+
+impl MeasureSession {
+    fn new() -> Self {
+        Self {
+            run_start: Instant::now(),
+            first_frame_ms: 0.0,
+            active_frame_deltas_ms: Vec::with_capacity(512),
+            cpu_render_ms: Vec::with_capacity(512),
+            idle_wakeups: 0,
+            idle_duration_ms: 0.0,
+            idle_started_at: None,
+            working_set_mb: 0.0,
+            private_commit_mb: 0.0,
+            was_warm_device: false,
+        }
+    }
+
+    fn summary_lines(&self, label: &str) -> Vec<String> {
+        let mut sorted = self.active_frame_deltas_ms.clone();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let mut cpu_sorted = self.cpu_render_ms.clone();
+        cpu_sorted.sort_by(|a, b| a.total_cmp(b));
+        let avg = if sorted.is_empty() {
+            0.0
+        } else {
+            sorted.iter().sum::<f64>() / sorted.len() as f64
+        };
+        let pct = |v: &[f64], p: f64| -> f64 {
+            if v.is_empty() {
+                return 0.0;
+            }
+            let idx = ((v.len() as f64 - 1.0) * p).round() as usize;
+            v[idx.min(v.len() - 1)]
+        };
+        let cpu_avg = if cpu_sorted.is_empty() {
+            0.0
+        } else {
+            cpu_sorted.iter().sum::<f64>() / cpu_sorted.len() as f64
+        };
+        vec![
+            format!("{label}_WARM_DEVICE={}", self.was_warm_device),
+            format!("{label}_OPEN_TO_FIRST_FRAME_MS={:.2}", self.first_frame_ms),
+            format!("{label}_ACTIVE_FRAMES={}", sorted.len()),
+            format!("{label}_FRAME_AVG_MS={avg:.2}"),
+            format!("{label}_FRAME_P95_MS={:.2}", pct(&sorted, 0.95)),
+            format!("{label}_FRAME_P99_MS={:.2}", pct(&sorted, 0.99)),
+            format!("{label}_FRAME_WORST_MS={:.2}", sorted.last().copied().unwrap_or(0.0)),
+            format!("{label}_CPU_RENDER_AVG_MS={cpu_avg:.2}"),
+            format!("{label}_CPU_RENDER_P99_MS={:.2}", pct(&cpu_sorted, 0.99)),
+            format!("{label}_IDLE_WAKEUPS={}", self.idle_wakeups),
+            format!("{label}_IDLE_WINDOW_MS={:.0}", self.idle_duration_ms),
+            format!("{label}_WS_MB={:.2}", self.working_set_mb),
+            format!("{label}_PRIVATE_COMMIT_MB={:.2}", self.private_commit_mb),
+        ]
+    }
+}
+
+/// Non-destructive reproducible picker benchmark (`--measure-picker <out>`):
+/// measures Cold open + Warm open, active 180 Hz scroll frame times, open-idle wakeups, and RAM
+/// without modifying user config or changing desktop wallpaper.
+pub fn run_measure_picker(out_path: Option<&str>) {
+    init_dpi_and_com();
+    let monitors = enum_monitors();
+    if monitors.is_empty() {
+        return;
+    }
+    let mon = monitor_at_cursor(&monitors);
+    let mut lines = Vec::new();
+    let _ = get_shader_bytecodes();
+
+    for (run_idx, label) in [(0, "COLD"), (1, "WARM")] {
+        let mut cfg = AppConfig::load();
+        // Keep measurement deterministic & side-effect free (no intro overlay, no wallpaper apply).
+        cfg.intro_seen = true;
+        let mut base = cfg.clone();
+        if run_idx == 0 {
+            crate::transition::release_warm_d3d11_now();
+            release_cached_picker_factories();
+        }
+        let mut sess = MeasureSession::new();
+        let _ = run_picker_loop(&mut cfg, &mut base, mon, &monitors, Some(&mut sess));
+        lines.extend(sess.summary_lines(label));
+    }
+
+    release_cached_picker_factories();
+    crate::transition::release_warm_d3d11_now();
+
+    let report = lines.join("\n");
+    if let Some(p) = out_path {
+        let _ = std::fs::write(p, &report);
+    } else {
+        let p = AppConfig::cache_dir().join("measure_picker.txt");
+        let _ = std::fs::write(p, &report);
+    }
+}
+
 pub fn run_picker() {
     if PICKER_ACTIVE.swap(true, Ordering::AcqRel) {
         return;
@@ -1494,7 +1602,7 @@ pub fn run_picker() {
         return;
     }
     let mon = monitor_at_cursor(&monitors);
-    let action = run_picker_loop(&mut cfg, &mut baseline_cfg, mon, &monitors);
+    let action = run_picker_loop(&mut cfg, &mut baseline_cfg, mon, &monitors, None);
     PICKER_ACTIVE.store(false, Ordering::Release);
 
     match action {
@@ -1800,7 +1908,11 @@ fn run_picker_loop(
     baseline_cfg: &mut AppConfig,
     mon: MonitorRect,
     all_monitors: &[MonitorRect],
+    mut measure: Option<&mut MeasureSession>,
 ) -> PickerExitAction {
+    if let Some(m) = measure.as_deref_mut() {
+        m.run_start = Instant::now();
+    }
     let mon_count = all_monitors.len();
     // Strictly bound the topmost Picker window to `mon.work` so it NEVER draws a single pixel
     // over the taskbar at any frame! Behind a transparent taskbar, the synchronized Progman
@@ -1835,6 +1947,9 @@ fn run_picker_loop(
     let Some(((mut dev, mut ctx, mut factory), was_warm)) = take_or_create_d3d11() else {
         return PickerExitAction::None;
     };
+    if let Some(m) = measure.as_deref_mut() {
+        m.was_warm_device = was_warm;
+    }
 
     unsafe {
         let mut pipe_opt = get_or_create_picker_pipeline(&dev, shaders);
@@ -2097,6 +2212,35 @@ fn run_picker_loop(
             ctx.Draw(4, 0);
             ctx.OMSetRenderTargets(None, None);
             let _ = swap.Present(0, DXGI_PRESENT(0));
+            if let Some(m) = measure.as_deref_mut() {
+                m.first_frame_ms = m.run_start.elapsed().as_secs_f64() * 1000.0;
+            }
+        }
+        if measure.is_some() {
+            // Schedule synthetic wheel ticks & clean close at 2.85s so idle sleep exits cleanly even with 0 polling!
+            let hwnd_val = hwnd.0 as isize;
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(280));
+                for _ in 0..12 {
+                    let h = HWND(hwnd_val as *mut _);
+                    let wparam = WPARAM(((-120i16 as u16) as usize) << 16);
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        h,
+                        WM_MOUSEWHEEL,
+                        wparam,
+                        LPARAM(0),
+                    );
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+                std::thread::sleep(Duration::from_millis(2000));
+                let h = HWND(hwnd_val as *mut _);
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    h,
+                    WM_CLOSE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            });
         }
         let _ = SetForegroundWindow(hwnd);
         SetCursor(arrow);
@@ -2585,6 +2729,7 @@ fn run_picker_loop(
         let mut frames_rendered: u32 = 0;
         let mut was_idle_sleeping = false;
         let mut last_active_at = Instant::now();
+        let mut last_presented_at: Option<Instant> = None;
 
         let request_close = |action: PendingClose,
                                  closing_since: &mut Option<Instant>,
@@ -2613,6 +2758,9 @@ fn run_picker_loop(
                     let _ = WaitForSingleObject(fw, 0);
                 }
                 was_idle_sleeping = false;
+                if let Some(m) = measure.as_deref_mut() {
+                    m.idle_wakeups += 1;
+                }
                 true
             } else {
                 let _ = DwmFlush();
@@ -2621,6 +2769,7 @@ fn run_picker_loop(
                 }
                 false
             };
+            let frame_cpu_start = Instant::now();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -4677,6 +4826,11 @@ fn run_picker_loop(
             if scene_active {
                 last_active_at = now;
             } else if last_active_at.elapsed() >= Duration::from_millis(180) {
+                if let Some(m) = measure.as_deref_mut() {
+                    if m.idle_started_at.is_none() {
+                        m.idle_started_at = Some(now);
+                    }
+                }
                 was_idle_sleeping = true;
                 continue;
             }
@@ -6579,9 +6733,31 @@ fn run_picker_loop(
             }
             } // end if chrome_alpha > 0.01
             let hr = swap.Present(0, DXGI_PRESENT(0));
+            let presented_now = Instant::now();
+            if let Some(m) = measure.as_deref_mut() {
+                if !woke_from_idle {
+                    if let Some(prev) = last_presented_at {
+                        let d_ms = presented_now.duration_since(prev).as_secs_f64() * 1000.0;
+                        if d_ms < 100.0 {
+                            m.active_frame_deltas_ms.push(d_ms);
+                        }
+                    }
+                    m.cpu_render_ms
+                        .push(frame_cpu_start.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            last_presented_at = Some(presented_now);
             if hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET {
                 device_lost = true;
                 running = false;
+            }
+        }
+        if let Some(m) = measure {
+            let (ws, pm) = crate::win_util::current_memory_mb();
+            m.working_set_mb = ws;
+            m.private_commit_mb = pm;
+            if let Some(ist) = m.idle_started_at {
+                m.idle_duration_ms = ist.elapsed().as_secs_f64() * 1000.0;
             }
         }
 

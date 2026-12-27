@@ -134,6 +134,11 @@ fn main() {
                 run_self_test(report_path.as_deref());
                 return;
             }
+            "--measure-picker" => {
+                let report_path = args.get(2).cloned();
+                picker::run_measure_picker(report_path.as_deref());
+                return;
+            }
             _ => {}
         }
     }
