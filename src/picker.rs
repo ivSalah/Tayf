@@ -155,9 +155,80 @@ fn is_wallpaper_cache_path(p: &std::path::Path) -> bool {
     s.contains("\\wallpapercache\\") || s.contains("/wallpapercache/")
 }
 
+/// Resolves the active local wallpaper path strictly on a background worker thread
+/// (safe to call `expected_prepared_wallpaper_path` / `fs::metadata` without ever touching UI thread).
+fn resolve_matching_local_path_bg(
+    paths: &[PathBuf],
+    live_wp: Option<&std::path::Path>,
+    mon_saved: Option<&str>,
+    last_wp: &str,
+) -> Option<PathBuf> {
+    let trans_path = transcoded_wallpaper_path();
+    let live_is_transcoded = live_wp.is_some_and(|lw| {
+        lw.to_string_lossy()
+            .eq_ignore_ascii_case(&trans_path.to_string_lossy())
+    });
+    let live_is_cache = live_wp.is_some_and(is_wallpaper_cache_path);
+
+    if let Some(lw) = live_wp.filter(|_| !live_is_transcoded && !live_is_cache) {
+        let lw_str = lw.to_string_lossy();
+        if let Some(found) = paths
+            .iter()
+            .find(|p| p.to_string_lossy().eq_ignore_ascii_case(&lw_str))
+        {
+            return Some(found.clone());
+        }
+    }
+
+    if let Some(lw) = live_wp.filter(|_| live_is_cache) {
+        let lw_str = lw.to_string_lossy();
+        for cand in [mon_saved, Some(last_wp).filter(|s| !s.is_empty())]
+            .into_iter()
+            .flatten()
+        {
+            if expected_prepared_wallpaper_path(std::path::Path::new(cand))
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&lw_str)
+            {
+                if let Some(found) = paths
+                    .iter()
+                    .find(|p| p.to_string_lossy().eq_ignore_ascii_case(cand))
+                {
+                    return Some(found.clone());
+                }
+            }
+        }
+        if paths.len() <= 600 {
+            if let Some(found) = paths.iter().find(|p| {
+                expected_prepared_wallpaper_path(p)
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&lw_str)
+            }) {
+                return Some(found.clone());
+            }
+        }
+    }
+
+    if live_wp.is_none() || live_is_transcoded || live_is_cache {
+        for cand in [mon_saved, Some(last_wp).filter(|s| !s.is_empty())]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(found) = paths
+                .iter()
+                .find(|p| p.to_string_lossy().eq_ignore_ascii_case(cand))
+            {
+                return Some(found.clone());
+            }
+        }
+    }
+    None
+}
+
 /// Finds the exact filtered card index matching the current monitor's active static wallpaper,
 /// handling raw Windows paths, Tayf's transcoded `WallpaperCache\<hash>.jpg` paths,
 /// per-monitor history (`last_wallpapers_by_monitor`), and `last_wallpaper` fallback.
+#[cfg_attr(not(test), allow(dead_code))]
 fn find_matching_local_item(
     all_items: &[PickerItem],
     filtered: &[usize],
@@ -379,11 +450,15 @@ enum SourceMsg {
     LocalPaths {
         gen_id: u64,
         paths: Vec<PathBuf>,
+        live_wp: Option<PathBuf>,
+        we_running: bool,
+        matched_path: Option<PathBuf>,
     },
     WeEntries {
         gen_id: u64,
         exe: PathBuf,
         entries: Vec<WeEntry>,
+        active_we_id: Option<String>,
     },
     WallhavenEntries {
         gen_id: u64,
@@ -1694,8 +1769,17 @@ pub fn list_local_wallpapers_cached(folder: &str) -> Vec<PathBuf> {
     paths
 }
 
-fn spawn_local_scan(folder: String, gen_id: u64, tx: Sender<SourceMsg>, wake: Option<Arc<WakeEvent>>) {
+fn spawn_local_scan(
+    folder: String,
+    mon_bounds: RECT,
+    mon_saved_wp: Option<String>,
+    last_wp: String,
+    gen_id: u64,
+    tx: Sender<SourceMsg>,
+    wake: Option<Arc<WakeEvent>>,
+) {
     std::thread::spawn(move || {
+        let _com = ComGuard::new();
         let p = std::path::Path::new(&folder);
         if folder.trim().is_empty() || !p.exists() {
             let _ = tx.send(SourceMsg::Error {
@@ -1709,7 +1793,26 @@ fn spawn_local_scan(folder: String, gen_id: u64, tx: Sender<SourceMsg>, wake: Op
             return;
         }
         let paths = list_local_wallpapers_cached(&folder);
-        let _ = tx.send(SourceMsg::LocalPaths { gen_id, paths });
+        // Perform COM wallpaper identity, WE running check, and WallpaperCache hash matching off the UI thread.
+        let recent_visual = get_recent_visual_wallpaper(mon_bounds);
+        let we_running = recent_visual.is_none() && is_wallpaper_engine_running();
+        let live_wp = recent_visual
+            .as_ref()
+            .map(|(p, _)| p.clone())
+            .or_else(|| get_wallpaper_for_monitor(mon_bounds));
+        let matched_path = resolve_matching_local_path_bg(
+            &paths,
+            live_wp.as_deref(),
+            mon_saved_wp.as_deref(),
+            &last_wp,
+        );
+        let _ = tx.send(SourceMsg::LocalPaths {
+            gen_id,
+            paths,
+            live_wp,
+            we_running,
+            matched_path,
+        });
         if let Some(w) = wake {
             w.signal();
         }
@@ -1859,18 +1962,21 @@ fn spawn_we_scan(
     custom_exe: String,
     include_defaults: bool,
     custom_thumbs: std::collections::BTreeMap<String, String>,
+    active_mon_idx: usize,
     gen_id: u64,
     tx: Sender<SourceMsg>,
     wake: Option<Arc<WakeEvent>>,
 ) {
     // Pure local disk scan of Steam Workshop project.json files — NEVER spawns wallpaper64.exe!
     std::thread::spawn(move || {
+        let active_we_id = detect_active_we_wallpaper_id(&custom_exe, active_mon_idx);
         match scan_wallpaper_engine(&custom_exe, include_defaults, &custom_thumbs) {
             Ok((exe, entries)) => {
                 let _ = tx.send(SourceMsg::WeEntries {
                     gen_id,
                     exe,
                     entries,
+                    active_we_id,
                 });
             }
             Err(message) => {
@@ -2346,36 +2452,24 @@ fn run_picker_loop(
         let mon_key = format!("{},{}", mon.bounds.left, mon.bounds.top);
         let mon_saved_wp = cfg.last_wallpapers_by_monitor.get(&mon_key).cloned();
 
-        // Ultra-fast (< 0.5 ms) synchronous active wallpaper identity check BEFORE workers return,
-        // checking DesktopStage's in-memory visual wallpaper FIRST so rapid Alt+W right after
-        // switching to B immediately selects B with zero stale A flash!
+        // Pure O(1) in-memory active visual check (zero COM IPC, zero process snapshots, zero disk I/O
+        // on the UI thread!). Full wallpaper/WE identity is resolved on background worker threads.
         let recent_visual_on_open = get_recent_visual_wallpaper(mon.bounds);
-        let we_running_on_open =
-            is_wallpaper_engine_running() && recent_visual_on_open.is_none();
-        let live_wp_on_open = recent_visual_on_open
-            .as_ref()
-            .map(|(p, _)| p.clone())
-            .or_else(|| get_wallpaper_for_monitor(mon.bounds));
-        let mut active_we_id_on_open = if cfg.source_mode == SourceMode::WallpaperEngine || we_running_on_open {
-            detect_active_we_wallpaper_id(&cfg.we_exe_path, active_mon_idx.unwrap_or(0))
-        } else {
-            None
-        };
+        let mut we_running_on_open = false;
+        let live_wp_on_open = recent_visual_on_open.as_ref().map(|(p, _)| p.clone());
         let folder_norm_lc = cfg.wallpaper_folder.trim().replace('/', "\\").to_ascii_lowercase();
         let expected_local_wp_in_folder = cfg.source_mode == SourceMode::Local
-            && !we_running_on_open
             && !folder_norm_lc.is_empty()
-            && (live_wp_on_open.as_ref().is_some_and(|p| is_wallpaper_cache_path(p))
-                || [
-                    live_wp_on_open
-                        .as_ref()
-                        .map(|p| p.to_string_lossy().into_owned()),
-                    mon_saved_wp.clone(),
-                    (!cfg.last_wallpaper.is_empty()).then(|| cfg.last_wallpaper.clone()),
-                ]
-                .into_iter()
-                .flatten()
-                .any(|cand| cand.replace('/', "\\").to_ascii_lowercase().starts_with(&folder_norm_lc)));
+            && [
+                live_wp_on_open
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+                mon_saved_wp.clone(),
+                (!cfg.last_wallpaper.is_empty()).then(|| cfg.last_wallpaper.clone()),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|cand| cand.replace('/', "\\").to_ascii_lowercase().starts_with(&folder_norm_lc));
 
         // Event-driven wake handle signaled by all background workers so idle sleeps at 0 wakeups/sec.
         let bg_wake = WakeEvent::new();
@@ -2489,6 +2583,9 @@ fn run_picker_loop(
         let (wh_hd_queue, wh_hd_rx) = spawn_wallhaven_hd_workers(source_gen.clone(), bg_wake.clone());
 
         let bg_wake_src = bg_wake.clone();
+        let scan_mon_bounds = mon.bounds;
+        let scan_mon_saved_wp = mon_saved_wp.clone();
+        let scan_active_mon_idx = active_mon_idx.unwrap_or(0);
         let start_source_load = move |cfg: &AppConfig,
                                       query_override: Option<String>,
                                       wh_page: u32,
@@ -2497,9 +2594,15 @@ fn run_picker_loop(
          -> u64 {
             let g = gen_counter.fetch_add(1, Ordering::AcqRel) + 1;
             match cfg.source_mode {
-                SourceMode::Local => {
-                    spawn_local_scan(cfg.wallpaper_folder.clone(), g, tx.clone(), bg_wake_src.clone())
-                }
+                SourceMode::Local => spawn_local_scan(
+                    cfg.wallpaper_folder.clone(),
+                    scan_mon_bounds,
+                    scan_mon_saved_wp.clone(),
+                    cfg.last_wallpaper.clone(),
+                    g,
+                    tx.clone(),
+                    bg_wake_src.clone(),
+                ),
                 SourceMode::Wallhaven => spawn_wallhaven_loader(
                     cfg,
                     query_override,
@@ -2513,6 +2616,7 @@ fn run_picker_loop(
                     cfg.we_exe_path.clone(),
                     cfg.we_include_defaults,
                     cfg.we_custom_thumbs.clone(),
+                    scan_active_mon_idx,
                     g,
                     tx.clone(),
                     bg_wake_src.clone(),
@@ -3058,7 +3162,17 @@ fn run_picker_loop(
             // 2. Poll source index & Wallhaven streaming messages.
             while let Ok(smsg) = src_rx.try_recv() {
                 match smsg {
-                    SourceMsg::LocalPaths { gen_id, paths } if gen_id == active_gen => {
+                    SourceMsg::LocalPaths {
+                        gen_id,
+                        paths,
+                        live_wp,
+                        we_running,
+                        matched_path,
+                    } if gen_id == active_gen => {
+                        we_running_on_open = we_running;
+                        if active_desktop_wp_path.is_none() {
+                            active_desktop_wp_path = live_wp;
+                        }
                         all_items.clear();
                         all_items.reserve(paths.len());
                         for path in paths {
@@ -3095,16 +3209,18 @@ fn run_picker_loop(
                         } else {
                             LoadState::Ready
                         };
-                        let matched_pos = find_matching_local_item(
-                            &all_items,
-                            &filtered_indices,
-                            active_desktop_wp_path.as_deref(),
-                            mon_saved_wp.as_deref(),
-                            &cfg.last_wallpaper,
-                        );
+                        let matched_pos = matched_path.as_ref().and_then(|mp| {
+                            let mp_str = mp.to_string_lossy();
+                            filtered_indices.iter().position(|&idx| {
+                                all_items[idx]
+                                    .full_path
+                                    .to_string_lossy()
+                                    .eq_ignore_ascii_case(&mp_str)
+                            })
+                        });
                         if let Some(pos) = matched_pos {
                             scroll_spring.snap(pos as f32);
-                            open_focused_current_wp = !we_running_on_open;
+                            open_focused_current_wp = !we_running;
                             if open_focused_current_wp && !backdrop_worker_started {
                                 backdrop_worker_started = true;
                                 blur_worker_spawned = cfg.backdrop_mode == BackdropMode::Blurred;
@@ -3125,7 +3241,12 @@ fn run_picker_loop(
                         }
                         bg_dirty = true;
                     }
-                    SourceMsg::WeEntries { gen_id, exe, entries } if gen_id == active_gen => {
+                    SourceMsg::WeEntries {
+                        gen_id,
+                        exe,
+                        entries,
+                        active_we_id,
+                    } if gen_id == active_gen => {
                         we_exe_detected = Some(exe);
                         all_items.clear();
                         all_items.reserve(entries.len());
@@ -3163,15 +3284,10 @@ fn run_picker_loop(
                         } else {
                             LoadState::Ready
                         };
-                        // Auto-select the user's currently active Wallpaper Engine wallpaper on open!
-                        if active_we_id_on_open.is_none() {
-                            active_we_id_on_open =
-                                detect_active_we_wallpaper_id(&cfg.we_exe_path, active_mon_idx.unwrap_or(0));
-                        }
                         let matched_we = find_matching_we_item(
                             &all_items,
                             &filtered_indices,
-                            active_we_id_on_open.as_deref(),
+                            active_we_id.as_deref(),
                             &cfg.last_we_wallpaper,
                         );
                         if let Some(pos) = matched_we {
