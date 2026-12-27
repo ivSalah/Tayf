@@ -944,6 +944,7 @@ pub struct AppConfig {
     pub feature_undo: bool,
     pub feature_monitor_throw: bool,
     pub feature_color_mood: bool,
+    pub feature_color_search: bool,
     pub feature_surprise_me: bool,
     pub feature_collections: bool,
     /// Opt-in: match the Windows accent color to each applied wallpaper (restorable).
@@ -1033,6 +1034,7 @@ impl Default for AppConfig {
             feature_undo: true,
             feature_monitor_throw: true,
             feature_color_mood: true,
+            feature_color_search: false,
             feature_surprise_me: true,
             feature_collections: false,
             feature_accent_sync: false,

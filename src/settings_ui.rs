@@ -4394,6 +4394,23 @@ impl SettingsApp {
                     self.cfg.feature_color_mood = f_mood;
                     dirty = true;
                 }
+                let mut f_col_search = self.cfg.feature_color_search;
+                if self.toggle_row(
+                    ui,
+                    pal,
+                    &ui_tr(lang, "Search by accent color", "البحث حسب اللون المستخرج"),
+                    &ui_tr(
+                        lang,
+                        "Type #RRGGBB, color:blue, or لون:أزرق in picker search to rank by closest accent.",
+                        "اكتب #RRGGBB أو color:blue أو لون:أزرق في البحث لترتيب الخلفيات حسب أقرب لون.",
+                    ),
+                    &mut f_col_search,
+                    dt,
+                    needs_repaint,
+                ) {
+                    self.cfg.feature_color_search = f_col_search;
+                    dirty = true;
+                }
                 let mut f_surp = self.cfg.feature_surprise_me;
                 if self.toggle_row(
                     ui,

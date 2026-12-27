@@ -871,6 +871,66 @@ fn classify_color_mood(rgb: [f32; 4]) -> ColorMood {
     }
 }
 
+/// Parses an explicit color search query such as `color:#7AA2F7`, `#7AA2F7`, `color:blue`,
+/// or Arabic `لون:أزرق` into normalized linear `[r, g, b]` in `0.0..=1.0`.
+fn parse_color_search_query(raw: &str) -> Option<[f32; 3]> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let hex_cand = trimmed
+        .strip_prefix("color:")
+        .or_else(|| trimmed.strip_prefix("Color:"))
+        .or_else(|| trimmed.strip_prefix("COLOR:"))
+        .or_else(|| trimmed.strip_prefix("لون:"))
+        .map(str::trim);
+
+    let parse_hex6 = |s: &str| -> Option<[f32; 3]> {
+        let h = s.strip_prefix('#')?;
+        if h.len() != 6 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let r = u8::from_str_radix(&h[0..2], 16).ok()? as f32 / 255.0;
+        let g = u8::from_str_radix(&h[2..4], 16).ok()? as f32 / 255.0;
+        let b = u8::from_str_radix(&h[4..6], 16).ok()? as f32 / 255.0;
+        Some([r, g, b])
+    };
+
+    if let Some(rgb) = parse_hex6(trimmed) {
+        return Some(rgb);
+    }
+    let token = hex_cand?;
+    if let Some(rgb) = parse_hex6(token) {
+        return Some(rgb);
+    }
+    let low = token.to_lowercase();
+    Some(match low.as_str() {
+        "red" | "crimson" | "أحمر" | "احمر" => [0.92, 0.26, 0.28],
+        "orange" | "amber" | "sunset" | "برتقالي" => [0.95, 0.54, 0.22],
+        "yellow" | "gold" | "أصفر" | "اصفر" | "ذهبي" => [0.94, 0.80, 0.28],
+        "green" | "emerald" | "forest" | "أخضر" | "اخضر" | "زمردي" => [0.28, 0.78, 0.48],
+        "teal" | "cyan" | "aqua" | "سماوي" | "فيروزي" => [0.22, 0.78, 0.86],
+        "blue" | "indigo" | "ocean" | "أزرق" | "ازرق" | "نيلي" => [0.36, 0.56, 0.96],
+        "purple" | "violet" | "lavender" | "بنفسجي" => [0.66, 0.44, 0.94],
+        "pink" | "rose" | "magenta" | "وردي" => [0.94, 0.44, 0.72],
+        "white" | "silver" | "أبيض" | "ابيض" => [0.92, 0.93, 0.96],
+        "black" | "dark" | "gray" | "grey" | "أسود" | "اسود" | "داكن" | "رمادي" => [0.24, 0.26, 0.30],
+        _ => return None,
+    })
+}
+
+/// Perceptually weighted Euclidean RGB distance (`redmean`) between target color and extracted accent.
+fn accent_color_distance(target: [f32; 3], accent: [f32; 4]) -> f32 {
+    let r_mean = 0.5 * (target[0] + accent[0]);
+    let dr = target[0] - accent[0];
+    let dg = target[1] - accent[1];
+    let db = target[2] - accent[2];
+    let w_r = 2.0 + r_mean;
+    let w_g = 4.0;
+    let w_b = 3.0 - r_mean;
+    ((w_r * dr * dr + w_g * dg * dg + w_b * db * db) / 9.0).sqrt()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StateAction {
     OpenSettings,
@@ -2790,7 +2850,17 @@ fn run_picker_loop(
                               out: &mut Vec<usize>| {
             out.clear();
             let q = query.trim().to_lowercase();
-            let tag_only_q = q.strip_prefix('#').map(str::trim);
+            let color_target = if cfg.feature_color_search {
+                parse_color_search_query(query)
+            } else {
+                None
+            };
+            let tag_only_q = if color_target.is_some() {
+                None
+            } else {
+                q.strip_prefix('#').map(str::trim)
+            };
+            let mut color_scored: Vec<(usize, f32)> = Vec::new();
             for (i, item) in all.iter().enumerate() {
                 let fav_key = if item.is_we {
                     item.we_project_json.to_string_lossy()
@@ -2813,6 +2883,16 @@ fn run_picker_loop(
                 {
                     continue;
                 }
+                if let Some(target_rgb) = color_target {
+                    if item.thumb_state != ThumbState::Loaded {
+                        continue;
+                    }
+                    let dist = accent_color_distance(target_rgb, item.accent);
+                    if dist <= 0.42 {
+                        color_scored.push((i, dist));
+                    }
+                    continue;
+                }
                 if !q.is_empty() && !item.is_online {
                     if let Some(tq) = tag_only_q.filter(|_| cfg.feature_collections) {
                         let tags = cfg.tags_for_wallpaper(&fav_key);
@@ -2831,6 +2911,10 @@ fn run_picker_loop(
                     }
                 }
                 out.push(i);
+            }
+            if color_target.is_some() {
+                color_scored.sort_by(|a, b| a.1.total_cmp(&b.1));
+                out.extend(color_scored.into_iter().map(|(i, _)| i));
             }
         };
 
@@ -3458,8 +3542,11 @@ fn run_picker_loop(
                                 item.accent = accent;
                                 item.srv = Some(srv);
                                 item.thumb_state = ThumbState::Loaded;
-                                if active_mood != ColorMood::All
-                                    && classify_color_mood(accent) == active_mood
+                                let color_search_active = cfg.feature_color_search
+                                    && parse_color_search_query(&search_query).is_some();
+                                if color_search_active
+                                    || (active_mood != ColorMood::All
+                                        && classify_color_mood(accent) == active_mood)
                                 {
                                     rebuild_filter(&all_items, cfg, favorites_only, active_mood, &search_query, active_collection.as_deref(), &mut filtered_indices);
                                 }
@@ -8514,5 +8601,20 @@ mod tests {
         assert!(cache.get("k1").is_none(), "oldest LRU entry must be evicted by byte budget");
         assert!(cache.get("k2").is_some());
         assert!(cache.get("k3").is_some());
+    }
+
+    #[test]
+    fn color_search_parses_hex_en_ar_and_ranks_closest_accent() {
+        let hex = parse_color_search_query("#7AA2F7").expect("parse hex");
+        assert!((hex[0] - 122.0 / 255.0).abs() < 0.01);
+        assert!(parse_color_search_query("color:blue").is_some());
+        assert!(parse_color_search_query("لون:أزرق").is_some());
+        assert!(parse_color_search_query("mountain sunset").is_none());
+        assert!(parse_color_search_query("#minimal").is_none(), "6-char non-hex tag stays tag search");
+
+        let blue = parse_color_search_query("color:blue").unwrap();
+        let d_blue = accent_color_distance(blue, [0.35, 0.55, 0.95, 1.0]);
+        let d_red = accent_color_distance(blue, [0.92, 0.22, 0.22, 1.0]);
+        assert!(d_blue < 0.05 && d_red > 0.50);
     }
 }
