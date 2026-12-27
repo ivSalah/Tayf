@@ -4193,6 +4193,44 @@ impl SettingsApp {
                     self.cfg.pause_when_fullscreen = pause_fs;
                     dirty = true;
                 }
+                let mut pause_bat = self.cfg.pause_on_battery;
+                if self.toggle_row(
+                    ui,
+                    pal,
+                    &ui_tr(lang, "Pause on battery", "إيقاف مؤقت على البطارية"),
+                    &ui_tr(
+                        lang,
+                        "Skip scheduled switches when running on laptop battery power.",
+                        "تخطي التبديل التلقائي عند التشغيل على طاقة البطارية.",
+                    ),
+                    &mut pause_bat,
+                    dt,
+                    needs_repaint,
+                ) {
+                    self.cfg.pause_on_battery = pause_bat;
+                    dirty = true;
+                }
+                let mut pause_fx = self.cfg.pause_effects_in_game_battery;
+                if self.toggle_row(
+                    ui,
+                    pal,
+                    &ui_tr(
+                        lang,
+                        "Quiet effects in games / battery",
+                        "تخفيف التأثيرات أثناء الألعاب / البطارية",
+                    ),
+                    &ui_tr(
+                        lang,
+                        "Use minimal motion when fullscreen apps are active or on battery.",
+                        "تقليل التأثيرات البصرية تلقائيا أثناء الألعاب أو على البطارية.",
+                    ),
+                    &mut pause_fx,
+                    dt,
+                    needs_repaint,
+                ) {
+                    self.cfg.pause_effects_in_game_battery = pause_fx;
+                    dirty = true;
+                }
             });
         }
 

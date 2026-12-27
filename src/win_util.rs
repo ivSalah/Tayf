@@ -264,6 +264,53 @@ pub fn is_fullscreen_app_active() -> bool {
     }
 }
 
+/// Returns `true` when the machine is running on battery power (`ACLineStatus == 0`).
+/// Desktop PCs without a battery report `ACLineStatus == 1` (online) and return `false`.
+pub fn is_on_battery_power() -> bool {
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemPowerStatus {
+        ac_line_status: u8,
+        battery_flag: u8,
+        battery_life_percent: u8,
+        system_status_flag: u8,
+        battery_life_time: u32,
+        battery_full_life_time: u32,
+    }
+    extern "system" {
+        fn GetSystemPowerStatus(lp_system_power_status: *mut SystemPowerStatus) -> i32;
+    }
+    let mut sps = SystemPowerStatus::default();
+    unsafe {
+        if GetSystemPowerStatus(&mut sps) != 0 {
+            return sps.ac_line_status == 0;
+        }
+    }
+    false
+}
+
+/// Pure policy check for Game/Battery mode pausing (testable without live power/fullscreen state).
+pub fn evaluate_game_battery_pause(
+    pause_fullscreen: bool,
+    pause_battery: bool,
+    fullscreen_active: bool,
+    on_battery: bool,
+) -> bool {
+    (pause_fullscreen && fullscreen_active) || (pause_battery && on_battery)
+}
+
+/// Returns `true` when scheduled auto-switching should pause due to fullscreen app or battery power.
+pub fn should_pause_automation(cfg: &AppConfig) -> bool {
+    let fs = cfg.pause_when_fullscreen && is_fullscreen_app_active();
+    let bat = cfg.pause_on_battery && is_on_battery_power();
+    evaluate_game_battery_pause(cfg.pause_when_fullscreen, cfg.pause_on_battery, fs, bat)
+}
+
+/// Returns `true` when opt-in Game/Battery mode should quiet visual shader/card effects.
+pub fn should_pause_effects(cfg: &AppConfig) -> bool {
+    cfg.pause_effects_in_game_battery && should_pause_automation(cfg)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DesktopWallpaperPosition {
     Center,
@@ -2434,5 +2481,14 @@ mod tests {
         save_wallhaven_disk_cache_in(&dir, "t_html", b"<html>not an image</html>");
         assert!(load_wallhaven_disk_cache_in(&dir, "t_html").is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn game_battery_pause_logic_respects_flags() {
+        assert!(!evaluate_game_battery_pause(false, false, true, true));
+        assert!(evaluate_game_battery_pause(true, false, true, false));
+        assert!(!evaluate_game_battery_pause(true, false, false, true));
+        assert!(evaluate_game_battery_pause(false, true, false, true));
+        assert!(evaluate_game_battery_pause(true, true, true, true));
     }
 }

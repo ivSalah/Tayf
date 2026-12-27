@@ -927,6 +927,8 @@ pub struct AppConfig {
     // Smart Automation
     pub auto_switch_minutes: u32,
     pub pause_when_fullscreen: bool,
+    pub pause_on_battery: bool,
+    pub pause_effects_in_game_battery: bool,
     pub use_day_night_folders: bool,
     pub day_folder: String,
     pub night_folder: String,
@@ -1013,6 +1015,8 @@ impl Default for AppConfig {
             dim_opacity: 0.28,
             auto_switch_minutes: 0,
             pause_when_fullscreen: true,
+            pause_on_battery: false,
+            pause_effects_in_game_battery: false,
             use_day_night_folders: false,
             day_folder: String::new(),
             night_folder: String::new(),

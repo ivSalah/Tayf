@@ -1757,6 +1757,9 @@ pub fn run_picker() {
             if let Some(ov) = target_monitor_override {
                 cfg.target_monitor = ov;
             }
+            if crate::win_util::should_pause_effects(&cfg) {
+                cfg.reduce_motion = true;
+            }
             spawn_transition_fast_async(cfg, path, predecoded_new, predecoded_old);
         }
         PickerExitAction::Random => {

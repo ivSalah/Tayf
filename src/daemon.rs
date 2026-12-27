@@ -4,8 +4,8 @@ use crate::picker;
 use crate::shaders::get_shader_bytecodes;
 use crate::transition;
 use crate::win_util::{
-    is_fullscreen_app_active, is_startup_enabled, set_startup_enabled, to_wide_null,
-    upgrade_startup_registry_if_needed,
+    is_startup_enabled, set_startup_enabled, should_pause_automation, should_pause_effects,
+    to_wide_null, upgrade_startup_registry_if_needed,
 };
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -213,7 +213,10 @@ pub fn run_gpu_helper(initial_action: Option<&str>) {
                 picker::run_picker();
             }
             Some("random") => {
-                let cfg = AppConfig::load();
+                let mut cfg = AppConfig::load();
+                if should_pause_effects(&cfg) {
+                    cfg.reduce_motion = true;
+                }
                 transition::spawn_random_transition_async(cfg);
             }
             _ => {}
@@ -234,7 +237,11 @@ pub fn run_gpu_helper(initial_action: Option<&str>) {
                     }
                 } else if res.0 == WAIT_OBJECT_0.0 + 1 {
                     cfg = AppConfig::load();
-                    transition::spawn_random_transition_async(cfg.clone());
+                    let mut run_cfg = cfg.clone();
+                    if should_pause_effects(&run_cfg) {
+                        run_cfg.reduce_motion = true;
+                    }
+                    transition::spawn_random_transition_async(run_cfg);
                     if !cfg.instant_mode {
                         break;
                     }
@@ -491,7 +498,7 @@ unsafe extern "system" fn daemon_wndproc(
                     .and_then(|g| g.map(|t| t.elapsed()))
                     .unwrap_or_default()
                     >= Duration::from_secs(u64::from(cfg.auto_switch_minutes) * 60);
-                if due && (!cfg.pause_when_fullscreen || !is_fullscreen_app_active()) {
+                if due && !should_pause_automation(&cfg) {
                     if let Ok(mut guard) = LAST_AUTO_TICK.lock() {
                         *guard = Some(Instant::now());
                     }
