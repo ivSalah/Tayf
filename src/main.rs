@@ -9,6 +9,7 @@ mod motion;
 mod picker;
 mod settings_ui;
 mod shaders;
+mod theme;
 mod transition;
 mod updater;
 mod wallhaven;

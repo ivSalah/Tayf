@@ -2124,7 +2124,6 @@ pub fn parse_hotkey_spec(spec: &str) -> Option<(u32, u32)> {
 /// process's opaque Settings window (`Dark`, `OLED Dark`, or `Light`).
 /// Returns `true` when the visible Settings `HWND` was found and updated.
 pub fn apply_settings_window_dwm_theme(theme: crate::config::SettingsTheme) -> bool {
-    use crate::config::SettingsTheme;
     use windows::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
         DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -2163,24 +2162,16 @@ pub fn apply_settings_window_dwm_theme(theme: crate::config::SettingsTheme) -> b
             return false;
         }
         let hwnd = ctx.found;
-        // Windows COLORREF is 0x00BBGGRR.
-        let bgr = |r: u32, g: u32, b: u32| -> u32 { (b << 16) | (g << 8) | r };
-        let is_dark = BOOL(if matches!(theme, SettingsTheme::Light) {
-            0
-        } else {
-            1
-        });
+        let tok = crate::theme::ThemeTokens::from_config(theme, crate::config::AccentPreset::SpectralIndigo);
+        let is_dark = BOOL(if tok.is_light { 0 } else { 1 });
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
             &is_dark as *const _ as *const _,
             std::mem::size_of::<BOOL>() as u32,
         );
-        let (caption_col, border_col) = match theme {
-            SettingsTheme::Dark => (bgr(10, 11, 15), bgr(36, 41, 54)),
-            SettingsTheme::OledDark => (bgr(0, 0, 0), bgr(27, 30, 40)),
-            SettingsTheme::Light => (bgr(242, 244, 249), bgr(214, 222, 236)),
-        };
+        let caption_col = tok.dwm_caption.to_win32_bgr();
+        let border_col = tok.dwm_border.to_win32_bgr();
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_CAPTION_COLOR,

@@ -11,7 +11,10 @@ use crate::i18n::{
     origin_label, settings_theme_label, shape_ar_for_egui, style_label,
     transition_label, ui_tr, ui_tr_wrap, we_monitor_mode_label, wh_sort_label,
 };
-use crate::motion::{ease_out_cubic, expand_bezier};
+use crate::theme::{
+    ease_out_cubic, expand_bezier, Motion, Radius, Rgb, Spacing, Spring1D, ThemeIcon, ThemeTokens,
+    TypeScale,
+};
 use crate::updater::{check_github_update, UpdateCheckResult, APP_VERSION};
 use crate::wallhaven::search_wallhaven;
 use crate::win_util::{
@@ -28,10 +31,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
-const CARD_RADIUS: f32 = 16.0;
-const CONTROL_RADIUS: f32 = 10.0;
-const BTN_MIN_H: f32 = 44.0;
-const PAGE_TRANSITION_SECS: f32 = 0.14;
+const CARD_RADIUS: f32 = Radius::CARD;
+const CONTROL_RADIUS: f32 = Radius::CONTROL;
+const BTN_MIN_H: f32 = Spacing::ROW_MIN_H;
+
+fn rgb32(c: Rgb) -> egui::Color32 {
+    egui::Color32::from_rgb(c.r, c.g, c.b)
+}
 
 /// Semantic design tokens for the 3 opaque Settings Studio themes (`Dark`, `OLED Dark`, `Light`)
 /// paired dynamically with the user's chosen `AccentPreset`.
@@ -64,79 +70,27 @@ impl ThemePalette {
     }
 
     fn from_config(theme: SettingsTheme, preset: AccentPreset) -> Self {
-        let is_light = theme == SettingsTheme::Light;
-        let ([ar, ag, ab], [br, bg_c, bb]) = if is_light {
-            preset.rgb_pair_light()
-        } else {
-            preset.rgb_pair()
-        };
-        let accent = egui::Color32::from_rgb(ar, ag, ab);
-        let accent_alt = egui::Color32::from_rgb(br, bg_c, bb);
-
-        match theme {
-            SettingsTheme::Dark => Self {
-                is_light: false,
-                bg: egui::Color32::from_rgb(10, 11, 15),
-                sidebar: egui::Color32::from_rgb(15, 17, 23),
-                surface: egui::Color32::from_rgb(21, 24, 33),
-                surface_hover: egui::Color32::from_rgb(29, 33, 45),
-                well: egui::Color32::from_rgb(13, 15, 20),
-                border: egui::Color32::from_rgb(38, 43, 56),
-                border_subtle: egui::Color32::from_rgb(29, 33, 44),
-                top_sheen: egui::Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-                text: egui::Color32::from_rgb(241, 243, 248),
-                muted: egui::Color32::from_rgb(144, 153, 170),
-                accent,
-                accent_alt,
-                accent_soft: mix_opaque(egui::Color32::from_rgb(21, 24, 33), accent, 0.20),
-                cta_text: egui::Color32::from_rgb(10, 12, 18),
-                keycap_bg: egui::Color32::from_rgb(24, 27, 36),
-                keycap_border: egui::Color32::from_rgb(46, 52, 68),
-                ok: egui::Color32::from_rgb(118, 214, 154),
-                err: egui::Color32::from_rgb(242, 124, 142),
-            },
-            SettingsTheme::OledDark => Self {
-                is_light: false,
-                bg: egui::Color32::from_rgb(0, 0, 0),
-                sidebar: egui::Color32::from_rgb(4, 5, 7),
-                surface: egui::Color32::from_rgb(10, 11, 15),
-                surface_hover: egui::Color32::from_rgb(19, 22, 30),
-                well: egui::Color32::from_rgb(0, 0, 0),
-                border: egui::Color32::from_rgb(28, 32, 43),
-                border_subtle: egui::Color32::from_rgb(20, 23, 31),
-                top_sheen: egui::Color32::from_rgba_unmultiplied(255, 255, 255, 24),
-                text: egui::Color32::from_rgb(248, 249, 252),
-                muted: egui::Color32::from_rgb(142, 150, 166),
-                accent,
-                accent_alt,
-                accent_soft: mix_opaque(egui::Color32::from_rgb(8, 9, 13), accent, 0.22),
-                cta_text: egui::Color32::from_rgb(0, 0, 0),
-                keycap_bg: egui::Color32::from_rgb(14, 16, 22),
-                keycap_border: egui::Color32::from_rgb(34, 39, 52),
-                ok: egui::Color32::from_rgb(112, 224, 156),
-                err: egui::Color32::from_rgb(248, 118, 138),
-            },
-            SettingsTheme::Light => Self {
-                is_light: true,
-                bg: egui::Color32::from_rgb(242, 244, 249),
-                sidebar: egui::Color32::from_rgb(233, 238, 246),
-                surface: egui::Color32::from_rgb(255, 255, 255),
-                surface_hover: egui::Color32::from_rgb(244, 247, 252),
-                well: egui::Color32::from_rgb(245, 247, 251),
-                border: egui::Color32::from_rgb(214, 222, 236),
-                border_subtle: egui::Color32::from_rgb(224, 230, 242),
-                top_sheen: egui::Color32::from_rgba_unmultiplied(255, 255, 255, 190),
-                text: egui::Color32::from_rgb(20, 24, 36),
-                muted: egui::Color32::from_rgb(92, 102, 122),
-                accent,
-                accent_alt,
-                accent_soft: mix_opaque(egui::Color32::from_rgb(255, 255, 255), accent, 0.13),
-                cta_text: egui::Color32::from_rgb(255, 255, 255),
-                keycap_bg: egui::Color32::from_rgb(246, 248, 252),
-                keycap_border: egui::Color32::from_rgb(204, 213, 228),
-                ok: egui::Color32::from_rgb(20, 138, 86),
-                err: egui::Color32::from_rgb(206, 54, 78),
-            },
+        let t = ThemeTokens::from_config(theme, preset);
+        Self {
+            is_light: t.is_light,
+            bg: rgb32(t.bg),
+            sidebar: rgb32(t.sidebar),
+            surface: rgb32(t.surface),
+            surface_hover: rgb32(t.surface_hover),
+            well: rgb32(t.well),
+            border: rgb32(t.border),
+            border_subtle: rgb32(t.border_subtle),
+            top_sheen: egui::Color32::from_rgba_unmultiplied(255, 255, 255, t.top_sheen_alpha),
+            text: rgb32(t.text),
+            muted: rgb32(t.muted),
+            accent: rgb32(t.accent),
+            accent_alt: rgb32(t.accent_alt),
+            accent_soft: rgb32(t.accent_soft),
+            cta_text: rgb32(t.cta_text),
+            keycap_bg: rgb32(t.keycap_bg),
+            keycap_border: rgb32(t.keycap_border),
+            ok: rgb32(t.ok),
+            err: rgb32(t.err),
         }
     }
 }
@@ -175,6 +129,16 @@ impl Tab {
         }
     }
 
+    fn icon(self) -> ThemeIcon {
+        match self {
+            Tab::Appearance => ThemeIcon::Appearance,
+            Tab::Clock => ThemeIcon::Clock,
+            Tab::Library => ThemeIcon::Library,
+            Tab::Transitions => ThemeIcon::Transitions,
+            Tab::General => ThemeIcon::General,
+        }
+    }
+
     fn next(self) -> Tab {
         match self {
             Tab::Appearance => Tab::Clock,
@@ -200,7 +164,7 @@ struct SettingsApp {
     cfg: AppConfig,
     baseline_cfg: AppConfig,
     tab: Tab,
-    page_anim_start: Instant,
+    page_spring: Spring1D,
     search_query: String,
     focus_search_next: bool,
     startup: bool,
@@ -224,7 +188,7 @@ struct SettingsApp {
     we_detected_key: String,
     we_detected_exe: Option<std::path::PathBuf>,
     tile_hover_started: HashMap<u64, Instant>,
-    toggle_anim: HashMap<u64, f32>,
+    toggle_anim: HashMap<u64, Spring1D>,
     last_frame_time: Instant,
     window_visible: bool,
     new_collection_input: String,
@@ -286,7 +250,7 @@ pub fn run_settings_window() {
                 cfg,
                 baseline_cfg,
                 tab: Tab::Appearance,
-                page_anim_start: now,
+                page_spring: Spring1D::new(1.0, Motion::PAGE_SPRING_OMEGA),
                 search_query: String::new(),
                 focus_search_next: false,
                 startup: is_startup_enabled(),
@@ -638,14 +602,14 @@ impl eframe::App for SettingsApp {
         paint_window_backdrop(&bg_painter, screen, self.cfg.settings_theme, pal);
 
         let page_t = if self.cfg.reduce_motion {
+            self.page_spring.snap(1.0);
             1.0
         } else {
-            let raw = (self.page_anim_start.elapsed().as_secs_f32() / PAGE_TRANSITION_SECS)
-                .clamp(0.0, 1.0);
-            if raw < 1.0 {
+            self.page_spring.step(dt);
+            if !self.page_spring.is_settled() {
                 needs_repaint = true;
             }
-            ease_out_cubic(raw)
+            self.page_spring.pos.clamp(0.0, 1.0)
         };
 
         let recently_saved = self
@@ -658,12 +622,12 @@ impl eframe::App for SettingsApp {
         // Sleek left icon sidebar
         egui::SidePanel::left("sidebar")
             .resizable(false)
-            .exact_width(240.0)
+            .exact_width(Spacing::SIDEBAR_W)
             .frame(
                 egui::Frame::none()
                     .fill(pal.sidebar)
                     .stroke(egui::Stroke::new(1.0_f32, pal.border_subtle))
-                    .inner_margin(egui::Margin::symmetric(16.0, 18.0)),
+                    .inner_margin(egui::Margin::symmetric(Spacing::LG, Spacing::CARD_PAD)),
             )
             .show(ctx, |ui| {
                 let lang = self.cfg.language;
@@ -691,15 +655,17 @@ impl eframe::App for SettingsApp {
                         });
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.spacing_mut().interact_size.y = Spacing::BADGE_H;
+                            ui.spacing_mut().button_padding = egui::vec2(7.0, 2.0);
                             egui::Frame::none()
                                 .fill(pal.accent_soft)
                                 .stroke(egui::Stroke::new(1.0_f32, pal.accent.linear_multiply(0.45)))
-                                .rounding(egui::Rounding::same(6.0))
-                                .inner_margin(egui::Margin::symmetric(6.0, 1.0))
+                                .rounding(egui::Rounding::same(Radius::BADGE))
+                                .inner_margin(egui::Margin::symmetric(7.0, 3.0))
                                 .show(ui, |ui| {
                                     ui.label(
                                         egui::RichText::new(format!("v{APP_VERSION}"))
-                                            .size(10.5)
+                                            .size(TypeScale::MICRO)
                                             .strong()
                                             .color(pal.accent),
                                     );
@@ -713,13 +679,13 @@ impl eframe::App for SettingsApp {
                                 .add(
                                     egui::Button::new(
                                         egui::RichText::new(toggle_lbl)
-                                            .size(10.5)
+                                            .size(TypeScale::MICRO)
                                             .color(pal.text),
                                     )
                                     .fill(pal.well)
                                     .stroke(egui::Stroke::new(1.0_f32, pal.border))
-                                    .rounding(egui::Rounding::same(6.0))
-                                    .min_size(egui::vec2(38.0, 20.0)),
+                                    .rounding(egui::Rounding::same(Radius::BADGE))
+                                    .min_size(egui::vec2(40.0, Spacing::BADGE_H)),
                                 )
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
@@ -742,9 +708,9 @@ impl eframe::App for SettingsApp {
                     });
                 });
 
-                ui.add_space(16.0);
+                ui.add_space(Spacing::LG);
 
-                // Quick settings search box (Ctrl+F)
+                // Quick settings search box (Ctrl+F) — compact crisp pill height
                 let search_id = egui::Id::new("settings_search_input");
                 egui::Frame::none()
                     .fill(pal.well)
@@ -757,8 +723,9 @@ impl eframe::App for SettingsApp {
                         },
                     ))
                     .rounding(egui::Rounding::same(CONTROL_RADIUS))
-                    .inner_margin(egui::Margin::symmetric(10.0, 4.0))
+                    .inner_margin(egui::Margin::symmetric(10.0, 5.0))
                     .show(ui, |ui| {
+                        ui.spacing_mut().interact_size.y = Spacing::SEARCH_H - 10.0;
                         ui.horizontal(|ui| {
                             let (icon_rect, _) =
                                 ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
@@ -768,7 +735,7 @@ impl eframe::App for SettingsApp {
                                     .id(search_id)
                                     .frame(false)
                                     .hint_text(ui_tr(lang, "Search (Ctrl+F)", "بحث (Ctrl+F)"))
-                                    .desired_width(148.0),
+                                    .desired_width(142.0),
                             );
                             if self.focus_search_next {
                                 resp.request_focus();
@@ -881,7 +848,7 @@ impl eframe::App for SettingsApp {
                                 }
                             }
                         }
-                        ui.add_space(18.0);
+                        ui.add_space(Spacing::XL);
                     });
             });
 
@@ -931,7 +898,13 @@ impl SettingsApp {
     fn switch_tab(&mut self, next: Tab) {
         if self.tab != next {
             self.tab = next;
-            self.page_anim_start = Instant::now();
+            if self.cfg.reduce_motion {
+                self.page_spring.snap(1.0);
+            } else {
+                self.page_spring.pos = 0.0;
+                self.page_spring.vel = 0.0;
+                self.page_spring.set_target(1.0);
+            }
             self.tile_hover_started.clear();
         }
     }
@@ -991,6 +964,7 @@ impl SettingsApp {
             egui::pos2(icon_x, rect.center().y),
             egui::vec2(16.0, 16.0),
         );
+        let _ = tab.icon();
         draw_tab_icon(painter, tab, icon_rect, icon_color);
 
         let font = egui::FontId::new(
@@ -1027,7 +1001,7 @@ impl SettingsApp {
         );
         painter.rect(
             kc_rect,
-            egui::Rounding::same(5.0),
+            egui::Rounding::same(Radius::PILL - 3.0),
             pal.keycap_bg,
             egui::Stroke::new(1.0_f32, pal.keycap_border),
         );
@@ -1096,12 +1070,16 @@ impl SettingsApp {
             ui.label(
                 egui::RichText::new(title)
                     .family(egui::FontFamily::Name("semibold".into()))
-                    .size(23.0)
+                    .size(TypeScale::PAGE_TITLE)
                     .color(pal.text),
             );
-            ui.label(egui::RichText::new(subtitle).size(13.0).color(pal.muted));
+            ui.label(
+                egui::RichText::new(subtitle)
+                    .size(TypeScale::BODY)
+                    .color(pal.muted),
+            );
         });
-        ui.add_space(6.0);
+        ui.add_space(Spacing::SM);
     }
 
     fn card_header(
@@ -1120,14 +1098,18 @@ impl SettingsApp {
             ui.label(
                 egui::RichText::new(title)
                     .family(egui::FontFamily::Name("semibold".into()))
-                    .size(15.2)
+                    .size(TypeScale::CARD_TITLE)
                     .color(pal.text),
             );
             if !desc.is_empty() {
-                ui.label(egui::RichText::new(desc).size(12.8).color(pal.muted));
+                ui.label(
+                    egui::RichText::new(desc)
+                        .size(TypeScale::CAPTION)
+                        .color(pal.muted),
+                );
             }
         });
-        ui.add_space(4.0);
+        ui.add_space(Spacing::XS);
     }
 
     fn sub_label(ui: &mut egui::Ui, pal: ThemePalette, lang: AppLanguage, text: &str) {
@@ -1137,7 +1119,11 @@ impl SettingsApp {
             egui::Align::Min
         };
         ui.with_layout(egui::Layout::top_down(align), |ui| {
-            ui.label(egui::RichText::new(text).size(12.5).color(pal.muted));
+            ui.label(
+                egui::RichText::new(text)
+                    .size(TypeScale::SUB_LABEL)
+                    .color(pal.muted),
+            );
         });
     }
 
@@ -1148,7 +1134,7 @@ impl SettingsApp {
         min_w: f32,
     ) -> egui::Response {
         ui.add(
-            egui::Button::new(egui::RichText::new(label).size(13.5).color(pal.text))
+            egui::Button::new(egui::RichText::new(label).size(TypeScale::BODY).color(pal.text))
                 .fill(pal.well)
                 .stroke(egui::Stroke::new(1.0_f32, pal.border))
                 .rounding(egui::Rounding::same(CONTROL_RADIUS))
@@ -1187,7 +1173,7 @@ impl SettingsApp {
                 .desired_width(width)
                 .min_size(egui::vec2(width, BTN_MIN_H))
                 .vertical_align(egui::Align::Center)
-                .margin(egui::Margin::symmetric(12.0, 10.0)),
+                .margin(egui::Margin::symmetric(Spacing::MD, 10.0)),
         )
     }
 
@@ -1216,20 +1202,20 @@ impl SettingsApp {
 
         let key = hash_key(title);
         let target = if *value { 1.0_f32 } else { 0.0_f32 };
-        let anim_pos = self.toggle_anim.entry(key).or_insert(target);
+        let spring = self
+            .toggle_anim
+            .entry(key)
+            .or_insert_with(|| Spring1D::new(target, Motion::TOGGLE_SPRING_OMEGA));
         if self.cfg.reduce_motion {
-            *anim_pos = target;
+            spring.snap(target);
         } else {
-            let diff = target - *anim_pos;
-            if diff.abs() > 0.005 {
-                let alpha = 1.0 - (-20.0 * dt).exp();
-                *anim_pos += diff * alpha;
+            spring.set_target(target);
+            spring.step(dt);
+            if !spring.is_settled() {
                 *needs_repaint = true;
-            } else {
-                *anim_pos = target;
             }
         }
-        let t = *anim_pos;
+        let t = spring.pos.clamp(0.0, 1.0);
 
         let painter = ui.painter();
         if hovered || focused {
@@ -1639,6 +1625,7 @@ impl SettingsApp {
         pal: ThemePalette,
         preset: AccentPreset,
         selected: bool,
+        chip_w: f32,
     ) -> bool {
         let label = shape_ar_for_egui(accent_preset_label(self.cfg.language, preset));
         let ([r1, g1, b1], [r2, g2, b2]) = if pal.is_light {
@@ -1649,7 +1636,7 @@ impl SettingsApp {
         let c1 = egui::Color32::from_rgb(r1, g1, b1);
         let c2 = egui::Color32::from_rgb(r2, g2, b2);
 
-        let size = egui::vec2(124.0, BTN_MIN_H);
+        let size = egui::vec2(chip_w, BTN_MIN_H);
         let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
         let hovered = resp.hovered();
 
@@ -1898,8 +1885,8 @@ impl SettingsApp {
                 &ui_tr(lang, "Live preview", "المعاينة المباشرة"),
                 &ui_tr_wrap(
                     lang,
-                    "Instant preview of your picker layout, card edges, theme, and backdrop.",
-                    "معاينة فورية لتخطيط العجلة وحواف البطاقات والثيم والخلفية.",
+                    "Instant preview of your picker layout, card edges, and active theme.",
+                    "معاينة فورية لتخطيط العجلة وحواف البطاقات والسمة النشطة.",
                     68,
                 ),
             );
@@ -1915,21 +1902,25 @@ impl SettingsApp {
             };
             painter.rect(
                 rect,
-                egui::Rounding::same(12.0),
+                egui::Rounding::same(Radius::TILE),
                 bg_fill,
                 egui::Stroke::new(1.0_f32, pal.border),
             );
             let clip = painter.with_clip_rect(rect);
 
-            clip.circle_filled(
-                egui::pos2(rect.left() + rect.width() * 0.25, rect.center().y),
-                48.0,
-                pal.accent.linear_multiply(if pal.is_light { 0.10 } else { 0.14 }),
+            // Subtle calm stage horizon band (zero harsh banded circles)
+            let horizon = egui::Rect::from_min_max(
+                egui::pos2(rect.left() + 1.0, rect.center().y + 10.0),
+                egui::pos2(rect.right() - 1.0, rect.bottom() - 10.0),
             );
-            clip.circle_filled(
-                egui::pos2(rect.right() - rect.width() * 0.22, rect.center().y),
-                44.0,
-                pal.accent_alt.linear_multiply(if pal.is_light { 0.09 } else { 0.12 }),
+            clip.rect_filled(
+                horizon,
+                egui::Rounding::ZERO,
+                if pal.is_light {
+                    egui::Color32::from_rgb(229, 234, 243)
+                } else {
+                    egui::Color32::from_rgb(15, 17, 23)
+                },
             );
 
             // Taskbar strip (always visible and clean)
@@ -2082,8 +2073,8 @@ impl SettingsApp {
                 &ui_tr(lang, "Appearance", "المظهر"),
                 &ui_tr_wrap(
                     lang,
-                    "Craft your theme, spectral accent, picker layout, and backdrop.",
-                    "خصص سمة التطبيق واللون الطيفي وتخطيط العجلة والخلفية.",
+                    "Theme, spectral accent, and picker layout.",
+                    "السمة واللون الطيفي وتخطيط العجلة.",
                     68,
                 ),
             );
@@ -2129,13 +2120,20 @@ impl SettingsApp {
 
                 ui.add_space(6.0);
                 Self::sub_label(ui, pal, lang, &ui_tr(lang, "Spectral accent", "اللون الطيفي"));
-                ui.horizontal_wrapped(|ui| {
+                let accent_gap = Spacing::SM;
+                let accent_cols = AccentPreset::ALL.len();
+                let accent_w = ((ui.available_width() - accent_gap * (accent_cols as f32 - 1.0))
+                    / accent_cols as f32)
+                    .max(106.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = accent_gap;
                     for &preset in AccentPreset::ALL {
                         if self.accent_swatch_chip(
                             ui,
                             pal,
                             preset,
                             self.cfg.accent_preset == preset,
+                            accent_w,
                         ) {
                             self.cfg.accent_preset = preset;
                             dirty = true;
@@ -4955,24 +4953,14 @@ impl SettingsApp {
     }
 }
 
-/// Paints the solid opaque window background canvas (flat OLED/Light, quiet subtle accent aura on Dark).
+/// Paints the clean solid opaque window background canvas (zero visual banding).
 fn paint_window_backdrop(
     painter: &egui::Painter,
     rect: egui::Rect,
-    theme: SettingsTheme,
+    _theme: SettingsTheme,
     pal: ThemePalette,
 ) {
     painter.rect_filled(rect, egui::Rounding::ZERO, pal.bg);
-    if theme == SettingsTheme::Dark {
-        let c1 = egui::pos2(rect.right() - rect.width() * 0.14, rect.top() + 40.0);
-        for (r, a) in [(260.0, 8u8), (180.0, 10), (110.0, 12)] {
-            painter.circle_filled(
-                c1,
-                r,
-                egui::Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), a),
-            );
-        }
-    }
 }
 
 /// Primary spectral gradient CTA button painted via a 4-vertex horizontal mesh (zero textures).

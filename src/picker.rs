@@ -1,5 +1,5 @@
 use crate::config::{
-    AppConfig, AppLanguage, CardEdges, PickerStyle, SettingsTheme, SourceMode,
+    AppConfig, AppLanguage, CardEdges, PickerStyle, SourceMode,
     TransitionKind, WeMonitorMode,
 };
 use crate::daemon::open_or_focus_settings;
@@ -100,69 +100,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SETCURSOR, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-// Calm design palette tokens (base values refined per SettingsTheme)
-const RGB_SURFACE: (f32, f32, f32) = (23.0 / 255.0, 25.0 / 255.0, 30.0 / 255.0);  // #17191E
-const RGB_BORDER: (f32, f32, f32) = (38.0 / 255.0, 42.0 / 255.0, 50.0 / 255.0);   // #262A32
-const RGB_TEXT: (f32, f32, f32) = (236.0 / 255.0, 238.0 / 255.0, 242.0 / 255.0);  // #ECEEF2
-const RGB_MUTED: (f32, f32, f32) = (154.0 / 255.0, 161.0 / 255.0, 173.0 / 255.0); // #9AA1AD
-
-struct PickerChromeTheme {
-    backdrop_rgb: [f32; 3],
-    backdrop_alpha: f32,
-    surface: (f32, f32, f32),
-    border: (f32, f32, f32),
-    text: (f32, f32, f32),
-    muted: (f32, f32, f32),
-    hover_rgb: (f32, f32, f32),
-    surface_alpha: f32,
-    border_alpha: f32,
-    hover_alpha: f32,
-    shadow_alpha: f32,
-}
-
-fn picker_chrome_theme(theme: SettingsTheme) -> PickerChromeTheme {
-    match theme {
-        SettingsTheme::Dark => PickerChromeTheme {
-            backdrop_rgb: [11.0 / 255.0, 12.0 / 255.0, 15.0 / 255.0],
-            backdrop_alpha: 0.86,
-            surface: RGB_SURFACE,
-            border: RGB_BORDER,
-            text: RGB_TEXT,
-            muted: RGB_MUTED,
-            hover_rgb: (1.0, 1.0, 1.0),
-            surface_alpha: 0.94,
-            border_alpha: 0.96,
-            hover_alpha: 0.08,
-            shadow_alpha: 0.44,
-        },
-        SettingsTheme::OledDark => PickerChromeTheme {
-            backdrop_rgb: [0.0, 0.0, 0.0],
-            backdrop_alpha: 0.92,
-            surface: (10.0 / 255.0, 11.0 / 255.0, 15.0 / 255.0),
-            border: (30.0 / 255.0, 34.0 / 255.0, 44.0 / 255.0),
-            text: (248.0 / 255.0, 249.0 / 255.0, 252.0 / 255.0),
-            muted: (146.0 / 255.0, 154.0 / 255.0, 168.0 / 255.0),
-            hover_rgb: (1.0, 1.0, 1.0),
-            surface_alpha: 0.96,
-            border_alpha: 0.96,
-            hover_alpha: 0.10,
-            shadow_alpha: 0.50,
-        },
-        SettingsTheme::Light => PickerChromeTheme {
-            backdrop_rgb: [238.0 / 255.0, 241.0 / 255.0, 246.0 / 255.0],
-            backdrop_alpha: 0.90,
-            surface: (1.0, 1.0, 1.0),
-            border: (206.0 / 255.0, 214.0 / 255.0, 228.0 / 255.0),
-            text: (20.0 / 255.0, 24.0 / 255.0, 36.0 / 255.0),
-            muted: (90.0 / 255.0, 100.0 / 255.0, 120.0 / 255.0),
-            hover_rgb: (20.0 / 255.0, 24.0 / 255.0, 36.0 / 255.0),
-            surface_alpha: 0.96,
-            border_alpha: 0.96,
-            hover_alpha: 0.07,
-            shadow_alpha: 0.16,
-        },
-    }
-}
+// Picker chrome & dimmed backdrop tokens sourced directly from the unified `crate::theme` module.
+use crate::theme::{picker_theme_tokens as picker_chrome_theme, Radius as ThemeRadius};
 
 fn is_wallpaper_cache_path(p: &std::path::Path) -> bool {
     let s = p.to_string_lossy().to_ascii_lowercase();
@@ -2488,10 +2427,10 @@ fn run_picker_loop(
             return PickerExitAction::None;
         };
 
-        // True per-monitor DPI scaling.
+        // True per-monitor DPI scaling driven by unified `crate::theme::Radius`.
         let dpi = window_dpi_scale(hwnd);
-        let radius_card = 16.0 * dpi;
-        let radius_ctrl = 10.0 * dpi;
+        let radius_card = ThemeRadius::PICKER_CARD * dpi;
+        let radius_ctrl = ThemeRadius::PICKER_CONTROL * dpi;
 
         let shared = Arc::new(SharedEvents {
             queue: Mutex::new(Vec::new()),
@@ -6073,7 +6012,7 @@ fn run_picker_loop(
                                 border_px: sp.border_px * side_alpha,
                                 depth_dim: sp.depth_dim,
                                 shadow_strength: (if is_clean_edges { 0.09 } else { 0.22 }) * side_alpha,
-                                border_color: [RGB_BORDER.0, RGB_BORDER.1, RGB_BORDER.2, 0.45],
+                                border_color: [chrome_theme.border.0, chrome_theme.border.1, chrome_theme.border.2, 0.45],
                                 pass_mode: 0.0,
                                 backdrop_dim: 0.0,
                                 uv_offset: [parallax_x, 0.0],
@@ -6329,9 +6268,9 @@ fn run_picker_loop(
                     let border_col = if p.border_px <= 0.05 {
                         [0.0; 4]
                     } else {
-                        let br = RGB_BORDER.0 + (cur_accent[0] - RGB_BORDER.0) * hw_blend;
-                        let bg = RGB_BORDER.1 + (cur_accent[1] - RGB_BORDER.1) * hw_blend;
-                        let bb = RGB_BORDER.2 + (cur_accent[2] - RGB_BORDER.2) * hw_blend;
+                        let br = chrome_theme.border.0 + (cur_accent[0] - chrome_theme.border.0) * hw_blend;
+                        let bg = chrome_theme.border.1 + (cur_accent[1] - chrome_theme.border.1) * hw_blend;
+                        let bb = chrome_theme.border.2 + (cur_accent[2] - chrome_theme.border.2) * hw_blend;
                         let ba = 0.45 + (0.78 - 0.45) * hw_blend;
                         [br, bg, bb, ba]
                     };
@@ -6485,7 +6424,30 @@ fn run_picker_loop(
 
             d2d_rt.BeginDraw();
 
-            // 0. Clear favorite star marker badge on every visible favorited card (subtle top-right pill).
+            // 0a. Clear, calm accent focus indicator capsule centered below the focused hero card.
+            if let Some(hero) = drawn_slots.iter().find(|s| s.rel_step == 0 && s.pose.opacity > 0.35) {
+                let p = hero.pose;
+                let fs = p.scale * (0.95 + 0.05 * open_ease);
+                let pill_w = (36.0 * ui_s).min(p.w * fs * 0.28).max(20.0 * ui_s);
+                let pill_h = 3.5 * ui_s;
+                let py = p.y + p.h * fs * 0.5 + 10.0 * ui_s;
+                if py + pill_h < bottom_meta_rect.top - 4.0 * ui_s {
+                    let fr = D2D_RECT_F {
+                        left: p.x - pill_w * 0.5,
+                        top: py,
+                        right: p.x + pill_w * 0.5,
+                        bottom: py + pill_h,
+                    };
+                    let frr = D2D1_ROUNDED_RECT {
+                        rect: fr,
+                        radiusX: pill_h * 0.5,
+                        radiusY: pill_h * 0.5,
+                    };
+                    d2d_rt.FillRoundedRectangle(&frr, &brush_accent);
+                }
+            }
+
+            // 0b. Clear favorite star marker badge on every visible favorited card (subtle top-right pill).
             let star_u16: Vec<u16> = "★".encode_utf16().collect();
             for ds in &drawn_slots {
                 let it = &all_items[ds.item_idx];
