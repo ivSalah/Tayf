@@ -2035,6 +2035,439 @@ pub fn format_theme_palette_hex(accent: [f32; 4]) -> (String, [String; 5]) {
     (main_hex, palette)
 }
 
+// ---- Wallpaper Palette Extraction & Export (JSON + Windows Terminal Color Scheme) ----
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WallpaperPalette {
+    pub source_wallpaper: String,
+    pub scheme_name: String,
+    pub is_dark: bool,
+    pub background: String,
+    pub foreground: String,
+    pub cursor_color: String,
+    pub selection_background: String,
+    pub accent: String,
+    pub swatches: [String; 5],
+    pub ansi: [String; 16],
+}
+
+fn rgb_to_hex(rgb: [u8; 3]) -> String {
+    format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
+}
+
+fn mix_rgb_u8(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        ((a[0] as f32) * (1.0 - t) + (b[0] as f32) * t).round().clamp(0.0, 255.0) as u8,
+        ((a[1] as f32) * (1.0 - t) + (b[1] as f32) * t).round().clamp(0.0, 255.0) as u8,
+        ((a[2] as f32) * (1.0 - t) + (b[2] as f32) * t).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+fn rgb_dist_sq(a: [u8; 3], b: [u8; 3]) -> i32 {
+    let dr = a[0] as i32 - b[0] as i32;
+    let dg = a[1] as i32 - b[1] as i32;
+    let db = a[2] as i32 - b[2] as i32;
+    dr * dr + dg * dg + db * db
+}
+
+/// Extracts a cohesive 5-swatch palette and harmonized 16-color ANSI terminal scheme from a wallpaper.
+pub fn extract_wallpaper_palette(img: &RgbaImage, source_path: &Path) -> WallpaperPalette {
+    let accent_f = extract_vibrant_accent(img);
+    let accent_rgb = [
+        (accent_f[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (accent_f[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (accent_f[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+    ];
+
+    let (w, h) = (img.width as usize, img.height as usize);
+    let mut sum_r = 0u64;
+    let mut sum_g = 0u64;
+    let mut sum_b = 0u64;
+    let mut count = 0u64;
+
+    // 4-bit-per-channel color histogram (4096 buckets) to pull 5 visually distinct swatches.
+    let mut buckets: std::collections::HashMap<u16, (u64, u64, u64, u32)> =
+        std::collections::HashMap::new();
+
+    if w > 0 && h > 0 && img.pixels.len() >= w * h * 4 {
+        let sx = (w / 24).max(1);
+        let sy = (h / 16).max(1);
+        let mut y = sy / 2;
+        while y < h {
+            let mut x = sx / 2;
+            while x < w {
+                let i = (y * w + x) * 4;
+                let r = img.pixels[i];
+                let g = img.pixels[i + 1];
+                let b = img.pixels[i + 2];
+                sum_r += r as u64;
+                sum_g += g as u64;
+                sum_b += b as u64;
+                count += 1;
+                let key = (((r as u16) >> 4) << 8) | (((g as u16) >> 4) << 4) | ((b as u16) >> 4);
+                let e = buckets.entry(key).or_insert((0, 0, 0, 0));
+                e.0 += r as u64;
+                e.1 += g as u64;
+                e.2 += b as u64;
+                e.3 += 1;
+                x += sx;
+            }
+            y += sy;
+        }
+    }
+
+    let avg_rgb = match (
+        sum_r.checked_div(count),
+        sum_g.checked_div(count),
+        sum_b.checked_div(count),
+    ) {
+        (Some(r), Some(g), Some(b)) => [r as u8, g as u8, b as u8],
+        _ => accent_rgb,
+    };
+    let avg_lum = (0.299 * avg_rgb[0] as f32 + 0.587 * avg_rgb[1] as f32 + 0.114 * avg_rgb[2] as f32)
+        / 255.0;
+    let is_dark = avg_lum < 0.72;
+
+    // Score candidate clusters by frequency weighted by subtle saturation preference
+    let mut ranked: Vec<(f32, [u8; 3])> = buckets
+        .into_values()
+        .map(|(sr, sg, sb, n)| {
+            let rgb = [(sr / n as u64) as u8, (sg / n as u64) as u8, (sb / n as u64) as u8];
+            let max_c = rgb[0].max(rgb[1]).max(rgb[2]) as f32;
+            let min_c = rgb[0].min(rgb[1]).min(rgb[2]) as f32;
+            let sat = if max_c > 1.0 { (max_c - min_c) / max_c } else { 0.0 };
+            let score = (n as f32).sqrt() * (0.45 + sat * 1.65);
+            (score, rgb)
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    let mut picked: Vec<[u8; 3]> = vec![accent_rgb];
+    for min_dist in [68i32, 42, 24] {
+        let thresh = min_dist * min_dist;
+        for &(_, rgb) in &ranked {
+            if picked.len() >= 5 {
+                break;
+            }
+            if picked.iter().all(|&p| rgb_dist_sq(p, rgb) >= thresh) {
+                picked.push(rgb);
+            }
+        }
+    }
+    let (_, fallback_shades) = format_theme_palette_hex(accent_f);
+    let mut swatches = fallback_shades;
+    for (i, rgb) in picked.into_iter().take(5).enumerate() {
+        swatches[i] = rgb_to_hex(rgb);
+    }
+
+    // Harmonized dark terminal background tinted gently with the wallpaper's average/accent mood.
+    let (bg_rgb, fg_rgb, sel_rgb) = if is_dark {
+        let bg = mix_rgb_u8([13, 16, 23], avg_rgb, 0.14);
+        let fg = mix_rgb_u8([232, 236, 244], accent_rgb, 0.06);
+        let sel = mix_rgb_u8([36, 44, 62], accent_rgb, 0.34);
+        (bg, fg, sel)
+    } else {
+        let bg = mix_rgb_u8([246, 248, 252], avg_rgb, 0.08);
+        let fg = mix_rgb_u8([26, 31, 44], avg_rgb, 0.10);
+        let sel = mix_rgb_u8([210, 222, 244], accent_rgb, 0.28);
+        (bg, fg, sel)
+    };
+
+    // Base 16-color ANSI scheme gently harmonized toward wallpaper accent (keeps semantic readability)
+    let base_ansi: [[u8; 3]; 16] = if is_dark {
+        [
+            mix_rgb_u8([24, 28, 38], bg_rgb, 0.45),     // black
+            mix_rgb_u8([247, 118, 142], accent_rgb, 0.12), // red
+            mix_rgb_u8([115, 218, 162], accent_rgb, 0.12), // green
+            mix_rgb_u8([224, 175, 104], accent_rgb, 0.12), // yellow
+            mix_rgb_u8([122, 162, 247], accent_rgb, 0.38), // blue
+            mix_rgb_u8([187, 154, 247], accent_rgb, 0.22), // purple
+            mix_rgb_u8([125, 207, 255], accent_rgb, 0.22), // cyan
+            mix_rgb_u8([192, 202, 220], accent_rgb, 0.06), // white
+            mix_rgb_u8([86, 95, 120], accent_rgb, 0.14),   // brightBlack
+            mix_rgb_u8([255, 143, 166], accent_rgb, 0.12), // brightRed
+            mix_rgb_u8([142, 232, 184], accent_rgb, 0.12), // brightGreen
+            mix_rgb_u8([242, 200, 132], accent_rgb, 0.12), // brightYellow
+            mix_rgb_u8([150, 186, 255], accent_rgb, 0.38), // brightBlue
+            mix_rgb_u8([206, 176, 255], accent_rgb, 0.22), // brightPurple
+            mix_rgb_u8([158, 224, 255], accent_rgb, 0.22), // brightCyan
+            [244, 247, 252],                                // brightWhite
+        ]
+    } else {
+        [
+            [30, 36, 48],
+            mix_rgb_u8([198, 48, 76], accent_rgb, 0.10),
+            mix_rgb_u8([28, 138, 84], accent_rgb, 0.10),
+            mix_rgb_u8([168, 114, 20], accent_rgb, 0.10),
+            mix_rgb_u8([42, 94, 212], accent_rgb, 0.32),
+            mix_rgb_u8([124, 68, 204], accent_rgb, 0.18),
+            mix_rgb_u8([18, 128, 168], accent_rgb, 0.18),
+            [110, 118, 136],
+            [94, 102, 120],
+            mix_rgb_u8([218, 66, 94], accent_rgb, 0.10),
+            mix_rgb_u8([36, 160, 98], accent_rgb, 0.10),
+            mix_rgb_u8([188, 130, 28], accent_rgb, 0.10),
+            mix_rgb_u8([64, 116, 232], accent_rgb, 0.32),
+            mix_rgb_u8([148, 92, 226], accent_rgb, 0.18),
+            mix_rgb_u8([28, 152, 192], accent_rgb, 0.18),
+            [22, 26, 36],
+        ]
+    };
+
+    let ansi = std::array::from_fn(|i| rgb_to_hex(base_ansi[i]));
+
+    WallpaperPalette {
+        source_wallpaper: source_path.to_string_lossy().into_owned(),
+        scheme_name: "Tayf Wallpaper".into(),
+        is_dark,
+        background: rgb_to_hex(bg_rgb),
+        foreground: rgb_to_hex(fg_rgb),
+        cursor_color: rgb_to_hex(accent_rgb),
+        selection_background: rgb_to_hex(sel_rgb),
+        accent: rgb_to_hex(accent_rgb),
+        swatches,
+        ansi,
+    }
+}
+
+/// Decodes `path` at 256 px and extracts a `WallpaperPalette`.
+pub fn extract_palette_from_file(path: &Path) -> Result<WallpaperPalette, String> {
+    if !path.is_file() {
+        return Err("Wallpaper file not found.".into());
+    }
+    let img = decode_image_file_wic(path, 256)
+        .ok_or_else(|| "Could not decode wallpaper image.".to_string())?;
+    Ok(extract_wallpaper_palette(&img, path))
+}
+
+/// Builds a standard Windows Terminal color scheme JSON object from `pal`.
+pub fn palette_to_windows_terminal_scheme(pal: &WallpaperPalette) -> serde_json::Value {
+    serde_json::json!({
+        "name": pal.scheme_name,
+        "background": pal.background,
+        "foreground": pal.foreground,
+        "cursorColor": pal.cursor_color,
+        "selectionBackground": pal.selection_background,
+        "black": pal.ansi[0],
+        "red": pal.ansi[1],
+        "green": pal.ansi[2],
+        "yellow": pal.ansi[3],
+        "blue": pal.ansi[4],
+        "purple": pal.ansi[5],
+        "cyan": pal.ansi[6],
+        "white": pal.ansi[7],
+        "brightBlack": pal.ansi[8],
+        "brightRed": pal.ansi[9],
+        "brightGreen": pal.ansi[10],
+        "brightYellow": pal.ansi[11],
+        "brightBlue": pal.ansi[12],
+        "brightPurple": pal.ansi[13],
+        "brightCyan": pal.ansi[14],
+        "brightWhite": pal.ansi[15],
+    })
+}
+
+/// Atomically exports `pal` (including its ready-to-paste `windows_terminal_scheme`) to a JSON file.
+pub fn export_palette_json_to_path(pal: &WallpaperPalette, dest: &Path) -> Result<(), String> {
+    let payload = serde_json::json!({
+        "format": "tayf-palette-v1",
+        "source_wallpaper": pal.source_wallpaper,
+        "is_dark": pal.is_dark,
+        "accent": pal.accent,
+        "swatches": pal.swatches,
+        "background": pal.background,
+        "foreground": pal.foreground,
+        "cursor_color": pal.cursor_color,
+        "selection_background": pal.selection_background,
+        "ansi": pal.ansi,
+        "windows_terminal_scheme": palette_to_windows_terminal_scheme(pal),
+    });
+    let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    let tmp = dest.with_extension(format!("json.{}", unique_tmp_suffix()));
+    fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
+/// Locates the user's Windows Terminal `settings.json` (Store, Preview, or unpackaged).
+pub fn detect_windows_terminal_settings_path() -> Option<PathBuf> {
+    let local = std::env::var("LOCALAPPDATA").ok()?;
+    let base = PathBuf::from(local);
+    let candidates = [
+        base.join("Packages")
+            .join("Microsoft.WindowsTerminal_8wekyb3d8bbwe")
+            .join("LocalState")
+            .join("settings.json"),
+        base.join("Packages")
+            .join("Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe")
+            .join("LocalState")
+            .join("settings.json"),
+        base.join("Microsoft")
+            .join("Windows Terminal")
+            .join("settings.json"),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Strips UTF-8 BOM, `//` and `/* */` comments, and trailing commas from JSONC while preserving strings.
+fn strip_jsonc_for_serde(raw: &str) -> String {
+    let s = raw.trim_start_matches('\u{FEFF}');
+    let bytes = s.as_bytes();
+    let mut no_comments = String::with_capacity(s.len());
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            let ch = s[i..].chars().next().unwrap();
+            no_comments.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            no_comments.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        no_comments.push(ch);
+        i += ch.len_utf8();
+    }
+
+    // Strip trailing commas before `}` or `]` outside strings.
+    let nb = no_comments.as_bytes();
+    let mut out = String::with_capacity(no_comments.len());
+    let mut j = 0usize;
+    let mut in_s = false;
+    let mut esc = false;
+    while j < nb.len() {
+        let ch = no_comments[j..].chars().next().unwrap();
+        if in_s {
+            out.push(ch);
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_s = false;
+            }
+            j += ch.len_utf8();
+            continue;
+        }
+        if ch == '"' {
+            in_s = true;
+            out.push('"');
+            j += 1;
+            continue;
+        }
+        if ch == ',' {
+            let mut k = j + 1;
+            while k < nb.len() && nb[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < nb.len() && (nb[k] == b'}' || nb[k] == b']') {
+                j += 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        j += ch.len_utf8();
+    }
+    out
+}
+
+/// Safely backs up `wt_settings_path` first, then upserts `pal`'s color scheme into `"schemes"`.
+/// Never modifies or deletes other user schemes or profiles. Returns the backup file path.
+pub fn install_windows_terminal_scheme(
+    wt_settings_path: &Path,
+    pal: &WallpaperPalette,
+) -> Result<PathBuf, String> {
+    if !wt_settings_path.is_file() {
+        return Err("Windows Terminal settings.json not found.".into());
+    }
+    let orig_bytes = fs::read(wt_settings_path).map_err(|e| format!("Read failed: {e}"))?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let file_name = wt_settings_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("settings.json");
+    let backup_path = wt_settings_path.with_file_name(format!("{file_name}.tayf.{ts}.bak"));
+    fs::write(&backup_path, &orig_bytes).map_err(|e| format!("Backup failed: {e}"))?;
+
+    let raw_str = String::from_utf8(orig_bytes)
+        .map_err(|_| "Windows Terminal settings.json is not valid UTF-8.".to_string())?;
+    let cleaned = strip_jsonc_for_serde(&raw_str);
+    let mut root: serde_json::Value =
+        serde_json::from_str(&cleaned).map_err(|e| format!("Invalid JSON in settings.json: {e}"))?;
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| "Windows Terminal settings.json root is not a JSON object.".to_string())?;
+
+    let scheme_val = palette_to_windows_terminal_scheme(pal);
+    let schemes = obj
+        .entry("schemes")
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+    let arr = schemes
+        .as_array_mut()
+        .ok_or_else(|| "Windows Terminal \"schemes\" field is not an array.".to_string())?;
+
+    if let Some(existing) = arr.iter_mut().find(|entry| {
+        entry
+            .get("name")
+            .and_then(|n| n.as_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(&pal.scheme_name))
+    }) {
+        *existing = scheme_val;
+    } else {
+        arr.push(scheme_val);
+    }
+
+    let formatted = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
+    let tmp = wt_settings_path.with_file_name(format!("{file_name}.{}", unique_tmp_suffix()));
+    fs::write(&tmp, formatted).map_err(|e| format!("Write temp failed: {e}"))?;
+    if let Err(e) = fs::rename(&tmp, wt_settings_path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Atomic replace failed (backup preserved): {e}"));
+    }
+    Ok(backup_path)
+}
+
 /// Atomically publishes the latest applied wallpaper + 5-color palette to `%LOCALAPPDATA%\WallFlow\theme_state.json`
 /// and signals `Local\WallFlow.WallpaperChanged` so external widgets/terminals can re-theme in real time.
 pub fn emit_live_theme_ipc(wallpaper_path: &Path, accent: [f32; 4]) {
@@ -2333,6 +2766,115 @@ mod tests {
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].size_bytes, 4096);
         assert_eq!(groups[0].files.len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wallpaper_palette_extracts_distinct_swatches_and_ansi() {
+        let (w, h) = (64u32, 32u32);
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let (r, g, b) = match (x / 16) % 4 {
+                    0 => (24, 42, 96),
+                    1 => (48, 178, 210),
+                    2 => (220, 92, 138),
+                    _ => (240, 198, 92),
+                };
+                pixels[i] = r;
+                pixels[i + 1] = g;
+                pixels[i + 2] = b;
+                pixels[i + 3] = 255;
+            }
+        }
+        let img = RgbaImage {
+            width: w,
+            height: h,
+            orig_width: 1920,
+            orig_height: 1080,
+            pixels,
+        };
+        let pal = extract_wallpaper_palette(&img, Path::new("C:\\Wallpapers\\aurora.png"));
+        assert_eq!(pal.scheme_name, "Tayf Wallpaper");
+        assert!(pal.accent.starts_with('#') && pal.accent.len() == 7);
+        assert!(pal.background.starts_with('#') && pal.background.len() == 7);
+        assert!(pal.foreground.starts_with('#') && pal.foreground.len() == 7);
+        assert_eq!(pal.swatches.len(), 5);
+        assert_eq!(pal.ansi.len(), 16);
+        let unique_swatches: std::collections::HashSet<&String> = pal.swatches.iter().collect();
+        assert!(
+            unique_swatches.len() >= 3,
+            "expected >=3 distinct swatches, got {:?}",
+            pal.swatches
+        );
+
+        let dir = std::env::temp_dir().join(format!("tayf_pal_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let json_out = dir.join("palette.json");
+        export_palette_json_to_path(&pal, &json_out).expect("export json");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&json_out).unwrap()).unwrap();
+        assert_eq!(parsed["format"], "tayf-palette-v1");
+        assert_eq!(parsed["windows_terminal_scheme"]["name"], "Tayf Wallpaper");
+        assert_eq!(parsed["windows_terminal_scheme"]["background"], pal.background);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_windows_terminal_scheme_backs_up_and_preserves_jsonc_settings() {
+        let dir = std::env::temp_dir().join(format!("tayf_wt_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let wt_path = dir.join("settings.json");
+
+        // Realistic JSONC Windows Terminal settings file with comments & trailing commas
+        let original = r##"{
+  // User comment kept in backup
+  "$schema": "https://aka.ms/terminal-profiles-schema",
+  "defaultProfile": "{1234}",
+  "schemes": [
+    {
+      "name": "Campbell",
+      "background": "#0C0C0C",
+      "foreground": "#CCCCCC",
+    },
+  ],
+}
+"##;
+        fs::write(&wt_path, original).unwrap();
+
+        let img = RgbaImage {
+            width: 8,
+            height: 8,
+            orig_width: 8,
+            orig_height: 8,
+            pixels: [30u8, 120, 230, 255].repeat(64),
+        };
+        let pal = extract_wallpaper_palette(&img, Path::new("C:\\Wallpapers\\ocean.jpg"));
+        let backup = install_windows_terminal_scheme(&wt_path, &pal).expect("install WT scheme");
+
+        // 1. Backup must exist and match original byte-for-byte
+        assert!(backup.is_file(), "backup file must exist");
+        assert_eq!(fs::read_to_string(&backup).unwrap(), original);
+
+        // 2. Existing settings & Campbell scheme preserved; Tayf Wallpaper added
+        let after: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&wt_path).unwrap()).unwrap();
+        assert_eq!(after["defaultProfile"], "{1234}");
+        let schemes = after["schemes"].as_array().unwrap();
+        assert_eq!(schemes.len(), 2);
+        assert_eq!(schemes[0]["name"], "Campbell");
+        assert_eq!(schemes[1]["name"], "Tayf Wallpaper");
+        assert_eq!(schemes[1]["background"], pal.background);
+
+        // 3. Re-installing updates in place (no duplicate Tayf Wallpaper scheme)
+        let _backup2 = install_windows_terminal_scheme(&wt_path, &pal).expect("re-install WT");
+        let after2: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&wt_path).unwrap()).unwrap();
+        assert_eq!(after2["schemes"].as_array().unwrap().len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

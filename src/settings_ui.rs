@@ -197,6 +197,9 @@ struct SettingsApp {
     dup_groups: Vec<DuplicateGroup>,
     dup_status: String,
     dup_confirm_path: Option<std::path::PathBuf>,
+    palette_cache: Option<(String, crate::win_util::WallpaperPalette)>,
+    palette_status: String,
+    palette_ok: Option<bool>,
 }
 
 pub fn run_settings_window() {
@@ -283,6 +286,9 @@ pub fn run_settings_window() {
                 dup_groups: Vec::new(),
                 dup_status: String::new(),
                 dup_confirm_path: None,
+                palette_cache: None,
+                palette_status: String::new(),
+                palette_ok: None,
             }))
         }),
     );
@@ -657,19 +663,22 @@ impl eframe::App for SettingsApp {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             ui.spacing_mut().interact_size.y = Spacing::BADGE_H;
                             ui.spacing_mut().button_padding = egui::vec2(7.0, 2.0);
-                            egui::Frame::none()
+                            ui.add(
+                                egui::Button::new(
+                                    egui::RichText::new(format!("v{APP_VERSION}"))
+                                        .size(TypeScale::MICRO)
+                                        .strong()
+                                        .color(pal.accent),
+                                )
                                 .fill(pal.accent_soft)
-                                .stroke(egui::Stroke::new(1.0_f32, pal.accent.linear_multiply(0.45)))
+                                .stroke(egui::Stroke::new(
+                                    1.0_f32,
+                                    pal.accent.linear_multiply(0.45),
+                                ))
                                 .rounding(egui::Rounding::same(Radius::BADGE))
-                                .inner_margin(egui::Margin::symmetric(7.0, 3.0))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        egui::RichText::new(format!("v{APP_VERSION}"))
-                                            .size(TypeScale::MICRO)
-                                            .strong()
-                                            .color(pal.accent),
-                                    );
-                                });
+                                .min_size(egui::vec2(48.0, Spacing::BADGE_H))
+                                .sense(egui::Sense::hover()),
+                            );
                             let toggle_lbl = if lang.is_arabic() {
                                 "EN".to_string()
                             } else {
@@ -2145,6 +2154,252 @@ impl SettingsApp {
 
         if settings_card_matches(
             query,
+            "palette colors json windows terminal scheme export swatches لوحة ألوان تيرمنال تصدير",
+        ) {
+            Self::show_card(ui, pal, |ui| {
+                Self::card_header(
+                    ui,
+                    pal,
+                    lang,
+                    &ui_tr(lang, "Wallpaper palette export", "تصدير لوحة ألوان الخلفية"),
+                    &ui_tr_wrap(
+                        lang,
+                        "Extract a cohesive color scheme from your active wallpaper as JSON or a Windows Terminal scheme (backs up existing settings first).",
+                        "استخرج لوحة ألوان متناغمة من خلفيتك الحالية كملف JSON أو كثيم لـ Windows Terminal (مع نسخة احتياطية تلقائية قبل التعديل).",
+                        66,
+                    ),
+                );
+                let mut pal_on = self.cfg.feature_palette_export;
+                if self.toggle_row(
+                    ui,
+                    pal,
+                    &ui_tr(lang, "Enable palette extraction & export", "تفعيل استخراج وتصدير الألوان"),
+                    &ui_tr(
+                        lang,
+                        "Off by default. Extracts colors only on demand — zero background cost.",
+                        "مغلق افتراضيا. يستخرج الألوان عند الطلب فقط بدون أي استهلاك بالخلفية.",
+                    ),
+                    &mut pal_on,
+                    dt,
+                    needs_repaint,
+                ) {
+                    self.cfg.feature_palette_export = pal_on;
+                    dirty = true;
+                }
+
+                if self.cfg.feature_palette_export {
+                    let wp_path = if !self.cfg.last_wallpaper.is_empty()
+                        && Path::new(&self.cfg.last_wallpaper).is_file()
+                    {
+                        self.cfg.last_wallpaper.clone()
+                    } else {
+                        enum_monitors()
+                            .into_iter()
+                            .find(|m| m.is_primary)
+                            .and_then(|m| crate::win_util::get_wallpaper_for_monitor(m.bounds))
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    };
+
+                    if !wp_path.is_empty()
+                        && self
+                            .palette_cache
+                            .as_ref()
+                            .is_none_or(|(cached_p, _)| !cached_p.eq_ignore_ascii_case(&wp_path))
+                    {
+                        if let Ok(extracted) =
+                            crate::win_util::extract_palette_from_file(Path::new(&wp_path))
+                        {
+                            self.palette_cache = Some((wp_path.clone(), extracted));
+                        }
+                    }
+
+                    if let Some((_, ref extracted)) = self.palette_cache {
+                        ui.add_space(4.0);
+                        // Visual swatch strip: Background + 5 wallpaper swatches + Foreground
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = Spacing::SM;
+                            let mut preview_hexes: Vec<(&str, &str)> = Vec::with_capacity(7);
+                            preview_hexes.push(("BG", &extracted.background));
+                            for (idx, sw) in extracted.swatches.iter().enumerate() {
+                                let tag = match idx {
+                                    0 => "AC",
+                                    1 => "S2",
+                                    2 => "S3",
+                                    3 => "S4",
+                                    _ => "S5",
+                                };
+                                preview_hexes.push((tag, sw));
+                            }
+                            preview_hexes.push(("FG", &extracted.foreground));
+
+                            for (_tag, hex) in preview_hexes {
+                                let c32 = parse_hex_color(hex).unwrap_or(pal.accent);
+                                let (r, resp) = ui.allocate_exact_size(
+                                    egui::vec2(78.0, 32.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect(
+                                    r,
+                                    egui::Rounding::same(Radius::BADGE),
+                                    pal.well,
+                                    egui::Stroke::new(1.0_f32, pal.border),
+                                );
+                                let sw_r = egui::Rect::from_min_size(
+                                    egui::pos2(r.left() + 6.0, r.center().y - 7.0),
+                                    egui::vec2(14.0, 14.0),
+                                );
+                                ui.painter().rect(
+                                    sw_r,
+                                    egui::Rounding::same(4.0),
+                                    c32,
+                                    egui::Stroke::new(1.0_f32, pal.border),
+                                );
+                                ui.painter().text(
+                                    egui::pos2(sw_r.right() + 6.0, r.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    hex,
+                                    egui::FontId::monospace(10.5),
+                                    pal.muted,
+                                );
+                                resp.on_hover_text(hex);
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        let extracted_clone = extracted.clone();
+                        ui.horizontal_wrapped(|ui| {
+                            if Self::action_button(
+                                ui,
+                                pal,
+                                &ui_tr(lang, "Export JSON", "تصدير JSON"),
+                                136.0,
+                            )
+                            .clicked()
+                            {
+                                if let Some(dest) = rfd::FileDialog::new()
+                                    .set_file_name("tayf-palette.json")
+                                    .add_filter("Palette JSON", &["json"])
+                                    .save_file()
+                                {
+                                    match crate::win_util::export_palette_json_to_path(
+                                        &extracted_clone,
+                                        &dest,
+                                    ) {
+                                        Ok(()) => {
+                                            self.palette_ok = Some(true);
+                                            self.palette_status = ui_tr(
+                                                lang,
+                                                "Palette JSON exported successfully.",
+                                                "تم تصدير ملف الألوان JSON بنجاح.",
+                                            );
+                                        }
+                                        Err(e) => {
+                                            self.palette_ok = Some(false);
+                                            self.palette_status = e;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if Self::action_button(
+                                ui,
+                                pal,
+                                &ui_tr(
+                                    lang,
+                                    "Export to Windows Terminal",
+                                    "تصدير إلى Windows Terminal",
+                                ),
+                                212.0,
+                            )
+                            .clicked()
+                            {
+                                let wt_target =
+                                    crate::win_util::detect_windows_terminal_settings_path()
+                                        .or_else(|| {
+                                            rfd::FileDialog::new()
+                                                .set_title("Select Windows Terminal settings.json")
+                                                .add_filter("JSON", &["json"])
+                                                .pick_file()
+                                        });
+                                if let Some(wt_path) = wt_target {
+                                    match crate::win_util::install_windows_terminal_scheme(
+                                        &wt_path,
+                                        &extracted_clone,
+                                    ) {
+                                        Ok(bak) => {
+                                            let bak_name = bak
+                                                .file_name()
+                                                .and_then(|s| s.to_str())
+                                                .unwrap_or("backup");
+                                            self.palette_ok = Some(true);
+                                            self.palette_status = ui_tr(
+                                                lang,
+                                                &format!(
+                                                    "Added \"Tayf Wallpaper\" scheme to Windows Terminal (backup saved: {bak_name})."
+                                                ),
+                                                &format!(
+                                                    "تمت إضافة ثيم \"Tayf Wallpaper\" إلى Windows Terminal (النسخة الاحتياطية: {bak_name})."
+                                                ),
+                                            );
+                                        }
+                                        Err(e) => {
+                                            self.palette_ok = Some(false);
+                                            self.palette_status = e;
+                                        }
+                                    }
+                                } else {
+                                    self.palette_ok = Some(false);
+                                    self.palette_status = ui_tr(
+                                        lang,
+                                        "Windows Terminal settings.json not found.",
+                                        "لم يتم العثور على ملف settings.json الخاص بـ Windows Terminal.",
+                                    );
+                                }
+                            }
+
+                            if Self::action_button(
+                                ui,
+                                pal,
+                                &ui_tr(lang, "Refresh", "تحديث"),
+                                92.0,
+                            )
+                            .clicked()
+                            {
+                                self.palette_cache = None;
+                                self.palette_status.clear();
+                            }
+                        });
+                    } else {
+                        ui.label(
+                            egui::RichText::new(ui_tr(
+                                lang,
+                                "Apply a local wallpaper first to preview and export its color palette.",
+                                "طبّق خلفية محلية أولاً لمعاينة وتصدير لوحة ألوانها.",
+                            ))
+                            .size(TypeScale::CAPTION)
+                            .color(pal.muted),
+                        );
+                    }
+
+                    if !self.palette_status.is_empty() {
+                        let col = match self.palette_ok {
+                            Some(true) => pal.ok,
+                            Some(false) => pal.err,
+                            None => pal.muted,
+                        };
+                        ui.label(
+                            egui::RichText::new(&self.palette_status)
+                                .size(TypeScale::CAPTION)
+                                .color(col),
+                        );
+                    }
+                }
+            });
+        }
+
+        if settings_card_matches(
+            query,
             "picker layout style coverflow cards orbit accordion film roll radial fan تخطيط عجلة ستايل",
         ) {
             Self::show_card(ui, pal, |ui| {
@@ -2194,11 +2449,11 @@ impl SettingsApp {
                     ui,
                     pal,
                     lang,
-                    &ui_tr(lang, "Backdrop & cards", "الخلفية والبطاقات"),
+                    &ui_tr(lang, "Cards & accents", "البطاقات والألوان"),
                     &ui_tr_wrap(
                         lang,
-                        "Press B in Tayf to cycle Transparent, Blurred, or Wallpaper.",
-                        "اضغط B داخل طيف للتبديل بين شفاف ومضبب وخلفية كاملة.",
+                        "Card edge framing, dynamic accent color, and subtle interactive cues.",
+                        "حواف البطاقات، اللون الديناميكي، واللمسات التفاعلية الخفيفة.",
                         66,
                     ),
                 );
