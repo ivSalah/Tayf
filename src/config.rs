@@ -872,6 +872,8 @@ pub struct AppConfig {
     pub feature_palette_export: bool,
     /// Opt-in: Enter opens a full-screen preview before applying; press Enter again to apply or Esc to restore.
     pub feature_full_preview: bool,
+    /// Opt-in: Ctrl+K / Ctrl+P opens a searchable command palette inside the picker.
+    pub feature_command_palette: bool,
     /// Opt-in: match the Windows accent color to each applied wallpaper (restorable).
     pub feature_accent_sync: bool,
     /// Exact original Windows accent registry values, captured once before the first sync.
@@ -963,6 +965,7 @@ impl Default for AppConfig {
             feature_drag_drop: false,
             feature_palette_export: false,
             feature_full_preview: false,
+            feature_command_palette: false,
             feature_accent_sync: false,
             saved_windows_accent: None,
             favorites: Vec::new(),

@@ -4577,7 +4577,7 @@ impl SettingsApp {
 
         if settings_card_matches(
             query,
-            "picker features peek space undo z monitor throw 1 2 color mood dots surprise me r accent sync windows restore ميزات معاينة تراجع ألوان",
+            "picker features peek space full preview command palette ctrl k undo z monitor throw 1 2 color mood dots surprise me r accent sync windows restore ميزات معاينة أوامر تراجع ألوان",
         ) {
             Self::show_card(ui, pal, |ui| {
                 Self::card_header(
@@ -4624,6 +4624,23 @@ impl SettingsApp {
                     needs_repaint,
                 ) {
                     self.cfg.feature_full_preview = f_full_preview;
+                    dirty = true;
+                }
+                let mut f_cmd_pal = self.cfg.feature_command_palette;
+                if self.toggle_row(
+                    ui,
+                    pal,
+                    &ui_tr(lang, "Command palette (Ctrl+K)", "لوحة الأوامر (Ctrl+K)"),
+                    &ui_tr(
+                        lang,
+                        "Press Ctrl+K or Ctrl+P inside Tayf to search and run any action instantly.",
+                        "اضغط Ctrl+K أو Ctrl+P داخل طيف للبحث عن أي أمر وتنفيذه فوراً.",
+                    ),
+                    &mut f_cmd_pal,
+                    dt,
+                    needs_repaint,
+                ) {
+                    self.cfg.feature_command_palette = f_cmd_pal;
                     dirty = true;
                 }
                 let mut f_undo = self.cfg.feature_undo;

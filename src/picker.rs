@@ -1002,6 +1002,162 @@ impl FullPreviewState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaletteCommandId {
+    NextLayout,
+    NextTransition,
+    SourceLocal,
+    SourceWallhaven,
+    SourceWallpaperEngine,
+    ToggleFavoritesFilter,
+    ToggleFavoriteCurrent,
+    SurpriseRandom,
+    UndoWallpaper,
+    OpenSettings,
+    ToggleSavedFolders,
+    ToggleHints,
+    ToggleLanguage,
+    FullPreviewCurrent,
+    ExportPaletteJson,
+}
+
+struct PaletteCommand {
+    id: PaletteCommandId,
+    title_en: &'static str,
+    title_ar: &'static str,
+    shortcut: &'static str,
+    keywords: &'static str,
+}
+
+const PALETTE_COMMANDS: &[PaletteCommand] = &[
+    PaletteCommand {
+        id: PaletteCommandId::NextLayout,
+        title_en: "Switch picker layout",
+        title_ar: "تبديل تخطيط العجلة",
+        shortcut: "S",
+        keywords: "layout style coverflow cards orbit accordion film radial تخطيط ستايل",
+    },
+    PaletteCommand {
+        id: PaletteCommandId::NextTransition,
+        title_en: "Switch transition effect",
+        title_ar: "تبديل تأثير الانتقال",
+        shortcut: "T",
+        keywords: "transition effect expand ripple circle wave zoom burn انتقال تأثير",
+    },
+    PaletteCommand {
+        id: PaletteCommandId::SourceLocal,
+        title_en: "Source: Local wallpapers",
+        title_ar: "المصدر: الخلفيات المحلية",
+        shortcut: "W",
+        keywords: "source local folder disk محلي مجلد",
+    },
+    PaletteCommand {
+        id: PaletteCommandId::SourceWallhaven,
+        title_en: "Source: Wallhaven online",
+        title_ar: "المصدر: Wallhaven عبر الإنترنت",
+        shortcut: "W",
+        keywords: "source wallhaven online browse انترنت",
+    },
+    PaletteCommand {
+        id: PaletteCommandId::SourceWallpaperEngine,
+        title_en: "Source: Wallpaper Engine",
+        title_ar: "المصدر: Wallpaper Engine",
+        shortcut: "W",
+        keywords: "source wallpaper engine live steam متحركة",
+    },
+    PaletteCommand {
+        id: PaletteCommandId::FullPreviewCurrent,
+        title_en: "Full-screen preview selected wallpaper",
+        title_ar: "معاينة الخلفية المحددة بملء الشاشة",
+        shortcut: "Space",
+        keywords: "preview full screen peek inspect معاينة كاملة",
+    },
+    PaletteCommand {
+        id: PaletteCommandId::SurpriseRandom,
+        title_en: "Surprise me (random wallpaper)",
+        title_ar: "فاجئني (خلفية عشوائية)",
+        shortcut: "R",
+        keywords: "random surprise spin shuffle عشوائي فاجئني",
+    },
+    PaletteCommand {
+        id: PaletteCommandId::UndoWallpaper,
+        title_en: "Undo to previous wallpaper",
+        title_ar: "تراجع إلى الخلفية السابقة",
+        shortcut: "Z",
+        keywords: "undo previous restore back تراجع سابقة",
+    },
+    PaletteCommand {
+        id: PaletteCommandId::ToggleFavoriteCurrent,
+        title_en: "Favorite / unfavorite selected",
+        title_ar: "إضافة أو إزالة من المفضلة",
+        shortcut: "V",
+        keywords: "favorite star bookmark heart مفضلة نجمة",
+    },
+    PaletteCommand {
+        id: PaletteCommandId::ToggleFavoritesFilter,
+        title_en: "Filter: Favorites only",
+        title_ar: "تصفية: المفضلة فقط",
+        shortcut: "Q",
+        keywords: "filter favorites starred تصفية مفضلة",
+    },
+    PaletteCommand {
+        id: PaletteCommandId::ToggleSavedFolders,
+        title_en: "Switch saved folder",
+        title_ar: "تبديل المجلد المحفوظ",
+        shortcut: "Tab",
+        keywords: "folder directory saved switch مجلدات",
+    },
+    PaletteCommand {
+        id: PaletteCommandId::ExportPaletteJson,
+        title_en: "Export active wallpaper palette JSON",
+        title_ar: "تصدير لوحة ألوان الخلفية كـ JSON",
+        shortcut: "",
+        keywords: "palette export json colors terminal scheme لوحة ألوان تصدير",
+    },
+    PaletteCommand {
+        id: PaletteCommandId::ToggleHints,
+        title_en: "Toggle bottom shortcut hints",
+        title_ar: "إظهار / إخفاء شريط الاختصارات",
+        shortcut: "?",
+        keywords: "hints keycaps help footer اختصارات",
+    },
+    PaletteCommand {
+        id: PaletteCommandId::ToggleLanguage,
+        title_en: "Switch language (English / العربية)",
+        title_ar: "تبديل اللغة (العربية / English)",
+        shortcut: "",
+        keywords: "language arabic english rtl لغة عربي انجليزي",
+    },
+    PaletteCommand {
+        id: PaletteCommandId::OpenSettings,
+        title_en: "Open Tayf Settings",
+        title_ar: "فتح إعدادات طيف",
+        shortcut: "C",
+        keywords: "settings preferences config options إعدادات",
+    },
+];
+
+fn filter_palette_commands(query: &str, _lang: AppLanguage) -> Vec<&'static PaletteCommand> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return PALETTE_COMMANDS.iter().collect();
+    }
+    let tokens: Vec<&str> = q.split_whitespace().collect();
+    PALETTE_COMMANDS
+        .iter()
+        .filter(|cmd| {
+            let hay = format!(
+                "{} {} {} {}",
+                cmd.title_en.to_lowercase(),
+                cmd.title_ar.to_lowercase(),
+                cmd.shortcut.to_lowercase(),
+                cmd.keywords.to_lowercase()
+            );
+            tokens.iter().all(|tok| hay.contains(tok))
+        })
+        .collect()
+}
+
 struct ExpandState {
     phase: ExpandPhase,
     item_idx: Option<usize>,
@@ -1171,7 +1327,7 @@ fn first_run_guide_step(step: u8, lang: AppLanguage) -> Option<(&'static str, &'
 
 enum PickerEvent {
     Wheel(i32),
-    KeyDown(u32, bool, bool), // (vk, shift, is_repeat)
+    KeyDown(u32, bool, bool, bool), // (vk, shift, ctrl, is_repeat)
     KeyUp(u32),
     Char(char),
     MouseMove(f32, f32),
@@ -1685,9 +1841,10 @@ unsafe extern "system" fn picker_wndproc(
             }
             WM_KEYDOWN => {
                 let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                let ctrl = (GetKeyState(0x11) as u16 & 0x8000) != 0; // VK_CONTROL
                 let is_repeat = (lparam.0 & (1 << 30)) != 0;
                 if let Ok(mut q) = evs.queue.lock() {
-                    q.push(PickerEvent::KeyDown(wparam.0 as u32, shift, is_repeat));
+                    q.push(PickerEvent::KeyDown(wparam.0 as u32, shift, ctrl, is_repeat));
                 }
                 return LRESULT(0);
             }
@@ -2903,6 +3060,12 @@ fn run_picker_loop(
         let mut we_exe_detected: Option<PathBuf> = None;
         let mut folders_open = false;
         let mut folder_row_hits: Vec<(D2D_RECT_F, String)> = Vec::new();
+        // Opt-in Command Palette (`Ctrl+K` / `Ctrl+P`, OFF by default).
+        let mut cmd_palette_open = false;
+        let mut cmd_palette_query = String::new();
+        let mut cmd_palette_sel: usize = 0;
+        let mut cmd_palette_panel_rect = D2D_RECT_F::default();
+        let mut cmd_palette_hits: Vec<(D2D_RECT_F, PaletteCommandId)> = Vec::new();
         let mut active_gen = start_source_load(cfg, None, wh_page, &source_gen, &src_tx);
         let mut load_state = LoadState::Loading;
 
@@ -3900,6 +4063,7 @@ fn run_picker_loop(
                 mon_override: Option<i32>,
             }
             let mut switch_source_to: Option<SourceMode> = None;
+            let mut pending_palette_cmd: Option<PaletteCommandId> = None;
             let mut trigger_apply_local: Option<(PathBuf, Option<usize>, Option<i32>)> = None;
             let mut trigger_apply_we: Option<WeApplyReq> = None;
 
@@ -3915,7 +4079,7 @@ fn run_picker_loop(
                     let can_reopen = matches!(pending_close, Some(PendingClose::Dismiss))
                         && match ev {
                             PickerEvent::Wheel(_) => true,
-                            PickerEvent::KeyDown(vk, _, _) => vk != 0x1B,
+                            PickerEvent::KeyDown(vk, _, _, _) => vk != 0x1B,
                             _ => false,
                         };
                     if can_reopen {
@@ -3954,7 +4118,7 @@ fn run_picker_loop(
                             abort_expand_preview_to_old();
                             instant_abort_to_carousel = true;
                         }
-                        PickerEvent::KeyDown(vk, _, _) => match vk {
+                        PickerEvent::KeyDown(vk, _, _, _) => match vk {
                             0x1B => {
                                 abort_expand_preview_to_old();
                                 if smooth_rev {
@@ -4105,6 +4269,21 @@ fn run_picker_loop(
                             };
                             scroll_spring.vel = drag_vel_ema.clamp(-24.0, 24.0);
                             scroll_spring.set_target(proj);
+                        } else if cmd_palette_open {
+                            if let Some((_, cmd_id)) = cmd_palette_hits
+                                .iter()
+                                .find(|(r, _)| rect_contains(*r, mx, my))
+                                .copied()
+                            {
+                                cmd_palette_open = false;
+                                cmd_palette_query.clear();
+                                pending_palette_cmd = Some(cmd_id);
+                                bg_dirty = true;
+                            } else if !rect_contains(cmd_palette_panel_rect, mx, my) {
+                                cmd_palette_open = false;
+                                cmd_palette_query.clear();
+                                bg_dirty = true;
+                            }
                         } else if full_preview.is_active() {
                             if rect_contains(full_preview_restore_rect, mx, my) {
                                 full_preview.on_escape();
@@ -4447,7 +4626,17 @@ fn run_picker_loop(
                         }
                     }
                     PickerEvent::Wheel(delta) => {
-                        if !filtered_indices.is_empty() {
+                        if cmd_palette_open {
+                            let matches = filter_palette_commands(&cmd_palette_query, cfg.language);
+                            if !matches.is_empty() {
+                                if delta < 0 {
+                                    cmd_palette_sel = (cmd_palette_sel + 1) % matches.len();
+                                } else {
+                                    cmd_palette_sel = (cmd_palette_sel + matches.len() - 1) % matches.len();
+                                }
+                                bg_dirty = true;
+                            }
+                        } else if !filtered_indices.is_empty() {
                             let notches = -(delta as f32 / 120.0);
                             scroll_spring.set_target((scroll_spring.target + notches).round());
                             if !cfg.reduce_motion {
@@ -4465,7 +4654,59 @@ fn run_picker_loop(
                             }
                         }
                     }
-                    PickerEvent::KeyDown(vk, shift, is_repeat) => match vk {
+                    PickerEvent::KeyDown(vk, shift, ctrl, is_repeat) => {
+                        if cfg.feature_command_palette && ctrl && matches!(vk, 0x4B | 0x50) {
+                            if !is_repeat {
+                                ignore_next_char = true;
+                                cmd_palette_open = !cmd_palette_open;
+                                cmd_palette_query.clear();
+                                cmd_palette_sel = 0;
+                                if cmd_palette_open {
+                                    folders_open = false;
+                                    is_searching = false;
+                                }
+                                bg_dirty = true;
+                            }
+                            continue;
+                        }
+                        if cmd_palette_open {
+                            let matches = filter_palette_commands(&cmd_palette_query, cfg.language);
+                            match vk {
+                                0x1B => {
+                                    cmd_palette_open = false;
+                                    cmd_palette_query.clear();
+                                    bg_dirty = true;
+                                }
+                                0x08 => {
+                                    cmd_palette_query.pop();
+                                    cmd_palette_sel = 0;
+                                    bg_dirty = true;
+                                }
+                                0x28 | 0x09 if !shift => {
+                                    if !matches.is_empty() {
+                                        cmd_palette_sel = (cmd_palette_sel + 1) % matches.len();
+                                        bg_dirty = true;
+                                    }
+                                }
+                                0x26 | 0x09 => {
+                                    if !matches.is_empty() {
+                                        cmd_palette_sel = (cmd_palette_sel + matches.len() - 1) % matches.len();
+                                        bg_dirty = true;
+                                    }
+                                }
+                                0x0D => {
+                                    if let Some(cmd) = matches.get(cmd_palette_sel.min(matches.len().saturating_sub(1))) {
+                                        pending_palette_cmd = Some(cmd.id);
+                                    }
+                                    cmd_palette_open = false;
+                                    cmd_palette_query.clear();
+                                    bg_dirty = true;
+                                }
+                                _ => {}
+                            }
+                            continue;
+                        }
+                        match vk {
                         0x09 if !is_searching && cfg.source_mode == SourceMode::Local => {
                             if !is_repeat {
                                 folders_open = !folders_open;
@@ -5316,10 +5557,17 @@ fn run_picker_loop(
                             _ => {}
                         },
                         _ => {}
-                    },
+                    }
+                    }
                     PickerEvent::Char(ch) if !ch.is_control() => {
                         if ignore_next_char {
                             ignore_next_char = false;
+                            continue;
+                        }
+                        if cmd_palette_open {
+                            cmd_palette_query.push(ch);
+                            cmd_palette_sel = 0;
+                            bg_dirty = true;
                             continue;
                         }
                         // Direct type-to-search:
@@ -5394,6 +5642,240 @@ fn run_picker_loop(
                         }
                     }
                     _ => {}
+                }
+            }
+
+            if let Some(cmd_id) = pending_palette_cmd {
+                match cmd_id {
+                    PaletteCommandId::NextLayout => {
+                        prev_style = cfg.picker_style;
+                        cfg.picker_style = cfg.picker_style.next();
+                        if cfg.reduce_motion {
+                            style_morph_spring.snap(1.0);
+                        } else {
+                            style_morph_spring.pos = 0.0;
+                            style_morph_spring.vel = 0.0;
+                            style_morph_spring.set_target(1.0);
+                        }
+                        queue_cfg_save(cfg, baseline_cfg);
+                        toast_text = format!(
+                            "{} · {}",
+                            tr(cfg.language, "Style", "التخطيط"),
+                            style_label(cfg.language, cfg.picker_style)
+                        );
+                        toast_until = Instant::now() + Duration::from_millis(1200);
+                    }
+                    PaletteCommandId::NextTransition => {
+                        cfg.transition = cfg.transition.next();
+                        queue_cfg_save(cfg, baseline_cfg);
+                        toast_text = format!(
+                            "{} · {}",
+                            tr(cfg.language, "Transition", "الانتقال"),
+                            transition_label(cfg.language, cfg.transition)
+                        );
+                        toast_until = Instant::now() + Duration::from_millis(1200);
+                    }
+                    PaletteCommandId::SourceLocal => switch_source_to = Some(SourceMode::Local),
+                    PaletteCommandId::SourceWallhaven => switch_source_to = Some(SourceMode::Wallhaven),
+                    PaletteCommandId::SourceWallpaperEngine => {
+                        switch_source_to = Some(SourceMode::WallpaperEngine);
+                    }
+                    PaletteCommandId::FullPreviewCurrent => {
+                        if !filtered_indices.is_empty() && download_rx.is_none() {
+                            let ci = wrap_mod(scroll_spring.target.round() as i32, filtered_indices.len());
+                            let idx = filtered_indices[ci];
+                            let it = &all_items[idx];
+                            if !it.is_online && !it.is_we {
+                                full_preview = FullPreviewState::Previewing {
+                                    item_idx: idx,
+                                    path: it.full_path.clone(),
+                                };
+                                if cfg.reduce_motion {
+                                    peek_spring.snap(1.0);
+                                } else {
+                                    peek_spring.set_target(1.0);
+                                }
+                                start_predecode(
+                                    it.full_path.clone(),
+                                    &mut last_predecoded_path,
+                                    &predecode_gen,
+                                    &predecoded_new_slot,
+                                );
+                                bg_dirty = true;
+                            }
+                        }
+                    }
+                    PaletteCommandId::SurpriseRandom => {
+                        if filtered_indices.len() > 1 {
+                            use rand::Rng;
+                            let n = filtered_indices.len();
+                            let mut rng = rand::thread_rng();
+                            let mut steps = rng.gen_range(1..n);
+                            while steps < 12 {
+                                steps += n;
+                            }
+                            let base = scroll_spring.pos.round();
+                            let target = base + steps as f32;
+                            let spin_from = if steps > 28 { target - 20.0 } else { base };
+                            if cfg.reduce_motion {
+                                scroll_spring.snap(target);
+                            } else {
+                                let dist = target - spin_from;
+                                scroll_spring.omega = SURPRISE_OMEGA;
+                                scroll_spring.pos = spin_from;
+                                scroll_spring.set_target(target);
+                                scroll_spring.vel = SURPRISE_OMEGA * dist;
+                                surprise_spinning = true;
+                            }
+                        }
+                    }
+                    PaletteCommandId::UndoWallpaper => {
+                        if !cfg.previous_wallpaper.is_empty() && download_rx.is_none() {
+                            let prev_p = PathBuf::from(&cfg.previous_wallpaper);
+                            let prev_idx = all_items.iter().position(|it| {
+                                !it.is_online
+                                    && it.full_path
+                                        .to_string_lossy()
+                                        .eq_ignore_ascii_case(&cfg.previous_wallpaper)
+                            });
+                            if let Some(idx) = prev_idx {
+                                trigger_apply_local = Some((prev_p, Some(idx), None));
+                            } else {
+                                request_close(
+                                    PendingClose::ApplyLocal(prev_p, None),
+                                    &mut closing_since,
+                                    &mut close_start_alpha,
+                                    cur_vis_alpha,
+                                    &mut pending_close,
+                                    &mut last_predecoded_path,
+                                );
+                            }
+                        } else {
+                            toast_text = tr(
+                                cfg.language,
+                                "No previous wallpaper yet",
+                                "لا توجد خلفية سابقة بعد",
+                            )
+                            .into();
+                            toast_until = Instant::now() + Duration::from_millis(1200);
+                        }
+                    }
+                    PaletteCommandId::ToggleFavoriteCurrent => {
+                        if matches!(cfg.source_mode, SourceMode::Local | SourceMode::WallpaperEngine)
+                            && !filtered_indices.is_empty()
+                        {
+                            let ci = wrap_mod(scroll_spring.target.round() as i32, filtered_indices.len());
+                            let it = &all_items[filtered_indices[ci]];
+                            let p = if it.is_we {
+                                it.we_project_json.to_string_lossy().into_owned()
+                            } else {
+                                it.full_path.to_string_lossy().into_owned()
+                            };
+                            let now_fav = cfg.toggle_favorite_in_memory(&p);
+                            queue_cfg_save(cfg, baseline_cfg);
+                            toast_text = if now_fav {
+                                tr(cfg.language, "Added to favorites", "تمت الإضافة للمفضلة").into()
+                            } else {
+                                tr(cfg.language, "Removed from favorites", "تمت الإزالة من المفضلة").into()
+                            };
+                            toast_until = Instant::now() + Duration::from_millis(1100);
+                        }
+                    }
+                    PaletteCommandId::ToggleFavoritesFilter => {
+                        if matches!(cfg.source_mode, SourceMode::Local | SourceMode::WallpaperEngine) {
+                            favorites_only = !favorites_only;
+                            rebuild_filter(
+                                &all_items,
+                                cfg,
+                                favorites_only,
+                                active_mood,
+                                &search_query,
+                                active_collection.as_deref(),
+                                &mut filtered_indices,
+                            );
+                            scroll_spring.snap(0.0);
+                            toast_text = if favorites_only {
+                                format!("{} ({})", tr(cfg.language, "Favorites", "المفضلة"), filtered_indices.len())
+                            } else {
+                                tr(cfg.language, "All wallpapers", "كل الخلفيات").into()
+                            };
+                            toast_until = Instant::now() + Duration::from_millis(1200);
+                        }
+                    }
+                    PaletteCommandId::ToggleSavedFolders => {
+                        if cfg.source_mode == SourceMode::Local {
+                            folders_open = !folders_open;
+                            bg_dirty = true;
+                        }
+                    }
+                    PaletteCommandId::ExportPaletteJson => {
+                        let target_wp = if !filtered_indices.is_empty() {
+                            let ci = wrap_mod(scroll_spring.target.round() as i32, filtered_indices.len());
+                            let it = &all_items[filtered_indices[ci]];
+                            (!it.is_online && it.full_path.is_file()).then(|| it.full_path.clone())
+                        } else {
+                            None
+                        }
+                        .or_else(|| {
+                            (!cfg.last_wallpaper.is_empty())
+                                .then(|| PathBuf::from(&cfg.last_wallpaper))
+                                .filter(|p| p.is_file())
+                        });
+                        if let Some(wp) = target_wp {
+                            let out = AppConfig::cache_dir().join("tayf-palette.json");
+                            std::thread::spawn(move || {
+                                let _com = ComGuard::new();
+                                if let Ok(pal) = crate::win_util::extract_palette_from_file(&wp) {
+                                    let _ = crate::win_util::export_palette_json_to_path(&pal, &out);
+                                }
+                            });
+                            toast_text = tr(
+                                cfg.language,
+                                "Palette exported to %LOCALAPPDATA%\\Tayf\\tayf-palette.json",
+                                "تم تصدير لوحة الألوان إلى %LOCALAPPDATA%\\Tayf\\tayf-palette.json",
+                            )
+                            .into();
+                        } else {
+                            toast_text = tr(
+                                cfg.language,
+                                "Select a local wallpaper to export its palette",
+                                "اختر خلفية محلية لتصدير ألوانها",
+                            )
+                            .into();
+                        }
+                        toast_until = Instant::now() + Duration::from_millis(1800);
+                    }
+                    PaletteCommandId::ToggleHints => {
+                        cfg.show_picker_hints = !cfg.show_picker_hints;
+                        queue_cfg_save(cfg, baseline_cfg);
+                        bg_dirty = true;
+                    }
+                    PaletteCommandId::ToggleLanguage => {
+                        cfg.language = if cfg.language.is_arabic() {
+                            AppLanguage::English
+                        } else {
+                            AppLanguage::Arabic
+                        };
+                        queue_cfg_save(cfg, baseline_cfg);
+                        clock_header = format_clock_header(cfg.language);
+                        toast_text = if cfg.language.is_arabic() {
+                            "اللغة · العربية".into()
+                        } else {
+                            "Language · English".into()
+                        };
+                        toast_until = Instant::now() + Duration::from_millis(1200);
+                        bg_dirty = true;
+                    }
+                    PaletteCommandId::OpenSettings => {
+                        request_close(
+                            PendingClose::OpenSettings,
+                            &mut closing_since,
+                            &mut close_start_alpha,
+                            cur_vis_alpha,
+                            &mut pending_close,
+                            &mut last_predecoded_path,
+                        );
+                    }
                 }
             }
 
@@ -7489,6 +7971,146 @@ fn run_picker_loop(
                 }
             }
 
+            // 7c. Opt-in Command Palette modal (`Ctrl+K` / `Ctrl+P`, OFF by default).
+            cmd_palette_hits.clear();
+            cmd_palette_panel_rect = D2D_RECT_F::default();
+            if cmd_palette_open {
+                let matches = filter_palette_commands(&cmd_palette_query, cfg.language);
+                if !matches.is_empty() && cmd_palette_sel >= matches.len() {
+                    cmd_palette_sel = matches.len() - 1;
+                }
+                let vis_rows = matches.len().clamp(1, 7);
+                let row_h = 36.0 * ui_s;
+                let input_h = 44.0 * ui_s;
+                let pad = 12.0 * ui_s;
+                let panel_w = (468.0 * ui_s).min(wf - 40.0 * ui_s);
+                let panel_h = input_h + (vis_rows as f32) * row_h + pad * 2.0 + 6.0 * ui_s;
+                let panel_top = (search_rect.bottom + 18.0 * ui_s).min(hf - panel_h - 24.0 * ui_s).max(20.0 * ui_s);
+                let panel_r = D2D_RECT_F {
+                    left: cx - panel_w * 0.5,
+                    top: panel_top,
+                    right: cx + panel_w * 0.5,
+                    bottom: panel_top + panel_h,
+                };
+                cmd_palette_panel_rect = panel_r;
+                let prad = (14.0 * ui_s).min(radius_card);
+                draw_rounded_soft_shadow(&d2d_rt, panel_r, prad, &brush_shadow, ui_s, shadow_strength * 0.92 * open_ease);
+                let prr = D2D1_ROUNDED_RECT { rect: panel_r, radiusX: prad, radiusY: prad };
+                d2d_rt.FillRoundedRectangle(&prr, &brush_surface);
+                d2d_rt.DrawRoundedRectangle(&prr, &brush_accent, 1.2 * ui_s, None);
+                draw_top_specular_line(&d2d_rt, panel_r, prad, &brush_hover_fill, ui_s);
+
+                // Input row
+                let input_r = D2D_RECT_F {
+                    left: panel_r.left + pad,
+                    top: panel_r.top + pad * 0.65,
+                    right: panel_r.right - pad,
+                    bottom: panel_r.top + pad * 0.65 + input_h - 6.0 * ui_s,
+                };
+                let irr = D2D1_ROUNDED_RECT { rect: input_r, radiusX: 9.0 * ui_s, radiusY: 9.0 * ui_s };
+                d2d_rt.FillRoundedRectangle(&irr, &brush_hover_fill);
+                d2d_rt.DrawRoundedRectangle(&irr, &brush_border, 1.0 * ui_s, None);
+
+                let q_text = if cmd_palette_query.is_empty() {
+                    tr(
+                        cfg.language,
+                        "Type a command... (Up/Down, Enter, Esc)",
+                        "اكتب أمراً... (↑↓، Enter، Esc)",
+                    )
+                    .to_string()
+                } else {
+                    format!("{cmd_palette_query}|")
+                };
+                let q_inner = D2D_RECT_F {
+                    left: input_r.left + 12.0 * ui_s,
+                    top: input_r.top,
+                    right: input_r.right - 64.0 * ui_s,
+                    bottom: input_r.bottom,
+                };
+                let q_u16: Vec<u16> = q_text.encode_utf16().collect();
+                d2d_rt.DrawText(
+                    &q_u16,
+                    &fmt_search,
+                    &q_inner,
+                    if cmd_palette_query.is_empty() { &brush_muted } else { &brush_text },
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+                let badge_r = D2D_RECT_F {
+                    left: input_r.right - 56.0 * ui_s,
+                    top: input_r.top + 6.0 * ui_s,
+                    right: input_r.right - 8.0 * ui_s,
+                    bottom: input_r.bottom - 6.0 * ui_s,
+                };
+                let badge_u16: Vec<u16> = "Ctrl+K".encode_utf16().collect();
+                d2d_rt.DrawText(&badge_u16, &fmt_hint_key, &badge_r, &brush_accent, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+
+                let list_top = input_r.bottom + 8.0 * ui_s;
+                if matches.is_empty() {
+                    let empty_r = D2D_RECT_F {
+                        left: panel_r.left + pad,
+                        top: list_top,
+                        right: panel_r.right - pad,
+                        bottom: list_top + row_h,
+                    };
+                    let eu16: Vec<u16> = tr(cfg.language, "No matching commands", "لا توجد أوامر مطابقة").encode_utf16().collect();
+                    d2d_rt.DrawText(&eu16, &fmt_seg, &empty_r, &brush_muted, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                } else {
+                    let start_idx = if cmd_palette_sel >= vis_rows {
+                        cmd_palette_sel + 1 - vis_rows
+                    } else {
+                        0
+                    };
+                    for (slot_i, cmd) in matches.iter().skip(start_idx).take(vis_rows).enumerate() {
+                        let abs_idx = start_idx + slot_i;
+                        let ry = list_top + (slot_i as f32) * row_h;
+                        let rr_rect = D2D_RECT_F {
+                            left: panel_r.left + pad,
+                            top: ry,
+                            right: panel_r.right - pad,
+                            bottom: ry + row_h - 3.0 * ui_s,
+                        };
+                        let is_sel = abs_idx == cmd_palette_sel;
+                        let row_rr = D2D1_ROUNDED_RECT { rect: rr_rect, radiusX: 8.0 * ui_s, radiusY: 8.0 * ui_s };
+                        if is_sel {
+                            d2d_rt.FillRoundedRectangle(&row_rr, &brush_accent_fill);
+                            d2d_rt.DrawRoundedRectangle(&row_rr, &brush_accent, 0.9 * ui_s, None);
+                        } else if rect_contains(rr_rect, mouse_x, mouse_y) {
+                            d2d_rt.FillRoundedRectangle(&row_rr, &brush_hover_fill);
+                        }
+                        let title = if cfg.language.is_arabic() { cmd.title_ar } else { cmd.title_en };
+                        let title_r = D2D_RECT_F {
+                            left: rr_rect.left + 12.0 * ui_s,
+                            top: rr_rect.top,
+                            right: rr_rect.right - 68.0 * ui_s,
+                            bottom: rr_rect.bottom,
+                        };
+                        let tu16: Vec<u16> = title.encode_utf16().collect();
+                        d2d_rt.DrawText(
+                            &tu16,
+                            &fmt_search,
+                            &title_r,
+                            if is_sel { &brush_text } else { &brush_muted },
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                        if !cmd.shortcut.is_empty() {
+                            let sc_r = D2D_RECT_F {
+                                left: rr_rect.right - 60.0 * ui_s,
+                                top: rr_rect.top + 4.0 * ui_s,
+                                right: rr_rect.right - 8.0 * ui_s,
+                                bottom: rr_rect.bottom - 4.0 * ui_s,
+                            };
+                            let sc_rr = D2D1_ROUNDED_RECT { rect: sc_r, radiusX: 6.0 * ui_s, radiusY: 6.0 * ui_s };
+                            d2d_rt.DrawRoundedRectangle(&sc_rr, &brush_border, 0.9 * ui_s, None);
+                            let su16: Vec<u16> = cmd.shortcut.encode_utf16().collect();
+                            d2d_rt.DrawText(&su16, &fmt_hint_key, &sc_r, &brush_muted, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                        }
+                        cmd_palette_hits.push((rr_rect, cmd.id));
+                    }
+                }
+            }
+
             // 7. Quiet transient toast (top-left, never covers clock or search box).
             if now < toast_until && !toast_text.is_empty() {
                 let max_toast_w = (day_rect.left - 44.0 * ui_s).clamp(160.0 * ui_s, wf * 0.36);
@@ -7535,6 +8157,7 @@ fn run_picker_loop(
                     && (rect_contains(intro_next_rect, mouse_x, mouse_y)
                         || rect_contains(intro_skip_rect, mouse_x, mouse_y)))
                 || (folders_open && folder_row_hits.iter().any(|(r, _)| rect_contains(*r, mouse_x, mouse_y)))
+                || (cmd_palette_open && cmd_palette_hits.iter().any(|(r, _)| rect_contains(*r, mouse_x, mouse_y)))
                 || state_btn_hit.is_some_and(|(r, _)| rect_contains(r, mouse_x, mouse_y))
                 || hit_test_slot(&drawn_slots, mouse_x, mouse_y).is_some();
             let prev_hand = shared.hover_clickable.swap(is_hover_clickable, Ordering::Relaxed);
@@ -9024,5 +9647,23 @@ mod tests {
         assert_eq!(st.on_select(true, 3, p.clone()), FullPreviewAction::EnteredPreview);
         assert_eq!(st.on_select(true, 3, p), FullPreviewAction::ConfirmApply);
         assert!(!st.is_active());
+    }
+
+    #[test]
+    fn command_palette_filters_en_ar_and_keywords() {
+        let all = filter_palette_commands("", AppLanguage::English);
+        assert_eq!(all.len(), PALETTE_COMMANDS.len());
+
+        let layout = filter_palette_commands("layout", AppLanguage::English);
+        assert!(layout.iter().any(|c| c.id == PaletteCommandId::NextLayout));
+
+        let ar_settings = filter_palette_commands("إعدادات", AppLanguage::Arabic);
+        assert!(ar_settings.iter().any(|c| c.id == PaletteCommandId::OpenSettings));
+
+        let pal = filter_palette_commands("export palette", AppLanguage::English);
+        assert_eq!(pal.len(), 1);
+        assert_eq!(pal[0].id, PaletteCommandId::ExportPaletteJson);
+
+        assert!(filter_palette_commands("zzzz_nonexistent_cmd", AppLanguage::English).is_empty());
     }
 }
