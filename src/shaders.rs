@@ -655,50 +655,13 @@ float4 PSMain(VSOut inp) : SV_Target
 {
     float2 screenPx = inp.pos.xy;
 
-    // Pass 1: Quiet dimmed transparent overlay (#0B0C0F) over live apps with gentle vignette
-    if (PassMode > 0.5 && PassMode < 1.5)
+    // Pass 1: Quiet solid/dimmed theme-aware backdrop (color via BorderColor.rgb) with soft vignette
+    if (PassMode > 0.5)
     {
         float2 nuv = screenPx / ViewportSize - 0.5;
-        float vig = 1.0 + dot(nuv, nuv) * 0.28;
+        float vig = 1.0 + dot(nuv, nuv) * 0.16;
         float a = saturate(Opacity * vig);
-        float3 col = float3(0.043, 0.047, 0.059);
-        if (a <= 0.001) discard;
-        return float4(col * a, a);
-    }
-
-    // Pass 2: Full-monitor wallpaper backdrop matching Windows' IDesktopWallpaper::GetPosition()
-    if (PassMode >= 1.5)
-    {
-        float2 rawUv = screenPx / ViewportSize;
-        float2 texUv = (rawUv - 0.5) * UvScale + 0.5 + UvOffset;
-        float3 baseBg = float3(0.043, 0.047, 0.059);
-        float3 texCol = baseBg;
-
-        if (WpPosMode > 1.5) // Tile
-        {
-            float2 tiledUv = frac(rawUv * UvScale + UvOffset);
-            texCol = cardTex.Sample(linSampler, tiledUv).rgb;
-        }
-        else if (WpPosMode > 0.5) // Fit / Center (letterboxed outside [0,1])
-        {
-            if (texUv.x >= 0.0 && texUv.x <= 1.0 && texUv.y >= 0.0 && texUv.y <= 1.0)
-            {
-                texCol = cardTex.Sample(linSampler, texUv).rgb;
-            }
-        }
-        else // Fill / Stretch / Span
-        {
-            texCol = cardTex.Sample(linSampler, saturate(texUv)).rgb;
-        }
-
-        float3 col = texCol;
-        if (BackdropDim > 0.001)
-        {
-            float2 nuv = rawUv - 0.5;
-            float vig = saturate(BackdropDim + dot(nuv, nuv) * 0.32);
-            col = lerp(texCol, baseBg, vig);
-        }
-        float a = saturate(Opacity);
+        float3 col = BorderColor.rgb;
         if (a <= 0.001) discard;
         return float4(col * a, a);
     }

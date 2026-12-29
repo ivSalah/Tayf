@@ -1,12 +1,12 @@
 use crate::brand_icon::generate_brand_icon_rgba;
 use crate::config::{
-    AccentPreset, AppConfig, AppLanguage, BackdropMode, CardEdges, ClockAlign, ClockColorMode,
+    AccentPreset, AppConfig, AppLanguage, CardEdges, ClockAlign, ClockColorMode,
     ClockLanguage, ClockMonitorMode, ClockPreset, DesktopClockConfig,
     OriginKind, PickerStyle, SettingsTheme, TransitionKind, WeMonitorMode,
 };
 use crate::daemon::{notify_daemon_reload_hotkeys, spawn_self, spawn_self_args};
 use crate::i18n::{
-    accent_preset_label, backdrop_label, card_edges_label, clock_align_label,
+    accent_preset_label, card_edges_label, clock_align_label,
     clock_color_mode_label, clock_lang_label, clock_monitor_mode_label, clock_preset_label,
     origin_label, settings_theme_label, shape_ar_for_egui, style_label,
     transition_label, ui_tr, ui_tr_wrap, we_monitor_mode_label, wh_sort_label,
@@ -1901,10 +1901,10 @@ impl SettingsApp {
                 ui.allocate_exact_size(egui::vec2(avail_w, 128.0), egui::Sense::hover());
             let painter = ui.painter();
 
-            let bg_fill = match self.cfg.backdrop_mode {
-                BackdropMode::Transparent => egui::Color32::from_rgb(16, 20, 29),
-                BackdropMode::Blurred => egui::Color32::from_rgb(20, 26, 42),
-                BackdropMode::Wallpaper => egui::Color32::from_rgb(24, 35, 56),
+            let bg_fill = match self.cfg.settings_theme {
+                SettingsTheme::Dark => egui::Color32::from_rgb(11, 12, 15),
+                SettingsTheme::OledDark => egui::Color32::from_rgb(0, 0, 0),
+                SettingsTheme::Light => egui::Color32::from_rgb(236, 240, 246),
             };
             painter.rect(
                 rect,
@@ -1914,36 +1914,31 @@ impl SettingsApp {
             );
             let clip = painter.with_clip_rect(rect);
 
-            if self.cfg.backdrop_mode == BackdropMode::Transparent {
-                let win = egui::Rect::from_min_max(
-                    egui::pos2(rect.left() + 14.0, rect.top() + 14.0),
-                    egui::pos2(rect.left() + rect.width() * 0.44, rect.bottom() - 20.0),
-                );
-                clip.rect(
-                    win,
-                    egui::Rounding::same(7.0),
-                    egui::Color32::from_rgb(26, 31, 42),
-                    egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(48, 56, 72)),
-                );
-            } else {
-                clip.circle_filled(
-                    egui::pos2(rect.left() + rect.width() * 0.25, rect.center().y),
-                    48.0,
-                    pal.accent.linear_multiply(0.18),
-                );
-                clip.circle_filled(
-                    egui::pos2(rect.right() - rect.width() * 0.22, rect.center().y),
-                    44.0,
-                    pal.accent_alt.linear_multiply(0.16),
-                );
-            }
+            clip.circle_filled(
+                egui::pos2(rect.left() + rect.width() * 0.25, rect.center().y),
+                48.0,
+                pal.accent.linear_multiply(if pal.is_light { 0.10 } else { 0.14 }),
+            );
+            clip.circle_filled(
+                egui::pos2(rect.right() - rect.width() * 0.22, rect.center().y),
+                44.0,
+                pal.accent_alt.linear_multiply(if pal.is_light { 0.09 } else { 0.12 }),
+            );
 
             // Taskbar strip (always visible and clean)
             let tb = egui::Rect::from_min_max(
                 egui::pos2(rect.left() + 1.0, rect.bottom() - 10.0),
                 egui::pos2(rect.right() - 1.0, rect.bottom() - 1.0),
             );
-            clip.rect_filled(tb, egui::Rounding::same(2.0), egui::Color32::from_rgba_unmultiplied(8, 10, 15, 220));
+            clip.rect_filled(
+                tb,
+                egui::Rounding::same(2.0),
+                if pal.is_light {
+                    egui::Color32::from_rgb(220, 226, 236)
+                } else {
+                    egui::Color32::from_rgb(8, 10, 15)
+                },
+            );
 
             let stage = rect.shrink2(egui::vec2(38.0, 18.0));
             draw_style_preview(
@@ -1960,14 +1955,18 @@ impl SettingsApp {
                 "{} · {} · {}",
                 style_label(lang, self.cfg.picker_style),
                 card_edges_label(lang, self.cfg.card_edges),
-                backdrop_label(lang, self.cfg.backdrop_mode)
+                settings_theme_label(lang, self.cfg.settings_theme)
             ));
             painter.text(
                 egui::pos2(rect.right() - 12.0, rect.top() + 14.0),
                 egui::Align2::RIGHT_CENTER,
                 summary,
                 egui::FontId::proportional(11.5),
-                egui::Color32::from_rgb(176, 186, 206),
+                if pal.is_light {
+                    egui::Color32::from_rgb(76, 86, 106)
+                } else {
+                    egui::Color32::from_rgb(176, 186, 206)
+                },
             );
         });
     }
@@ -2204,19 +2203,6 @@ impl SettingsApp {
                         let lbl = shape_ar_for_egui(card_edges_label(lang, edge));
                         if Self::choice_chip(ui, pal, self.cfg.card_edges == edge, &lbl).clicked() {
                             self.cfg.card_edges = edge;
-                            dirty = true;
-                        }
-                    }
-                });
-                ui.add_space(4.0);
-                Self::sub_label(ui, pal, lang, &ui_tr(lang, "Backdrop", "الخلفية"));
-                ui.horizontal(|ui| {
-                    for &bm in BackdropMode::ALL {
-                        let lbl = shape_ar_for_egui(backdrop_label(lang, bm));
-                        if Self::choice_chip(ui, pal, self.cfg.backdrop_mode == bm, &lbl).clicked()
-                        {
-                            self.cfg.backdrop_mode = bm;
-                            self.cfg.background_blur = bm == BackdropMode::Blurred;
                             dirty = true;
                         }
                     }

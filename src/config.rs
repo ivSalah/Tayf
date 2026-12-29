@@ -225,9 +225,7 @@ impl CardEdges {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum BackdropMode {
-    Transparent,
-    Blurred,
-    Wallpaper,
+    Dimmed,
 }
 
 impl<'de> Deserialize<'de> for BackdropMode {
@@ -235,30 +233,8 @@ impl<'de> Deserialize<'de> for BackdropMode {
     where
         D: serde::Deserializer<'de>,
     {
-        let val = serde_json::Value::deserialize(deserializer)?;
-        Ok(match val.as_str() {
-            Some("Transparent") => Self::Transparent,
-            Some("Blurred") => Self::Blurred,
-            Some("Wallpaper") => Self::Wallpaper,
-            _ => Self::Transparent,
-        })
-    }
-}
-
-impl BackdropMode {
-    pub const ALL: &'static [BackdropMode] = &[Self::Transparent, Self::Blurred, Self::Wallpaper];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Transparent => "Transparent",
-            Self::Blurred => "Blurred",
-            Self::Wallpaper => "Wallpaper",
-        }
-    }
-
-    pub fn next(self) -> Self {
-        let idx = Self::ALL.iter().position(|&b| b == self).unwrap_or(0);
-        Self::ALL[(idx + 1) % Self::ALL.len()]
+        let _ = serde_json::Value::deserialize(deserializer)?;
+        Ok(Self::Dimmed)
     }
 }
 
@@ -790,7 +766,6 @@ impl WallFlowPreset {
         cfg.picker_style = self.picker_style;
         cfg.card_edges = self.card_edges;
         cfg.backdrop_mode = self.backdrop_mode;
-        cfg.background_blur = self.backdrop_mode == BackdropMode::Blurred;
         cfg.dynamic_accent = self.dynamic_accent;
         cfg.subtle_card_polish = self.subtle_card_polish;
         cfg.show_picker_hints = self.show_picker_hints;
@@ -854,7 +829,6 @@ pub struct AppConfig {
     pub picker_style: PickerStyle,
     pub card_edges: CardEdges,
     pub backdrop_mode: BackdropMode,
-    pub background_blur: bool,
     pub dynamic_accent: bool,
     /// Subtle 3D tilt & soft mouse-follow light on the selected card (off under Reduce motion).
     pub subtle_card_polish: bool,
@@ -954,8 +928,7 @@ impl Default for AppConfig {
             target_monitor: -1,
             picker_style: PickerStyle::Coverflow,
             card_edges: CardEdges::Clean,
-            backdrop_mode: BackdropMode::Transparent,
-            background_blur: true,
+            backdrop_mode: BackdropMode::Dimmed,
             dynamic_accent: true,
             subtle_card_polish: true,
             show_picker_hints: true,
@@ -1476,7 +1449,7 @@ mod tests {
             picker_style: PickerStyle::Accordion,
             transition: TransitionKind::Ripple,
             card_edges: CardEdges::Framed,
-            backdrop_mode: BackdropMode::Blurred,
+            backdrop_mode: BackdropMode::Dimmed,
             ui_sounds: true,
             duration_secs: 0.4,
             ..AppConfig::default()
@@ -1501,8 +1474,7 @@ mod tests {
         assert_eq!(dst.picker_style, PickerStyle::Accordion);
         assert_eq!(dst.transition, TransitionKind::Ripple);
         assert_eq!(dst.card_edges, CardEdges::Framed);
-        assert_eq!(dst.backdrop_mode, BackdropMode::Blurred);
-        assert!(dst.background_blur);
+        assert_eq!(dst.backdrop_mode, BackdropMode::Dimmed);
         assert!(dst.ui_sounds);
         assert_eq!(dst.wallpaper_folder, "C:\\User\\KeepThis");
         assert_eq!(dst.wallhaven_api_key, "KEEP_USER_KEY");
@@ -1629,6 +1601,7 @@ mod tests {
         }"#;
         let cfg: AppConfig = serde_json::from_str(old_json).expect("old config must deserialize");
         assert_eq!(cfg.settings_theme, SettingsTheme::Dark);
+        assert_eq!(cfg.backdrop_mode, BackdropMode::Dimmed);
         assert_eq!(cfg.transition, TransitionKind::Ripple);
     }
 }

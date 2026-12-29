@@ -1,5 +1,5 @@
 use crate::config::{
-    AccentPreset, AppLanguage, BackdropMode, CardEdges, ClockAlign, ClockColorMode, ClockLanguage,
+    AccentPreset, AppLanguage, CardEdges, ClockAlign, ClockColorMode, ClockLanguage,
     ClockMonitorMode, ClockPreset, OriginKind, PickerStyle, SettingsTheme,
     TransitionKind, WeMonitorMode,
 };
@@ -80,15 +80,6 @@ pub fn card_edges_label(lang: AppLanguage, edges: CardEdges) -> &'static str {
         CardEdges::Framed => "بإطار",
     };
     tr(lang, edges.name(), ar)
-}
-
-pub fn backdrop_label(lang: AppLanguage, mode: BackdropMode) -> &'static str {
-    let ar = match mode {
-        BackdropMode::Transparent => "شفاف",
-        BackdropMode::Blurred => "مضبب",
-        BackdropMode::Wallpaper => "الخلفية",
-    };
-    tr(lang, mode.name(), ar)
 }
 
 pub fn we_monitor_mode_label(lang: AppLanguage, mode: WeMonitorMode) -> &'static str {

@@ -1,10 +1,10 @@
 use crate::config::{
-    AppConfig, AppLanguage, BackdropMode, CardEdges, PickerStyle, SettingsTheme, SourceMode,
+    AppConfig, AppLanguage, CardEdges, PickerStyle, SettingsTheme, SourceMode,
     TransitionKind, WeMonitorMode,
 };
 use crate::daemon::open_or_focus_settings;
 use crate::i18n::{
-    backdrop_label, style_label, tr, transition_label, we_monitor_mode_label, wh_sort_label,
+    style_label, tr, transition_label, we_monitor_mode_label, wh_sort_label,
 };
 use crate::motion::{
     ease_out_cubic, expand_bezier, project_momentum_target, Spring1D, SpringColor,
@@ -27,12 +27,12 @@ use crate::wallpaper_engine::{
     detect_active_we_wallpaper_id, is_wallpaper_engine_running, scan_wallpaper_engine, WeEntry,
 };
 use crate::win_util::{
-    blur_wallpaper_for_backdrop, decode_image_bytes_wic, decode_image_file_wic, enum_monitors,
-    expected_prepared_wallpaper_path, extract_vibrant_accent, get_desktop_wallpaper_position,
+    decode_image_bytes_wic, decode_image_file_wic, enum_monitors,
+    expected_prepared_wallpaper_path, extract_vibrant_accent,
     get_wallpaper_for_monitor, init_dpi_and_com, list_local_wallpapers, load_wallhaven_disk_cache,
     monitor_at_cursor, play_ui_sound, save_wallhaven_disk_cache, to_wide_null,
     transcoded_wallpaper_path, window_dpi_scale, ComGuard,
-    DesktopWallpaperPosition, MonitorRect, RgbaImage, UiSound, WicDecoderSession,
+    MonitorRect, RgbaImage, UiSound, WicDecoderSession,
 };
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -107,39 +107,59 @@ const RGB_TEXT: (f32, f32, f32) = (236.0 / 255.0, 238.0 / 255.0, 242.0 / 255.0);
 const RGB_MUTED: (f32, f32, f32) = (154.0 / 255.0, 161.0 / 255.0, 173.0 / 255.0); // #9AA1AD
 
 struct PickerChromeTheme {
+    backdrop_rgb: [f32; 3],
+    backdrop_alpha: f32,
     surface: (f32, f32, f32),
     border: (f32, f32, f32),
-    surface_alpha_dim: f32,
-    surface_alpha_clear: f32,
+    text: (f32, f32, f32),
+    muted: (f32, f32, f32),
+    hover_rgb: (f32, f32, f32),
+    surface_alpha: f32,
     border_alpha: f32,
     hover_alpha: f32,
+    shadow_alpha: f32,
 }
 
 fn picker_chrome_theme(theme: SettingsTheme) -> PickerChromeTheme {
     match theme {
         SettingsTheme::Dark => PickerChromeTheme {
+            backdrop_rgb: [11.0 / 255.0, 12.0 / 255.0, 15.0 / 255.0],
+            backdrop_alpha: 0.86,
             surface: RGB_SURFACE,
             border: RGB_BORDER,
-            surface_alpha_dim: 0.84,
-            surface_alpha_clear: 0.90,
-            border_alpha: 0.94,
+            text: RGB_TEXT,
+            muted: RGB_MUTED,
+            hover_rgb: (1.0, 1.0, 1.0),
+            surface_alpha: 0.94,
+            border_alpha: 0.96,
             hover_alpha: 0.08,
+            shadow_alpha: 0.44,
         },
         SettingsTheme::OledDark => PickerChromeTheme {
-            surface: (7.0 / 255.0, 8.0 / 255.0, 11.0 / 255.0),
+            backdrop_rgb: [0.0, 0.0, 0.0],
+            backdrop_alpha: 0.92,
+            surface: (10.0 / 255.0, 11.0 / 255.0, 15.0 / 255.0),
             border: (30.0 / 255.0, 34.0 / 255.0, 44.0 / 255.0),
-            surface_alpha_dim: 0.92,
-            surface_alpha_clear: 0.95,
+            text: (248.0 / 255.0, 249.0 / 255.0, 252.0 / 255.0),
+            muted: (146.0 / 255.0, 154.0 / 255.0, 168.0 / 255.0),
+            hover_rgb: (1.0, 1.0, 1.0),
+            surface_alpha: 0.96,
             border_alpha: 0.96,
             hover_alpha: 0.10,
+            shadow_alpha: 0.50,
         },
         SettingsTheme::Light => PickerChromeTheme {
-            surface: (34.0 / 255.0, 40.0 / 255.0, 54.0 / 255.0),
-            border: (92.0 / 255.0, 106.0 / 255.0, 134.0 / 255.0),
-            surface_alpha_dim: 0.78,
-            surface_alpha_clear: 0.84,
-            border_alpha: 0.82,
-            hover_alpha: 0.12,
+            backdrop_rgb: [238.0 / 255.0, 241.0 / 255.0, 246.0 / 255.0],
+            backdrop_alpha: 0.90,
+            surface: (1.0, 1.0, 1.0),
+            border: (206.0 / 255.0, 214.0 / 255.0, 228.0 / 255.0),
+            text: (20.0 / 255.0, 24.0 / 255.0, 36.0 / 255.0),
+            muted: (90.0 / 255.0, 100.0 / 255.0, 120.0 / 255.0),
+            hover_rgb: (20.0 / 255.0, 24.0 / 255.0, 36.0 / 255.0),
+            surface_alpha: 0.96,
+            border_alpha: 0.96,
+            hover_alpha: 0.07,
+            shadow_alpha: 0.16,
         },
     }
 }
@@ -2305,7 +2325,6 @@ fn run_picker_loop(
         (area.top - mon.bounds.top) as f32 / mon_h_f,
     ];
     let sub_size_uv = [w as f32 / mon_w_f, h as f32 / mon_h_f];
-    let mut wp_position = DesktopWallpaperPosition::Fill;
     let max_mon_w = all_monitors
         .iter()
         .map(|m| m.width() as u32)
@@ -2486,14 +2505,14 @@ fn run_picker_loop(
         let chrome_theme = picker_chrome_theme(cfg.settings_theme);
         let preset_accent = cfg.accent_preset.picker_rgba_f32();
         let make_brushes = |rt: &ID2D1RenderTarget| {
-            let s = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: chrome_theme.surface.0, g: chrome_theme.surface.1, b: chrome_theme.surface.2, a: chrome_theme.surface_alpha_clear }, None).ok()?;
+            let s = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: chrome_theme.surface.0, g: chrome_theme.surface.1, b: chrome_theme.surface.2, a: chrome_theme.surface_alpha }, None).ok()?;
             let b = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: chrome_theme.border.0, g: chrome_theme.border.1, b: chrome_theme.border.2, a: chrome_theme.border_alpha }, None).ok()?;
-            let t = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: RGB_TEXT.0, g: RGB_TEXT.1, b: RGB_TEXT.2, a: 0.98 }, None).ok()?;
-            let m = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: RGB_MUTED.0, g: RGB_MUTED.1, b: RGB_MUTED.2, a: 0.90 }, None).ok()?;
+            let t = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: chrome_theme.text.0, g: chrome_theme.text.1, b: chrome_theme.text.2, a: 0.98 }, None).ok()?;
+            let m = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: chrome_theme.muted.0, g: chrome_theme.muted.1, b: chrome_theme.muted.2, a: 0.90 }, None).ok()?;
             let a = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: preset_accent[0], g: preset_accent[1], b: preset_accent[2], a: 0.90 }, None).ok()?;
             let af = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: preset_accent[0], g: preset_accent[1], b: preset_accent[2], a: 0.22 }, None).ok()?;
-            let sh = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.45 }, None).ok()?;
-            let hf = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: chrome_theme.hover_alpha }, None).ok()?;
+            let sh = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: chrome_theme.shadow_alpha }, None).ok()?;
+            let hf = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: chrome_theme.hover_rgb.0, g: chrome_theme.hover_rgb.1, b: chrome_theme.hover_rgb.2, a: chrome_theme.hover_alpha }, None).ok()?;
             let st = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.96, g: 0.79, b: 0.42, a: 0.98 }, None).ok()?;
             Some((s, b, t, m, a, af, sh, hf, st))
         };
@@ -2571,17 +2590,22 @@ fn run_picker_loop(
                 skew_x: 0.0,
                 tilt_y: 0.0,
                 corner_rad_px: 0.0,
-                opacity: 0.04,
+                opacity: 0.06,
                 border_px: 0.0,
                 depth_dim: 1.0,
                 shadow_strength: 0.0,
-                border_color: [0.0; 4],
+                border_color: [
+                    chrome_theme.backdrop_rgb[0],
+                    chrome_theme.backdrop_rgb[1],
+                    chrome_theme.backdrop_rgb[2],
+                    1.0,
+                ],
                 pass_mode: 1.0,
                 backdrop_dim: 0.0,
                 uv_offset: [0.0, 0.0],
                 wp_pos_mode: 0.0,
                 light_pos_norm: [0.0, 0.0],
-                            sheen_strength: 0.0,
+                sheen_strength: 0.0,
             };
             ctx.UpdateSubresource(&cb, 0, None, &bg0 as *const _ as *const _, 0, 0);
             ctx.PSSetShaderResources(0, Some(&[Some(dummy_srv.clone())]));
@@ -2666,34 +2690,23 @@ fn run_picker_loop(
         // Event-driven wake handle signaled by all background workers so idle sleeps at 0 wakeups/sec.
         let bg_wake = WakeEvent::new();
 
-        // 2. Background current-monitor wallpaper & cached blurred backdrop loader.
-        // Smart optimization: only decodes 4K backdrop / runs Gaussian blur when actually needed
-        // (Blurred/Wallpaper backdrop OR Local open zoom-out), spawning lazily on `B` otherwise!
+        // 2. Background current-monitor wallpaper predecoder for smooth open zoom-out & transitions.
         let predecoded_old_slot: Arc<Mutex<Option<PredecodedOldMonitors>>> = Arc::new(Mutex::new(None));
-        let (sharp_tx, sharp_rx) = mpsc::channel::<(Arc<RgbaImage>, Option<PathBuf>, DesktopWallpaperPosition)>();
-        let (blur_tx, blur_rx) = mpsc::channel::<RgbaImage>();
+        let (sharp_tx, sharp_rx) = mpsc::channel::<(Arc<RgbaImage>, Option<PathBuf>)>();
         let mut backdrop_worker_started = false;
         let bg_wake_bd = bg_wake.clone();
         let all_mon_rects_bd: Vec<RECT> = all_monitors.iter().map(|m| m.bounds).collect();
-        let spawn_backdrop_worker = move |backdrop_mode: BackdropMode,
-                                          sharp_tx: Sender<(Arc<RgbaImage>, Option<PathBuf>, DesktopWallpaperPosition)>,
-                                          blur_tx: Sender<RgbaImage>,
+        let spawn_backdrop_worker = move |sharp_tx: Sender<(Arc<RgbaImage>, Option<PathBuf>)>,
                                           slot: Arc<Mutex<Option<PredecodedOldMonitors>>>| {
             let mon_rects = all_mon_rects_bd.clone();
             let active_bounds = mon.bounds;
-            let backdrop_decode_w = if backdrop_mode == BackdropMode::Wallpaper {
-                max_mon_w
-            } else {
-                max_mon_w.min(1600)
-            };
-            let need_blur = backdrop_mode == BackdropMode::Blurred;
+            let backdrop_decode_w = max_mon_w.min(1600);
             let wake_c = bg_wake_bd.clone();
             std::thread::spawn(move || {
                 let _com = ComGuard::new();
                 let wic = WicDecoderSession::new();
-                let pos_mode = get_desktop_wallpaper_position();
                 let mut decoded = Vec::with_capacity(mon_rects.len());
-                let mut active_idx_for_blur: Option<usize> = None;
+                let mut active_sent = false;
                 let mut ordered_rects = Vec::with_capacity(mon_rects.len());
                 for &r in &mon_rects {
                     if r.left == active_bounds.left && r.top == active_bounds.top {
@@ -2707,46 +2720,32 @@ fn run_picker_loop(
                 }
                 for r in ordered_rects {
                     if let Some((p, arc_img)) = get_recent_visual_wallpaper(r) {
-                        if active_idx_for_blur.is_none() {
-                            let _ = sharp_tx.send((Arc::clone(&arc_img), Some(p), pos_mode));
+                        if !active_sent {
+                            let _ = sharp_tx.send((Arc::clone(&arc_img), Some(p)));
                             if let Some(ref w) = wake_c {
                                 w.signal();
                             }
-                            active_idx_for_blur = Some(decoded.len());
+                            active_sent = true;
                         }
                         decoded.push((r, arc_img));
                         continue;
                     }
                     if let Some(p) = get_wallpaper_for_monitor(r) {
-                        let decode_w = if active_idx_for_blur.is_none() {
-                            backdrop_decode_w
-                        } else {
-                            max_mon_w.min(1600)
-                        };
                         let img_opt = if let Some(ref session) = wic {
-                            session.decode_file(&p, decode_w)
+                            session.decode_file(&p, backdrop_decode_w)
                         } else {
-                            decode_image_file_wic(&p, decode_w)
+                            decode_image_file_wic(&p, backdrop_decode_w)
                         };
                         if let Some(img) = img_opt {
                             let arc_img = Arc::new(img);
-                            if active_idx_for_blur.is_none() {
-                                let _ = sharp_tx.send((Arc::clone(&arc_img), Some(p.clone()), pos_mode));
+                            if !active_sent {
+                                let _ = sharp_tx.send((Arc::clone(&arc_img), Some(p.clone())));
                                 if let Some(ref w) = wake_c {
                                     w.signal();
                                 }
-                                active_idx_for_blur = Some(decoded.len());
+                                active_sent = true;
                             }
                             decoded.push((r, arc_img));
-                        }
-                    }
-                }
-                if need_blur {
-                    if let Some(idx) = active_idx_for_blur {
-                        let blurred = blur_wallpaper_for_backdrop(&decoded[idx].1);
-                        let _ = blur_tx.send(blurred);
-                        if let Some(ref w) = wake_c {
-                            w.signal();
                         }
                     }
                 }
@@ -2755,14 +2754,9 @@ fn run_picker_loop(
                 }
             });
         };
-        if cfg.backdrop_mode != BackdropMode::Transparent || expected_local_wp_in_folder {
+        if expected_local_wp_in_folder {
             backdrop_worker_started = true;
-            spawn_backdrop_worker(
-                cfg.backdrop_mode,
-                sharp_tx.clone(),
-                blur_tx.clone(),
-                predecoded_old_slot.clone(),
-            );
+            spawn_backdrop_worker(sharp_tx.clone(), predecoded_old_slot.clone());
         }
 
         let predecoded_new_slot: Arc<Mutex<Option<PredecodedTransition>>> = Arc::new(Mutex::new(None));
@@ -2828,8 +2822,6 @@ fn run_picker_loop(
         let mut load_state = LoadState::Loading;
 
         let mut sharp_backdrop: Option<(ID3D11ShaderResourceView, u32, u32, u32, u32)> = None;
-        let mut blurred_backdrop: Option<(ID3D11ShaderResourceView, u32, u32, u32, u32)> = None;
-        let mut blur_worker_spawned = cfg.backdrop_mode == BackdropMode::Blurred && backdrop_worker_started;
         let mut active_desktop_wp_path: Option<PathBuf> = live_wp_on_open.clone();
         let mut open_focused_current_wp = false;
 
@@ -3260,11 +3252,9 @@ fn run_picker_loop(
                 last_clock_poll = Instant::now();
             }
 
-            // Upload sharp desktop wallpaper IMMEDIATELY when decoded (~12 ms -> smooth Open shrink!)
-            // and blurred backdrop on a subsequent frame (~25 ms later -> zero per-frame spike!).
+            // Upload sharp desktop wallpaper IMMEDIATELY when decoded (~12 ms -> smooth Open shrink!).
             if sharp_backdrop.is_none() {
-                if let Ok((sharp_img, wp_path, pos_mode)) = sharp_rx.try_recv() {
-                    wp_position = pos_mode;
+                if let Ok((sharp_img, wp_path)) = sharp_rx.try_recv() {
                     if let Some(srv) = create_texture_srv(&dev, &sharp_img) {
                         sharp_backdrop = Some((
                             srv,
@@ -3276,19 +3266,6 @@ fn run_picker_loop(
                         bg_dirty = true;
                     }
                     active_desktop_wp_path = wp_path;
-                }
-            } else if blurred_backdrop.is_none() {
-                if let Ok(blurred_img) = blur_rx.try_recv() {
-                    if let Some(srv) = create_texture_srv(&dev, &blurred_img) {
-                        blurred_backdrop = Some((
-                            srv,
-                            blurred_img.width,
-                            blurred_img.height,
-                            blurred_img.orig_width,
-                            blurred_img.orig_height,
-                        ));
-                        bg_dirty = true;
-                    }
                 }
             }
 
@@ -3464,11 +3441,8 @@ fn run_picker_loop(
                             open_focused_current_wp = !we_running;
                             if open_focused_current_wp && !backdrop_worker_started {
                                 backdrop_worker_started = true;
-                                blur_worker_spawned = cfg.backdrop_mode == BackdropMode::Blurred;
                                 spawn_backdrop_worker(
-                                    cfg.backdrop_mode,
                                     sharp_tx.clone(),
-                                    blur_tx.clone(),
                                     predecoded_old_slot.clone(),
                                 );
                             }
@@ -5098,53 +5072,6 @@ fn run_picker_loop(
                                     }
                                 }
                             }
-                            0x42 => {
-                                ignore_next_char = true;
-                                cfg.backdrop_mode = cfg.backdrop_mode.next();
-                                cfg.background_blur = cfg.backdrop_mode == BackdropMode::Blurred;
-                                if cfg.backdrop_mode != BackdropMode::Transparent && !backdrop_worker_started {
-                                    backdrop_worker_started = true;
-                                    blur_worker_spawned = cfg.backdrop_mode == BackdropMode::Blurred;
-                                    spawn_backdrop_worker(
-                                        cfg.backdrop_mode,
-                                        sharp_tx.clone(),
-                                        blur_tx.clone(),
-                                        predecoded_old_slot.clone(),
-                                    );
-                                } else if cfg.backdrop_mode == BackdropMode::Blurred
-                                    && blurred_backdrop.is_none()
-                                    && !blur_worker_spawned
-                                {
-                                    blur_worker_spawned = true;
-                                    let slot_c = predecoded_old_slot.clone();
-                                    let btx = blur_tx.clone();
-                                    let wake_c = bg_wake.clone();
-                                    let ab = mon.bounds;
-                                    std::thread::spawn(move || {
-                                        let src_img = slot_c.lock().ok().and_then(|g| {
-                                            g.as_ref().and_then(|list| {
-                                                list.iter()
-                                                    .find(|(r, _)| r.left == ab.left && r.top == ab.top)
-                                                    .or_else(|| list.first())
-                                                    .map(|(_, img)| Arc::clone(img))
-                                            })
-                                        });
-                                        if let Some(img) = src_img {
-                                            let _ = btx.send(blur_wallpaper_for_backdrop(&img));
-                                            if let Some(w) = wake_c {
-                                                w.signal();
-                                            }
-                                        }
-                                    });
-                                }
-                                queue_cfg_save(cfg, baseline_cfg);
-                                toast_text = format!(
-                                    "{} · {}",
-                                    tr(cfg.language, "Backdrop", "الخلفية"),
-                                    backdrop_label(cfg.language, cfg.backdrop_mode)
-                                );
-                                toast_until = Instant::now() + Duration::from_millis(1200);
-                            }
                             0x43 => {
                                 ignore_next_char = true;
                                 dismiss_spring.pos = cur_vis_alpha.clamp(0.05, 1.0);
@@ -5943,135 +5870,37 @@ fn run_picker_loop(
                 (open_ease * peek_hide, ch_open * dismiss_alpha * peek_hide)
             };
 
-            // Backdrop Pass (skipped cleanly once Expand reaches WaitDesktop / SoftReturn!)
+            // Unified solid/dimmed theme-aware backdrop pass (skipped once Expand reaches WaitDesktop / SoftReturn!)
             if backdrop_alpha > 0.002 {
-                match cfg.backdrop_mode {
-                    BackdropMode::Transparent => {
-                        let bg_cb = CardCB {
-                            viewport_size: [wf, hf],
-                            center_px: [wf * 0.5, hf * 0.5],
-                            half_size_px: [wf * 0.5, hf * 0.5],
-                            uv_scale: [1.0, 1.0],
-                            rotation_rad: 0.0,
-                            skew_x: 0.0,
-                            tilt_y: 0.0,
-                            corner_rad_px: 0.0,
-                            opacity: 0.28 * backdrop_alpha,
-                            border_px: 0.0,
-                            depth_dim: 1.0,
-                            shadow_strength: 0.0,
-                            border_color: [0.0; 4],
-                            pass_mode: 1.0,
-                            backdrop_dim: 0.0,
-                            uv_offset: [0.0, 0.0],
-                            wp_pos_mode: 0.0,
-                            light_pos_norm: [0.0, 0.0],
-                            sheen_strength: 0.0,
-                        };
-                        ctx.UpdateSubresource(&cb, 0, None, &bg_cb as *const _ as *const _, 0, 0);
-                        ctx.PSSetShaderResources(0, Some(&[Some(dummy_srv.clone())]));
-                        ctx.Draw(4, 0);
-                    }
-                    BackdropMode::Blurred => {
-                        if let Some((ref blur_srv, bw, bh, ow, oh)) = blurred_backdrop {
-                            let (uv_sc, uv_off, pos_mode) = backdrop_uv_for_windows_position(
-                                wp_position,
-                                mon,
-                                all_monitors,
-                                bw,
-                                bh,
-                                ow,
-                                oh,
-                            );
-                            let bg_cb = CardCB {
-                                viewport_size: [wf, hf],
-                                center_px: [wf * 0.5, hf * 0.5],
-                                half_size_px: [wf * 0.5, hf * 0.5],
-                                uv_scale: uv_sc,
-                                rotation_rad: 0.0,
-                                skew_x: 0.0,
-                                tilt_y: 0.0,
-                                corner_rad_px: 0.0,
-                                opacity: backdrop_alpha,
-                                border_px: 0.0,
-                                depth_dim: 1.0,
-                                shadow_strength: 0.0,
-                                border_color: [0.0; 4],
-                                pass_mode: 2.0,
-                                backdrop_dim: 0.38,
-                                uv_offset: uv_off,
-                                wp_pos_mode: pos_mode,
-                                light_pos_norm: [0.0, 0.0],
-                            sheen_strength: 0.0,
-                            };
-                            ctx.UpdateSubresource(&cb, 0, None, &bg_cb as *const _ as *const _, 0, 0);
-                            ctx.PSSetShaderResources(0, Some(&[Some(blur_srv.clone())]));
-                            ctx.Draw(4, 0);
-                        } else {
-                            let bg_cb = CardCB {
-                                viewport_size: [wf, hf],
-                                center_px: [wf * 0.5, hf * 0.5],
-                                half_size_px: [wf * 0.5, hf * 0.5],
-                                uv_scale: [1.0, 1.0],
-                                rotation_rad: 0.0,
-                                skew_x: 0.0,
-                                tilt_y: 0.0,
-                                corner_rad_px: 0.0,
-                                opacity: 0.38 * backdrop_alpha,
-                                border_px: 0.0,
-                                depth_dim: 1.0,
-                                shadow_strength: 0.0,
-                                border_color: [0.0; 4],
-                                pass_mode: 1.0,
-                                backdrop_dim: 0.0,
-                                uv_offset: [0.0, 0.0],
-                                wp_pos_mode: 0.0,
-                                light_pos_norm: [0.0, 0.0],
-                            sheen_strength: 0.0,
-                            };
-                            ctx.UpdateSubresource(&cb, 0, None, &bg_cb as *const _ as *const _, 0, 0);
-                            ctx.PSSetShaderResources(0, Some(&[Some(dummy_srv.clone())]));
-                            ctx.Draw(4, 0);
-                        }
-                    }
-                    BackdropMode::Wallpaper => {
-                        if let Some((ref sharp_srv, sw, sh, ow, oh)) = sharp_backdrop {
-                            let (uv_sc, uv_off, pos_mode) = backdrop_uv_for_windows_position(
-                                wp_position,
-                                mon,
-                                all_monitors,
-                                sw,
-                                sh,
-                                ow,
-                                oh,
-                            );
-                            let bg_cb = CardCB {
-                                viewport_size: [wf, hf],
-                                center_px: [wf * 0.5, hf * 0.5],
-                                half_size_px: [wf * 0.5, hf * 0.5],
-                                uv_scale: uv_sc,
-                                rotation_rad: 0.0,
-                                skew_x: 0.0,
-                                tilt_y: 0.0,
-                                corner_rad_px: 0.0,
-                                opacity: backdrop_alpha,
-                                border_px: 0.0,
-                                depth_dim: 1.0,
-                                shadow_strength: 0.0,
-                                border_color: [0.0; 4],
-                                pass_mode: 2.0,
-                                backdrop_dim: 0.0,
-                                uv_offset: uv_off,
-                                wp_pos_mode: pos_mode,
-                                light_pos_norm: [0.0, 0.0],
-                            sheen_strength: 0.0,
-                            };
-                            ctx.UpdateSubresource(&cb, 0, None, &bg_cb as *const _ as *const _, 0, 0);
-                            ctx.PSSetShaderResources(0, Some(&[Some(sharp_srv.clone())]));
-                            ctx.Draw(4, 0);
-                        }
-                    }
-                }
+                let bg_cb = CardCB {
+                    viewport_size: [wf, hf],
+                    center_px: [wf * 0.5, hf * 0.5],
+                    half_size_px: [wf * 0.5, hf * 0.5],
+                    uv_scale: [1.0, 1.0],
+                    rotation_rad: 0.0,
+                    skew_x: 0.0,
+                    tilt_y: 0.0,
+                    corner_rad_px: 0.0,
+                    opacity: chrome_theme.backdrop_alpha * backdrop_alpha,
+                    border_px: 0.0,
+                    depth_dim: 1.0,
+                    shadow_strength: 0.0,
+                    border_color: [
+                        chrome_theme.backdrop_rgb[0],
+                        chrome_theme.backdrop_rgb[1],
+                        chrome_theme.backdrop_rgb[2],
+                        1.0,
+                    ],
+                    pass_mode: 1.0,
+                    backdrop_dim: 0.0,
+                    uv_offset: [0.0, 0.0],
+                    wp_pos_mode: 0.0,
+                    light_pos_norm: [0.0, 0.0],
+                    sheen_strength: 0.0,
+                };
+                ctx.UpdateSubresource(&cb, 0, None, &bg_cb as *const _ as *const _, 0, 0);
+                ctx.PSSetShaderResources(0, Some(&[Some(dummy_srv.clone())]));
+                ctx.Draw(4, 0);
             }
 
             // Card Pass: either Signature Moment 3 (Expand) or Carousel (Open / Scroll / Hover).
@@ -6514,21 +6343,15 @@ fn run_picker_loop(
 
             // Direct2D / DirectWrite crisp chrome pass (skipped completely once Expand fades chrome out).
             if chrome_alpha > 0.01 {
-            let is_dimmed_backdrop = cfg.backdrop_mode == BackdropMode::Blurred;
-            let surface_alpha = if is_dimmed_backdrop {
-                chrome_theme.surface_alpha_dim
-            } else {
-                chrome_theme.surface_alpha_clear
-            };
-            let shadow_strength = if is_dimmed_backdrop { 0.42 } else { 0.64 };
+            let shadow_strength = chrome_theme.shadow_alpha;
             let open_ease = chrome_alpha;
-            brush_surface.SetColor(&D2D1_COLOR_F { r: chrome_theme.surface.0, g: chrome_theme.surface.1, b: chrome_theme.surface.2, a: surface_alpha * open_ease });
+            brush_surface.SetColor(&D2D1_COLOR_F { r: chrome_theme.surface.0, g: chrome_theme.surface.1, b: chrome_theme.surface.2, a: chrome_theme.surface_alpha * open_ease });
             brush_border.SetColor(&D2D1_COLOR_F { r: chrome_theme.border.0, g: chrome_theme.border.1, b: chrome_theme.border.2, a: chrome_theme.border_alpha * open_ease });
-            brush_text.SetColor(&D2D1_COLOR_F { r: RGB_TEXT.0, g: RGB_TEXT.1, b: RGB_TEXT.2, a: 0.98 * open_ease });
-            brush_muted.SetColor(&D2D1_COLOR_F { r: RGB_MUTED.0, g: RGB_MUTED.1, b: RGB_MUTED.2, a: 0.92 * open_ease });
+            brush_text.SetColor(&D2D1_COLOR_F { r: chrome_theme.text.0, g: chrome_theme.text.1, b: chrome_theme.text.2, a: 0.98 * open_ease });
+            brush_muted.SetColor(&D2D1_COLOR_F { r: chrome_theme.muted.0, g: chrome_theme.muted.1, b: chrome_theme.muted.2, a: 0.92 * open_ease });
             brush_accent.SetColor(&D2D1_COLOR_F { r: cur_accent[0], g: cur_accent[1], b: cur_accent[2], a: 0.90 * open_ease });
             brush_accent_fill.SetColor(&D2D1_COLOR_F { r: cur_accent[0], g: cur_accent[1], b: cur_accent[2], a: 0.24 * open_ease });
-            brush_hover_fill.SetColor(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: chrome_theme.hover_alpha * open_ease });
+            brush_hover_fill.SetColor(&D2D1_COLOR_F { r: chrome_theme.hover_rgb.0, g: chrome_theme.hover_rgb.1, b: chrome_theme.hover_rgb.2, a: chrome_theme.hover_alpha * open_ease });
 
             d2d_rt.BeginDraw();
 
@@ -6590,7 +6413,7 @@ fn run_picker_loop(
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
             }
-            brush_surface.SetColor(&D2D1_COLOR_F { r: chrome_theme.surface.0, g: chrome_theme.surface.1, b: chrome_theme.surface.2, a: surface_alpha * open_ease });
+            brush_surface.SetColor(&D2D1_COLOR_F { r: chrome_theme.surface.0, g: chrome_theme.surface.1, b: chrome_theme.surface.2, a: chrome_theme.surface_alpha * open_ease });
 
             // 1. Centered top clock header: large spaced day name, date, time with soft shadow.
             let day_w: Vec<u16> = clock_header.0.encode_utf16().collect();
@@ -7551,7 +7374,6 @@ fn run_picker_loop(
         drop(hints_we);
         drop(expand_state);
         drop(sharp_backdrop);
-        drop(blurred_backdrop);
         drop(all_items);
         drop(brush_surface);
         drop(brush_border);
@@ -7679,71 +7501,6 @@ struct PickerLayout {
     stage_top: f32,
     stage_bottom: f32,
     stage_avail_h: f32,
-}
-
-/// Maps Windows' active `IDesktopWallpaper::GetPosition()` mode to exact HLSL `(uv_scale, uv_offset, wp_pos_mode)`
-/// so full-monitor `Blurred` and `Wallpaper` backdrops match Explorer's wallpaper pixel-for-pixel.
-fn backdrop_uv_for_windows_position(
-    pos: DesktopWallpaperPosition,
-    mon: MonitorRect,
-    all_monitors: &[MonitorRect],
-    img_w: u32,
-    img_h: u32,
-    orig_w: u32,
-    orig_h: u32,
-) -> ([f32; 2], [f32; 2], f32) {
-    let mw = mon.width().max(1) as f32;
-    let mh = mon.height().max(1) as f32;
-    let iw = img_w.max(1) as f32;
-    let ih = img_h.max(1) as f32;
-    let ow = orig_w.max(img_w).max(1) as f32;
-    let oh = orig_h.max(img_h).max(1) as f32;
-    let sa = mw / mh;
-    let ia = iw / ih;
-
-    let (base_sc, base_off, pos_mode) = match pos {
-        DesktopWallpaperPosition::Fill => (uv_scale_uniform_to_fill(mon.width() as u32, mon.height() as u32, img_w, img_h), [0.0, 0.0], 0.0),
-        DesktopWallpaperPosition::Stretch => ([1.0, 1.0], [0.0, 0.0], 0.0),
-        DesktopWallpaperPosition::Fit => {
-            let uv = if ia > sa { [1.0, ia / sa] } else { [sa / ia, 1.0] };
-            (uv, [0.0, 0.0], 1.0)
-        }
-        DesktopWallpaperPosition::Center => ([mw / ow, mh / oh], [0.0, 0.0], 1.0),
-        DesktopWallpaperPosition::Tile => ([mw / ow, mh / oh], [0.0, 0.0], 2.0),
-        DesktopWallpaperPosition::Span => {
-            let min_x = all_monitors.iter().map(|m| m.bounds.left).min().unwrap_or(mon.bounds.left);
-            let min_y = all_monitors.iter().map(|m| m.bounds.top).min().unwrap_or(mon.bounds.top);
-            let max_x = all_monitors.iter().map(|m| m.bounds.right).max().unwrap_or(mon.bounds.right);
-            let max_y = all_monitors.iter().map(|m| m.bounds.bottom).max().unwrap_or(mon.bounds.bottom);
-            let vw = (max_x - min_x).max(1) as f32;
-            let vh = (max_y - min_y).max(1) as f32;
-            let fill = uv_scale_uniform_to_fill(vw as u32, vh as u32, img_w, img_h);
-            let mon_cx_frac = ((mon.bounds.left - min_x) as f32 + mw * 0.5) / vw - 0.5;
-            let mon_cy_frac = ((mon.bounds.top - min_y) as f32 + mh * 0.5) / vh - 0.5;
-            ([fill[0] * (mw / vw), fill[1] * (mh / vh)], [mon_cx_frac * fill[0], mon_cy_frac * fill[1]], 0.0)
-        }
-    };
-    // Map `mon.work` sub-rect into `mon.bounds` so work-area backdrop aligns pixel-for-pixel!
-    let sub_ox = (mon.work.left - mon.bounds.left) as f32 / mw;
-    let sub_oy = (mon.work.top - mon.bounds.top) as f32 / mh;
-    let sub_sx = (mon.work.right - mon.work.left).max(1) as f32 / mw;
-    let sub_sy = (mon.work.bottom - mon.work.top).max(1) as f32 / mh;
-    if pos_mode > 1.5 {
-        // Tile mode uses `frac(rawUv * UvScale + UvOffset)`
-        (
-            [base_sc[0] * sub_sx, base_sc[1] * sub_sy],
-            [base_off[0] + sub_ox * base_sc[0], base_off[1] + sub_oy * base_sc[1]],
-            pos_mode,
-        )
-    } else {
-        let shift_x = (sub_ox + 0.5 * sub_sx - 0.5) * base_sc[0];
-        let shift_y = (sub_oy + 0.5 * sub_sy - 0.5) * base_sc[1];
-        (
-            [base_sc[0] * sub_sx, base_sc[1] * sub_sy],
-            [base_off[0] + shift_x, base_off[1] + shift_y],
-            pos_mode,
-        )
-    }
 }
 
 /// Computes strictly non-overlapping responsive layout rects inside a monitor's safe work area.
@@ -8479,13 +8236,6 @@ pub fn self_test_directcomposition() -> Result<[u8; 4], String> {
             return Err(format!("Outside card was not transparent BGRA={corner_bgra:?}"));
         }
 
-        // Also test cached blurred backdrop pass (PassMode = 2.0) on offscreen texture!
-        let blurred = blur_wallpaper_for_backdrop(&test_img);
-        if blurred.width < 16 || blurred.height < 16 {
-            return Err(format!("Blurred backdrop size unexpected: {}x{}", blurred.width, blurred.height));
-        }
-        let blur_srv = create_texture_srv(&dev, &blurred).ok_or("blur SRV failed")?;
-
         let cls = to_wide_null("WallFlowRustSelfTestDComp");
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let arrow = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
@@ -8577,9 +8327,10 @@ pub fn self_test_directcomposition() -> Result<[u8; 4], String> {
             .CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)
             .map_err(|e| format!("CreateSolidColorBrush: {e}"))?;
 
-        let blur_cb = CardCB {
-            pass_mode: 2.0,
-            backdrop_dim: 0.52,
+        let dim_cb = CardCB {
+            pass_mode: 1.0,
+            opacity: 0.86,
+            border_color: [11.0 / 255.0, 12.0 / 255.0, 15.0 / 255.0, 1.0],
             ..card_cb
         };
         for _ in 0..2 {
@@ -8593,8 +8344,8 @@ pub fn self_test_directcomposition() -> Result<[u8; 4], String> {
             ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
             ctx.VSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
             ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
-            ctx.UpdateSubresource(&cb, 0, None, &blur_cb as *const _ as *const _, 0, 0);
-            ctx.PSSetShaderResources(0, Some(&[Some(blur_srv.clone())]));
+            ctx.UpdateSubresource(&cb, 0, None, &dim_cb as *const _ as *const _, 0, 0);
+            ctx.PSSetShaderResources(0, Some(&[Some(test_srv.clone())]));
             ctx.Draw(4, 0);
             ctx.UpdateSubresource(&cb, 0, None, &card_cb as *const _ as *const _, 0, 0);
             ctx.PSSetShaderResources(0, Some(&[Some(test_srv.clone())]));
