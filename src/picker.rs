@@ -1121,6 +1121,14 @@ fn is_supported_image_ext(path: &std::path::Path) -> bool {
         .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "bmp" | "webp" | "jfif"))
 }
 
+fn existing_history_paths(history: &[String]) -> Vec<PathBuf> {
+    history
+        .iter()
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .collect()
+}
+
 fn classify_dropped_paths(paths: &[PathBuf]) -> Option<DropAction> {
     for p in paths {
         if p.is_dir() {
@@ -4668,6 +4676,11 @@ fn run_picker_loop(
                                 ignore_next_char = true;
                                 if history_view {
                                     history_view = false;
+                                    is_searching = false;
+                                    search_query.clear();
+                                    favorites_only = false;
+                                    active_mood = ColorMood::All;
+                                    active_collection = None;
                                     all_items.clear();
                                     filtered_indices.clear();
                                     scroll_spring.snap(0.0);
@@ -4676,11 +4689,7 @@ fn run_picker_loop(
                                     toast_text = tr(cfg.language, "Back to folder", "العودة للمجلد").into();
                                     toast_until = Instant::now() + Duration::from_millis(1100);
                                 } else {
-                                    let paths: Vec<PathBuf> = cfg
-                                        .wallpaper_history
-                                        .iter()
-                                        .map(PathBuf::from)
-                                        .collect();
+                                    let paths = existing_history_paths(&cfg.wallpaper_history);
                                     if paths.is_empty() {
                                         toast_text = tr(
                                             cfg.language,
@@ -4691,6 +4700,11 @@ fn run_picker_loop(
                                         toast_until = Instant::now() + Duration::from_millis(1300);
                                     } else {
                                         history_view = true;
+                                        is_searching = false;
+                                        search_query.clear();
+                                        favorites_only = false;
+                                        active_mood = ColorMood::All;
+                                        active_collection = None;
                                         active_gen = source_gen.fetch_add(1, Ordering::AcqRel) + 1;
                                         all_items.clear();
                                         for path in paths {
@@ -4783,6 +4797,15 @@ fn run_picker_loop(
                                             active_collection.as_deref(),
                                             &mut filtered_indices,
                                         );
+                                        if filtered_indices.is_empty() {
+                                            scroll_spring.snap(0.0);
+                                        } else {
+                                            let clamped = scroll_spring
+                                                .target
+                                                .round()
+                                                .clamp(0.0, (filtered_indices.len() - 1) as f32);
+                                            scroll_spring.set_target(clamped);
+                                        }
                                     }
                                 } else {
                                     let next_col = match active_collection.as_deref() {
@@ -5128,7 +5151,7 @@ fn run_picker_loop(
                         //   immediately enters search mode and filters live without requiring a click or '/'.
                         let reserved_single = matches!(
                             ch.to_ascii_lowercase(),
-                            ' ' | 'a' | 'd' | 's' | 't' | 'w' | 'o' | 'm' | 'v' | 'q' | 'r' | 'b' | 'c' | 'z' | '1' | '2' | '/' | 'u' | 'n' | 'p' | '[' | ']'
+                            ' ' | 'a' | 'd' | 's' | 't' | 'w' | 'o' | 'm' | 'v' | 'q' | 'r' | 'c' | 'z' | '1' | '2' | '/' | 'u' | 'n' | 'p' | '[' | ']'
                         );
                         if !is_searching {
                             if reserved_single || folders_open {
@@ -5159,6 +5182,11 @@ fn run_picker_loop(
                                 queue_cfg_save(cfg, baseline_cfg);
                                 history_view = false;
                                 folders_open = false;
+                                is_searching = false;
+                                search_query.clear();
+                                favorites_only = false;
+                                active_mood = ColorMood::All;
+                                active_collection = None;
                                 all_items.clear();
                                 filtered_indices.clear();
                                 scroll_spring.snap(0.0);
@@ -8646,5 +8674,22 @@ mod tests {
             first_run_guide_step(1, AppLanguage::English).unwrap().0,
             first_run_guide_step(1, AppLanguage::Arabic).unwrap().0
         );
+    }
+
+    #[test]
+    fn history_loader_skips_deleted_or_missing_files() {
+        let dir = std::env::temp_dir().join(format!("tayf_hist_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("live.jpg");
+        let missing = dir.join("deleted.jpg");
+        std::fs::write(&existing, b"jpg").unwrap();
+
+        let kept = existing_history_paths(&[
+            missing.to_string_lossy().into_owned(),
+            existing.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(kept, vec![existing]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
