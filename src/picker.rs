@@ -1019,6 +1019,7 @@ enum PaletteCommandId {
     ToggleLanguage,
     FullPreviewCurrent,
     ExportPaletteJson,
+    NextProfile,
 }
 
 struct PaletteCommand {
@@ -1113,6 +1114,13 @@ const PALETTE_COMMANDS: &[PaletteCommand] = &[
         title_ar: "تصدير لوحة ألوان الخلفية كـ JSON",
         shortcut: "",
         keywords: "palette export json colors terminal scheme لوحة ألوان تصدير",
+    },
+    PaletteCommand {
+        id: PaletteCommandId::NextProfile,
+        title_en: "Switch wallpaper profile",
+        title_ar: "تبديل ملف التعريف",
+        shortcut: "",
+        keywords: "profile workspace preset folder transition accent بروفايل ملف تعريف",
     },
     PaletteCommand {
         id: PaletteCommandId::ToggleHints,
@@ -5865,6 +5873,32 @@ fn run_picker_loop(
                         };
                         toast_until = Instant::now() + Duration::from_millis(1200);
                         bg_dirty = true;
+                    }
+                    PaletteCommandId::NextProfile => {
+                        if !cfg.feature_profiles || cfg.profiles.is_empty() {
+                            toast_text = tr(
+                                cfg.language,
+                                "Add profiles in Settings -> Appearance",
+                                "أضف ملفات تعريف من الإعدادات ← المظهر",
+                            )
+                            .into();
+                            toast_until = Instant::now() + Duration::from_millis(1600);
+                        } else if let Some(prof_name) = cfg.cycle_next_profile() {
+                            queue_cfg_save(cfg, baseline_cfg);
+                            accent_spring.set_target(cfg.accent_preset.picker_rgba_f32());
+                            history_view = false;
+                            all_items.clear();
+                            filtered_indices.clear();
+                            scroll_spring.snap(0.0);
+                            load_state = LoadState::Loading;
+                            active_gen = start_source_load(cfg, None, wh_page, &source_gen, &src_tx);
+                            toast_text = format!(
+                                "{} · {prof_name}",
+                                tr(cfg.language, "Profile", "ملف التعريف")
+                            );
+                            toast_until = Instant::now() + Duration::from_millis(1400);
+                            bg_dirty = true;
+                        }
                     }
                     PaletteCommandId::OpenSettings => {
                         request_close(

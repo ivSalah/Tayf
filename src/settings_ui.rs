@@ -202,6 +202,7 @@ struct SettingsApp {
     palette_ok: Option<bool>,
     hotkey_probe_picker: Option<bool>,
     hotkey_probe_random: Option<bool>,
+    new_profile_name: String,
 }
 
 pub fn run_settings_window() {
@@ -293,6 +294,7 @@ pub fn run_settings_window() {
                 palette_ok: None,
                 hotkey_probe_picker: None,
                 hotkey_probe_random: None,
+                new_profile_name: String::new(),
             }))
         }),
     );
@@ -2397,6 +2399,166 @@ impl SettingsApp {
                                 .size(TypeScale::CAPTION)
                                 .color(col),
                         );
+                    }
+                }
+            });
+        }
+
+        if settings_card_matches(
+            query,
+            "profiles profile folder transition accent workspace presets switch بروفايل ملف تعريف مجلد انتقال لون",
+        ) {
+            Self::show_card(ui, pal, |ui| {
+                Self::card_header(
+                    ui,
+                    pal,
+                    lang,
+                    &ui_tr(lang, "Profiles", "ملفات التعريف"),
+                    &ui_tr_wrap(
+                        lang,
+                        "Bundle a wallpaper folder, transition effect, and spectral accent into one-click profiles.",
+                        "اجمع مجلد الخلفيات وتأثير الانتقال واللون الطيفي في ملفات تعريف سريعة بضغطة زر.",
+                        66,
+                    ),
+                );
+                let mut prof_on = self.cfg.feature_profiles;
+                if self.toggle_row(
+                    ui,
+                    pal,
+                    &ui_tr(lang, "Enable wallpaper profiles", "تفعيل ملفات التعريف"),
+                    &ui_tr(
+                        lang,
+                        "Off by default. Switch profiles here or via the picker Command Palette.",
+                        "مغلق افتراضيا. بدّل الملفات من هنا أو من لوحة أوامر طيف.",
+                    ),
+                    &mut prof_on,
+                    dt,
+                    needs_repaint,
+                ) {
+                    self.cfg.feature_profiles = prof_on;
+                    dirty = true;
+                }
+
+                if self.cfg.feature_profiles {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let fw = (ui.available_width() - 166.0).max(160.0);
+                        let resp = Self::text_field(
+                            ui,
+                            &mut self.new_profile_name,
+                            &ui_tr(lang, "Profile name (e.g. Work, Night)...", "اسم الملف (مثل: عمل، ليل)..."),
+                            fw,
+                        );
+                        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if Self::action_button(
+                            ui,
+                            pal,
+                            &ui_tr(lang, "Save current", "حفظ الحالي"),
+                            148.0,
+                        )
+                        .clicked()
+                            || enter
+                        {
+                            let nm = self.new_profile_name.trim().to_string();
+                            if self.cfg.upsert_profile_from_current(&nm) {
+                                self.new_profile_name.clear();
+                                dirty = true;
+                            }
+                        }
+                    });
+
+                    if self.cfg.profiles.is_empty() {
+                        ui.label(
+                            egui::RichText::new(ui_tr(
+                                lang,
+                                "No profiles saved yet. Name your current folder + transition + accent above.",
+                                "لا توجد ملفات تعريف محفوظة بعد. احفظ إعدادك الحالي بالأعلى.",
+                            ))
+                            .size(TypeScale::CAPTION)
+                            .color(pal.muted),
+                        );
+                    } else {
+                        ui.add_space(6.0);
+                        let profiles_snap = self.cfg.profiles.clone();
+                        let mut to_apply: Option<String> = None;
+                        let mut to_delete: Option<String> = None;
+                        for prof in &profiles_snap {
+                            let is_active = self.cfg.active_profile.eq_ignore_ascii_case(&prof.name);
+                            let ([r, g, b], _) = if pal.is_light {
+                                prof.accent_preset.rgb_pair_light()
+                            } else {
+                                prof.accent_preset.rgb_pair()
+                            };
+                            let sw_col = egui::Color32::from_rgb(r, g, b);
+                            let short_dir = Path::new(&prof.folder)
+                                .file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| prof.folder.clone());
+                            egui::Frame::none()
+                                .fill(if is_active { pal.accent_soft } else { pal.well })
+                                .stroke(egui::Stroke::new(
+                                    if is_active { 1.3_f32 } else { 1.0_f32 },
+                                    if is_active { pal.accent } else { pal.border },
+                                ))
+                                .rounding(egui::Rounding::same(CONTROL_RADIUS))
+                                .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let (dot_r, _) = ui.allocate_exact_size(
+                                            egui::vec2(12.0, 12.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(dot_r.center(), 5.0, sw_col);
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(shape_ar_for_egui(&prof.name))
+                                                    .family(egui::FontFamily::Name("semibold".into()))
+                                                    .size(13.5)
+                                                    .color(pal.text),
+                                            );
+                                            let meta = format!(
+                                                "{short_dir} · {} · {}",
+                                                transition_label(lang, prof.transition),
+                                                accent_preset_label(lang, prof.accent_preset),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(shape_ar_for_egui(&meta))
+                                                    .size(11.5)
+                                                    .color(pal.muted),
+                                            );
+                                        });
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if Self::action_button(ui, pal, "×", 36.0).clicked() {
+                                                    to_delete = Some(prof.name.clone());
+                                                }
+                                                let apply_lbl = if is_active {
+                                                    ui_tr(lang, "Active", "نشط")
+                                                } else {
+                                                    ui_tr(lang, "Apply", "تطبيق")
+                                                };
+                                                if Self::choice_chip(ui, pal, is_active, &apply_lbl)
+                                                    .clicked()
+                                                {
+                                                    to_apply = Some(prof.name.clone());
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            ui.add_space(4.0);
+                        }
+                        if let Some(name) = to_apply {
+                            if self.cfg.apply_profile(&name) {
+                                dirty = true;
+                            }
+                        }
+                        if let Some(name) = to_delete {
+                            if self.cfg.remove_profile(&name) {
+                                dirty = true;
+                            }
+                        }
                     }
                 }
             });

@@ -788,6 +788,27 @@ pub struct SavedWindowsAccent {
     pub explorer_accent_palette: Option<Vec<u8>>,
 }
 
+/// Named workspace profile bundling a wallpaper folder, transition effect, and spectral accent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WallpaperProfile {
+    pub name: String,
+    pub folder: String,
+    pub transition: TransitionKind,
+    pub accent_preset: AccentPreset,
+}
+
+impl Default for WallpaperProfile {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            folder: String::new(),
+            transition: TransitionKind::Expand,
+            accent_preset: AccentPreset::SpectralIndigo,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -876,6 +897,8 @@ pub struct AppConfig {
     pub feature_command_palette: bool,
     /// Opt-in: enable custom global hotkey editing with live conflict detection.
     pub feature_custom_hotkeys: bool,
+    /// Opt-in: named profiles bundling folder, transition effect, and accent preset.
+    pub feature_profiles: bool,
     /// Opt-in: match the Windows accent color to each applied wallpaper (restorable).
     pub feature_accent_sync: bool,
     /// Exact original Windows accent registry values, captured once before the first sync.
@@ -887,6 +910,8 @@ pub struct AppConfig {
     pub collections: Vec<String>,
     pub wallpaper_tags: BTreeMap<String, Vec<String>>,
     pub wallpaper_history: Vec<String>,
+    pub profiles: Vec<WallpaperProfile>,
+    pub active_profile: String,
     pub last_wallpaper: String,
     pub previous_wallpaper: String,
     pub last_we_wallpaper: String,
@@ -969,12 +994,15 @@ impl Default for AppConfig {
             feature_full_preview: false,
             feature_command_palette: false,
             feature_custom_hotkeys: false,
+            feature_profiles: false,
             feature_accent_sync: false,
             saved_windows_accent: None,
             favorites: Vec::new(),
             collections: Vec::new(),
             wallpaper_tags: BTreeMap::new(),
             wallpaper_history: Vec::new(),
+            profiles: Vec::new(),
+            active_profile: String::new(),
             last_wallpaper: String::new(),
             previous_wallpaper: String::new(),
             last_we_wallpaper: String::new(),
@@ -1244,6 +1272,79 @@ impl AppConfig {
     pub fn remove_saved_folder(&mut self, folder: &str) {
         self.saved_folders
             .retain(|f| !f.eq_ignore_ascii_case(folder));
+    }
+
+    /// Saves or updates a named profile from the current `(wallpaper_folder, transition, accent_preset)`.
+    pub fn upsert_profile_from_current(&mut self, raw_name: &str) -> bool {
+        let name = raw_name.trim();
+        if name.is_empty() || name.chars().count() > 32 {
+            return false;
+        }
+        let prof = WallpaperProfile {
+            name: name.to_string(),
+            folder: self.wallpaper_folder.clone(),
+            transition: self.transition,
+            accent_preset: self.accent_preset,
+        };
+        if let Some(existing) = self
+            .profiles
+            .iter_mut()
+            .find(|p| p.name.eq_ignore_ascii_case(name))
+        {
+            *existing = prof;
+        } else {
+            if self.profiles.len() >= 12 {
+                return false;
+            }
+            self.profiles.push(prof);
+        }
+        self.active_profile = name.to_string();
+        true
+    }
+
+    /// Applies a saved profile (folder + transition + spectral accent) atomically.
+    pub fn apply_profile(&mut self, name: &str) -> bool {
+        let Some(prof) = self
+            .profiles
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(name))
+            .cloned()
+        else {
+            return false;
+        };
+        if !prof.folder.trim().is_empty() {
+            self.wallpaper_folder = prof.folder.clone();
+            self.remember_folder(&prof.folder);
+        }
+        self.source_mode = SourceMode::Local;
+        self.transition = prof.transition;
+        self.accent_preset = prof.accent_preset;
+        self.active_profile = prof.name;
+        true
+    }
+
+    pub fn remove_profile(&mut self, name: &str) -> bool {
+        let before = self.profiles.len();
+        self.profiles.retain(|p| !p.name.eq_ignore_ascii_case(name));
+        if self.active_profile.eq_ignore_ascii_case(name) {
+            self.active_profile.clear();
+        }
+        self.profiles.len() != before
+    }
+
+    /// Cycles to the next saved profile and applies it, returning its name.
+    pub fn cycle_next_profile(&mut self) -> Option<String> {
+        if self.profiles.is_empty() {
+            return None;
+        }
+        let next_idx = self
+            .profiles
+            .iter()
+            .position(|p| p.name.eq_ignore_ascii_case(&self.active_profile))
+            .map(|i| (i + 1) % self.profiles.len())
+            .unwrap_or(0);
+        let name = self.profiles[next_idx].name.clone();
+        self.apply_profile(&name).then_some(name)
     }
 
     /// Exports full user settings as formatted JSON with ALL secrets (`wallhaven_api_key`,
@@ -1615,5 +1716,39 @@ mod tests {
         assert_eq!(cfg.settings_theme, SettingsTheme::Dark);
         assert_eq!(cfg.backdrop_mode, BackdropMode::Dimmed);
         assert_eq!(cfg.transition, TransitionKind::Ripple);
+    }
+
+    #[test]
+    fn profiles_save_apply_cycle_and_remove_cleanly() {
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.feature_profiles, "profiles must be OFF by default");
+
+        cfg.wallpaper_folder = r"C:\Walls\Work".into();
+        cfg.transition = TransitionKind::Expand;
+        cfg.accent_preset = AccentPreset::SpectralIndigo;
+        assert!(cfg.upsert_profile_from_current("Work"));
+
+        cfg.wallpaper_folder = r"C:\Walls\Gaming".into();
+        cfg.transition = TransitionKind::Ripple;
+        cfg.accent_preset = AccentPreset::RoseSunset;
+        assert!(cfg.upsert_profile_from_current("Gaming"));
+        assert_eq!(cfg.profiles.len(), 2);
+
+        // Apply Work profile -> restores folder, transition, and accent
+        assert!(cfg.apply_profile("work"));
+        assert_eq!(cfg.wallpaper_folder, r"C:\Walls\Work");
+        assert_eq!(cfg.transition, TransitionKind::Expand);
+        assert_eq!(cfg.accent_preset, AccentPreset::SpectralIndigo);
+        assert_eq!(cfg.active_profile, "Work");
+
+        // Cycle advances to Gaming
+        assert_eq!(cfg.cycle_next_profile().as_deref(), Some("Gaming"));
+        assert_eq!(cfg.transition, TransitionKind::Ripple);
+        assert_eq!(cfg.accent_preset, AccentPreset::RoseSunset);
+
+        // Remove active profile clears active_profile cleanly
+        assert!(cfg.remove_profile("Gaming"));
+        assert!(cfg.active_profile.is_empty());
+        assert_eq!(cfg.profiles.len(), 1);
     }
 }
