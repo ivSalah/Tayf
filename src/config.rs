@@ -870,6 +870,8 @@ pub struct AppConfig {
     pub feature_drag_drop: bool,
     /// Opt-in: extract a color palette from the active wallpaper & export as JSON or Windows Terminal scheme.
     pub feature_palette_export: bool,
+    /// Opt-in: Enter opens a full-screen preview before applying; press Enter again to apply or Esc to restore.
+    pub feature_full_preview: bool,
     /// Opt-in: match the Windows accent color to each applied wallpaper (restorable).
     pub feature_accent_sync: bool,
     /// Exact original Windows accent registry values, captured once before the first sync.
@@ -960,6 +962,7 @@ impl Default for AppConfig {
             feature_history: false,
             feature_drag_drop: false,
             feature_palette_export: false,
+            feature_full_preview: false,
             feature_accent_sync: false,
             saved_windows_accent: None,
             favorites: Vec::new(),

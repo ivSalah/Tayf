@@ -4609,6 +4609,23 @@ impl SettingsApp {
                     self.cfg.feature_peek = f_peek;
                     dirty = true;
                 }
+                let mut f_full_preview = self.cfg.feature_full_preview;
+                if self.toggle_row(
+                    ui,
+                    pal,
+                    &ui_tr(lang, "Full preview before applying", "معاينة كاملة قبل التطبيق"),
+                    &ui_tr(
+                        lang,
+                        "Enter previews full screen first; press Enter again to apply or Esc to restore.",
+                        "يفتح Enter معاينة بملء الشاشة أولاً؛ اضغط Enter مجدداً للتطبيق أو Esc للاستعادة.",
+                    ),
+                    &mut f_full_preview,
+                    dt,
+                    needs_repaint,
+                ) {
+                    self.cfg.feature_full_preview = f_full_preview;
+                    dirty = true;
+                }
                 let mut f_undo = self.cfg.feature_undo;
                 if self.toggle_row(
                     ui,

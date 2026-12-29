@@ -950,6 +950,58 @@ enum ExpandPhase {
     SoftReturn,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FullPreviewState {
+    Inactive,
+    Previewing { item_idx: usize, path: PathBuf },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FullPreviewAction {
+    EnteredPreview,
+    ConfirmApply,
+    Restored,
+    Ignored,
+}
+
+impl FullPreviewState {
+    fn is_active(&self) -> bool {
+        matches!(self, Self::Previewing { .. })
+    }
+
+    fn on_select(&mut self, enabled: bool, item_idx: usize, path: PathBuf) -> FullPreviewAction {
+        if !enabled {
+            *self = Self::Inactive;
+            return FullPreviewAction::ConfirmApply;
+        }
+        match self {
+            Self::Inactive => {
+                *self = Self::Previewing { item_idx, path };
+                FullPreviewAction::EnteredPreview
+            }
+            Self::Previewing { .. } => {
+                *self = Self::Inactive;
+                FullPreviewAction::ConfirmApply
+            }
+        }
+    }
+
+    fn update_target(&mut self, item_idx: usize, path: PathBuf) {
+        if self.is_active() {
+            *self = Self::Previewing { item_idx, path };
+        }
+    }
+
+    fn on_escape(&mut self) -> FullPreviewAction {
+        if self.is_active() {
+            *self = Self::Inactive;
+            FullPreviewAction::Restored
+        } else {
+            FullPreviewAction::Ignored
+        }
+    }
+}
+
 struct ExpandState {
     phase: ExpandPhase,
     item_idx: Option<usize>,
@@ -2895,6 +2947,10 @@ fn run_picker_loop(
         // Feature 5 (Surprise me): R spins the carousel with exponential momentum decay.
         let mut surprise_spinning = false;
         let mut peek_active = false;
+        // Opt-in Full Preview before applying (Enter -> preview full screen; Enter -> apply, Esc -> restore).
+        let mut full_preview = FullPreviewState::Inactive;
+        let mut full_preview_apply_rect = D2D_RECT_F::default();
+        let mut full_preview_restore_rect = D2D_RECT_F::default();
         let mut peek_full_srv: Option<(PathBuf, ID3D11ShaderResourceView, u32, u32)> = None;
 
         // Feature 3 (Monitor Throw): Keys 1/2 fly selected card toward a specific monitor only
@@ -4049,6 +4105,29 @@ fn run_picker_loop(
                             };
                             scroll_spring.vel = drag_vel_ema.clamp(-24.0, 24.0);
                             scroll_spring.set_target(proj);
+                        } else if full_preview.is_active() {
+                            if rect_contains(full_preview_restore_rect, mx, my) {
+                                full_preview.on_escape();
+                                if cfg.reduce_motion {
+                                    peek_spring.snap(0.0);
+                                } else {
+                                    peek_spring.set_target(0.0);
+                                }
+                                bg_dirty = true;
+                            } else if rect_contains(full_preview_apply_rect, mx, my)
+                                || !filtered_indices.is_empty()
+                            {
+                                let target_pair = match &full_preview {
+                                    FullPreviewState::Previewing { item_idx, path } => {
+                                        Some((*item_idx, path.clone()))
+                                    }
+                                    FullPreviewState::Inactive => None,
+                                };
+                                full_preview = FullPreviewState::Inactive;
+                                if let Some((idx, path)) = target_pair {
+                                    trigger_apply_local = Some((path, Some(idx), None));
+                                }
+                            }
                         } else if intro_step > 0 && rect_contains(intro_next_rect, mx, my) {
                             if intro_step < FIRST_RUN_GUIDE_STEPS {
                                 intro_step += 1;
@@ -4281,7 +4360,32 @@ fn run_picker_loop(
                                         mon_override: None,
                                     });
                                     } else {
-                                        trigger_apply_local = Some((it.full_path.clone(), Some(ds.item_idx), None));
+                                        match full_preview.on_select(
+                                            cfg.feature_full_preview,
+                                            ds.item_idx,
+                                            it.full_path.clone(),
+                                        ) {
+                                            FullPreviewAction::EnteredPreview => {
+                                                play_ui_sound(cfg.ui_sounds, UiSound::Tick);
+                                                if cfg.reduce_motion {
+                                                    peek_spring.snap(1.0);
+                                                } else {
+                                                    peek_spring.set_target(1.0);
+                                                }
+                                                start_predecode(
+                                                    it.full_path.clone(),
+                                                    &mut last_predecoded_path,
+                                                    &predecode_gen,
+                                                    &predecoded_new_slot,
+                                                );
+                                                bg_dirty = true;
+                                            }
+                                            FullPreviewAction::ConfirmApply => {
+                                                trigger_apply_local =
+                                                    Some((it.full_path.clone(), Some(ds.item_idx), None));
+                                            }
+                                            _ => {}
+                                        }
                                     }
                                 }
                             } else {
@@ -4390,7 +4494,14 @@ fn run_picker_loop(
                             }
                         }
                         0x1B => {
-                            if folders_open {
+                            if full_preview.on_escape() == FullPreviewAction::Restored {
+                                if cfg.reduce_motion {
+                                    peek_spring.snap(0.0);
+                                } else {
+                                    peek_spring.set_target(0.0);
+                                }
+                                bg_dirty = true;
+                            } else if folders_open {
                                 folders_open = false;
                             } else if peek_active || peek_spring.pos > 0.05 {
                                 peek_active = false;
@@ -4496,7 +4607,32 @@ fn run_picker_loop(
                                         mon_override: None,
                                     });
                                 } else {
-                                    trigger_apply_local = Some((it.full_path.clone(), Some(item_idx), None));
+                                    match full_preview.on_select(
+                                        cfg.feature_full_preview,
+                                        item_idx,
+                                        it.full_path.clone(),
+                                    ) {
+                                        FullPreviewAction::EnteredPreview => {
+                                            play_ui_sound(cfg.ui_sounds, UiSound::Tick);
+                                            if cfg.reduce_motion {
+                                                peek_spring.snap(1.0);
+                                            } else {
+                                                peek_spring.set_target(1.0);
+                                            }
+                                            start_predecode(
+                                                it.full_path.clone(),
+                                                &mut last_predecoded_path,
+                                                &predecode_gen,
+                                                &predecoded_new_slot,
+                                            );
+                                            bg_dirty = true;
+                                        }
+                                        FullPreviewAction::ConfirmApply => {
+                                            trigger_apply_local =
+                                                Some((it.full_path.clone(), Some(item_idx), None));
+                                        }
+                                        _ => {}
+                                    }
                                 }
                             }
                         }
@@ -5560,18 +5696,28 @@ fn run_picker_loop(
             let peek_p = if expand_state.is_some() { 0.0 } else { peek_spring.pos.clamp(0.0, 1.0) };
             if peek_p > 0.01 && !filtered_indices.is_empty() {
                 let ci = wrap_mod(scroll_spring.target.round() as i32, filtered_indices.len());
-                let cur_path = &all_items[filtered_indices[ci]].full_path;
+                let cur_idx = filtered_indices[ci];
+                let cur_path = all_items[cur_idx].full_path.clone();
+                if full_preview.is_active() {
+                    full_preview.update_target(cur_idx, cur_path.clone());
+                    start_predecode(
+                        cur_path.clone(),
+                        &mut last_predecoded_path,
+                        &predecode_gen,
+                        &predecoded_new_slot,
+                    );
+                }
                 let needs_upload = peek_full_srv
                     .as_ref()
-                    .map(|(p, _, _, _)| p != cur_path)
+                    .map(|(p, _, _, _)| p != &cur_path)
                     .unwrap_or(true);
                 if needs_upload {
                     if let Ok(guard) = predecoded_new_slot.lock() {
                         if let Some(pre) = guard.as_ref() {
-                            if pre.new_path == *cur_path {
+                            if pre.new_path == cur_path {
                                 if let Some(srv) = create_texture_srv(&dev, &pre.new_img) {
                                     peek_full_srv = Some((
-                                        cur_path.clone(),
+                                        cur_path,
                                         srv,
                                         pre.new_img.width,
                                         pre.new_img.height,
@@ -7415,6 +7561,105 @@ fn run_picker_loop(
                 }
             }
             } // end if chrome_alpha > 0.01
+
+            // Opt-in Full Preview action bar (`Enter · Apply` / `Esc · Restore`), drawn above the full-screen preview.
+            full_preview_apply_rect = D2D_RECT_F::default();
+            full_preview_restore_rect = D2D_RECT_F::default();
+            if full_preview.is_active() && peek_p > 0.25 && expand_state.is_none() {
+                let bar_a = ((peek_p - 0.25) / 0.55).clamp(0.0, 1.0) * dismiss_alpha;
+                let bar_w = (368.0 * ui_s).min(wf - 32.0 * ui_s);
+                let bar_h = 46.0 * ui_s;
+                let bar_r = D2D_RECT_F {
+                    left: cx - bar_w * 0.5,
+                    top: hf - bar_h - 24.0 * ui_s,
+                    right: cx + bar_w * 0.5,
+                    bottom: hf - 24.0 * ui_s,
+                };
+                let bar_rad = 14.0 * ui_s;
+                let btn_gap = 10.0 * ui_s;
+                let btn_pad = 8.0 * ui_s;
+                let btn_w = (bar_w - btn_pad * 2.0 - btn_gap) * 0.5;
+                let btn_h = bar_h - btn_pad * 2.0;
+                full_preview_apply_rect = D2D_RECT_F {
+                    left: bar_r.left + btn_pad,
+                    top: bar_r.top + btn_pad,
+                    right: bar_r.left + btn_pad + btn_w,
+                    bottom: bar_r.top + btn_pad + btn_h,
+                };
+                full_preview_restore_rect = D2D_RECT_F {
+                    left: full_preview_apply_rect.right + btn_gap,
+                    top: bar_r.top + btn_pad,
+                    right: bar_r.right - btn_pad,
+                    bottom: bar_r.top + btn_pad + btn_h,
+                };
+
+                brush_surface.SetColor(&D2D1_COLOR_F {
+                    r: chrome_theme.surface.0,
+                    g: chrome_theme.surface.1,
+                    b: chrome_theme.surface.2,
+                    a: 0.92 * bar_a,
+                });
+                brush_border.SetColor(&D2D1_COLOR_F {
+                    r: chrome_theme.border.0,
+                    g: chrome_theme.border.1,
+                    b: chrome_theme.border.2,
+                    a: chrome_theme.border_alpha * bar_a,
+                });
+                brush_text.SetColor(&D2D1_COLOR_F {
+                    r: chrome_theme.text.0,
+                    g: chrome_theme.text.1,
+                    b: chrome_theme.text.2,
+                    a: 0.98 * bar_a,
+                });
+                brush_muted.SetColor(&D2D1_COLOR_F {
+                    r: chrome_theme.muted.0,
+                    g: chrome_theme.muted.1,
+                    b: chrome_theme.muted.2,
+                    a: 0.94 * bar_a,
+                });
+                brush_accent.SetColor(&D2D1_COLOR_F {
+                    r: cur_accent[0],
+                    g: cur_accent[1],
+                    b: cur_accent[2],
+                    a: 0.94 * bar_a,
+                });
+                brush_accent_fill.SetColor(&D2D1_COLOR_F {
+                    r: cur_accent[0],
+                    g: cur_accent[1],
+                    b: cur_accent[2],
+                    a: 0.28 * bar_a,
+                });
+                brush_hover_fill.SetColor(&D2D1_COLOR_F {
+                    r: chrome_theme.hover_rgb.0,
+                    g: chrome_theme.hover_rgb.1,
+                    b: chrome_theme.hover_rgb.2,
+                    a: chrome_theme.hover_alpha * bar_a,
+                });
+
+                d2d_rt.BeginDraw();
+                draw_rounded_soft_shadow(&d2d_rt, bar_r, bar_rad, &brush_shadow, ui_s, chrome_theme.shadow_alpha * 0.85 * bar_a);
+                let bar_rr = D2D1_ROUNDED_RECT { rect: bar_r, radiusX: bar_rad, radiusY: bar_rad };
+                d2d_rt.FillRoundedRectangle(&bar_rr, &brush_surface);
+                d2d_rt.DrawRoundedRectangle(&bar_rr, &brush_border, 1.0 * ui_s, None);
+
+                let apply_rr = D2D1_ROUNDED_RECT { rect: full_preview_apply_rect, radiusX: 9.0 * ui_s, radiusY: 9.0 * ui_s };
+                d2d_rt.FillRoundedRectangle(&apply_rr, &brush_accent_fill);
+                if rect_contains(full_preview_apply_rect, mouse_x, mouse_y) {
+                    d2d_rt.FillRoundedRectangle(&apply_rr, &brush_hover_fill);
+                }
+                d2d_rt.DrawRoundedRectangle(&apply_rr, &brush_accent, 1.1 * ui_s, None);
+                let apply_lbl: Vec<u16> = tr(cfg.language, "Enter · Apply", "Enter · تطبيق").encode_utf16().collect();
+                d2d_rt.DrawText(&apply_lbl, &fmt_seg, &full_preview_apply_rect, &brush_text, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+
+                let restore_rr = D2D1_ROUNDED_RECT { rect: full_preview_restore_rect, radiusX: 9.0 * ui_s, radiusY: 9.0 * ui_s };
+                if rect_contains(full_preview_restore_rect, mouse_x, mouse_y) {
+                    d2d_rt.FillRoundedRectangle(&restore_rr, &brush_hover_fill);
+                }
+                d2d_rt.DrawRoundedRectangle(&restore_rr, &brush_border, 1.0 * ui_s, None);
+                let restore_lbl: Vec<u16> = tr(cfg.language, "Esc · Restore", "Esc · استعادة").encode_utf16().collect();
+                d2d_rt.DrawText(&restore_lbl, &fmt_seg, &full_preview_restore_rect, &brush_muted, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                let _ = d2d_rt.EndDraw(None, None);
+            }
             let hr = swap.Present(0, DXGI_PRESENT(0));
             let presented_now = Instant::now();
             if let Some(m) = measure.as_deref_mut() {
@@ -8757,5 +9002,27 @@ mod tests {
         ]);
         assert_eq!(kept, vec![existing]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_preview_state_machine_confirms_and_restores_on_esc() {
+        let mut st = FullPreviewState::Inactive;
+        let p = PathBuf::from("C:\\Wallpapers\\aurora.jpg");
+
+        // Disabled -> confirms directly without entering preview
+        assert_eq!(st.on_select(false, 2, p.clone()), FullPreviewAction::ConfirmApply);
+        assert!(!st.is_active());
+
+        // Enabled -> first Enter previews, Esc restores without applying
+        assert_eq!(st.on_select(true, 2, p.clone()), FullPreviewAction::EnteredPreview);
+        assert!(st.is_active());
+        assert_eq!(st.on_escape(), FullPreviewAction::Restored);
+        assert!(!st.is_active());
+        assert_eq!(st.on_escape(), FullPreviewAction::Ignored);
+
+        // Enabled -> first Enter previews, second Enter confirms apply
+        assert_eq!(st.on_select(true, 3, p.clone()), FullPreviewAction::EnteredPreview);
+        assert_eq!(st.on_select(true, 3, p), FullPreviewAction::ConfirmApply);
+        assert!(!st.is_active());
     }
 }
