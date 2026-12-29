@@ -629,7 +629,7 @@ struct ThumbMemCache {
     entries: VecDeque<(String, Arc<RgbaImage>, [f32; 4], usize)>,
 }
 
-const THUMB_MEM_CACHE_MAX_BYTES: usize = 48 * 1024 * 1024; // 48 MB strict RAM cap
+const THUMB_MEM_CACHE_MAX_BYTES: usize = 10 * 1024 * 1024; // 10 MB strict CPU RAM cap (WFT3 disk cache + VRAM hold the rest)
 
 impl ThumbMemCache {
     fn new(max_entries: usize, max_bytes: usize) -> Self {
@@ -685,7 +685,7 @@ static WARM_DIR_CACHE: OnceLock<Mutex<Option<WarmDirEntry>>> = OnceLock::new();
 
 fn warm_thumb_cache() -> &'static Mutex<ThumbMemCache> {
     WARM_THUMB_MEM_CACHE
-        .get_or_init(|| Mutex::new(ThumbMemCache::new(96, THUMB_MEM_CACHE_MAX_BYTES)))
+        .get_or_init(|| Mutex::new(ThumbMemCache::new(24, THUMB_MEM_CACHE_MAX_BYTES)))
 }
 
 fn warm_dir_cache() -> &'static Mutex<Option<WarmDirEntry>> {
@@ -2097,9 +2097,7 @@ fn spawn_local_thumb_workers(
 ) -> (Arc<PriorityThumbQueue>, Receiver<LocalThumbResult>) {
     let queue = PriorityThumbQueue::new();
     let (res_tx, res_rx) = mpsc::channel::<LocalThumbResult>();
-    let worker_count = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 3))
-        .unwrap_or(2);
+    let worker_count = 2usize;
 
     for _ in 0..worker_count {
         let q = queue.clone();
@@ -2791,7 +2789,7 @@ fn run_picker_loop(
                                           slot: Arc<Mutex<Option<PredecodedOldMonitors>>>| {
             let mon_rects = all_mon_rects_bd.clone();
             let active_bounds = mon.bounds;
-            let backdrop_decode_w = max_mon_w.min(1600);
+            let backdrop_decode_w = max_mon_w.min(1280);
             let wake_c = bg_wake_bd.clone();
             std::thread::spawn(move || {
                 let _com = ComGuard::new();
@@ -2853,11 +2851,16 @@ fn run_picker_loop(
         let predecoded_new_slot: Arc<Mutex<Option<PredecodedTransition>>> = Arc::new(Mutex::new(None));
         let predecode_gen = Arc::new(AtomicU64::new(0));
 
-        // 3. Source channel + center-priority windowed streaming thumbnail workers + Wallhaven HD upgrader.
+        // 3. Source channel + center-priority windowed streaming thumbnail workers (Wallhaven HD workers spawned lazily).
         let source_gen = Arc::new(AtomicU64::new(1));
         let (src_tx, src_rx) = mpsc::channel::<SourceMsg>();
         let (thumb_queue, thumb_res_rx) = spawn_local_thumb_workers(source_gen.clone(), bg_wake.clone());
-        let (wh_hd_queue, wh_hd_rx) = spawn_wallhaven_hd_workers(source_gen.clone(), bg_wake.clone());
+        let mut wh_hd_workers: Option<(Arc<WhHdQueue>, Receiver<WhHdResult>)> =
+            if cfg.source_mode == SourceMode::Wallhaven {
+                Some(spawn_wallhaven_hd_workers(source_gen.clone(), bg_wake.clone()))
+            } else {
+                None
+            };
 
         let bg_wake_src = bg_wake.clone();
         let scan_mon_bounds = mon.bounds;
@@ -2913,6 +2916,7 @@ fn run_picker_loop(
         let mut load_state = LoadState::Loading;
 
         let mut sharp_backdrop: Option<(ID3D11ShaderResourceView, u32, u32, u32, u32)> = None;
+        let mut sharp_backdrop_done = false;
         let mut active_desktop_wp_path: Option<PathBuf> = live_wp_on_open.clone();
         let mut open_focused_current_wp = false;
 
@@ -3223,8 +3227,8 @@ fn run_picker_loop(
                 let _com = ComGuard::new();
                 let wic = WicDecoderSession::new();
                 while let Ok((mut gen_id, mut path)) = predecode_rx.recv() {
-                    // Drain stale queued requests so only the latest hovered wallpaper is decoded
-                    while let Ok((ng, np)) = predecode_rx.try_recv() {
+                    // Coalesce rapid scroll bursts (~90 ms) so intermediate passed-by cards never allocate 15 MB 4K buffers.
+                    while let Ok((ng, np)) = predecode_rx.recv_timeout(Duration::from_millis(90)) {
                         gen_id = ng;
                         path = np;
                     }
@@ -3344,8 +3348,9 @@ fn run_picker_loop(
             }
 
             // Upload sharp desktop wallpaper IMMEDIATELY when decoded (~12 ms -> smooth Open shrink!).
-            if sharp_backdrop.is_none() {
+            if !sharp_backdrop_done {
                 if let Ok((sharp_img, wp_path)) = sharp_rx.try_recv() {
+                    sharp_backdrop_done = true;
                     if let Some(srv) = create_texture_srv(&dev, &sharp_img) {
                         sharp_backdrop = Some((
                             srv,
@@ -3712,6 +3717,7 @@ fn run_picker_loop(
 
             // 3b. Hot-swap upgraded crisp 1280px HD Wallhaven wheel previews (1 GPU upload/frame budget).
             if upload_start.elapsed() < Duration::from_micros(1500) {
+                if let Some((_, ref wh_hd_rx)) = wh_hd_workers {
                 if let Ok(res) = wh_hd_rx.try_recv() {
                     if res.gen_id == active_gen {
                         if let Some(item) = all_items.get_mut(res.item_idx) {
@@ -3738,12 +3744,16 @@ fn run_picker_loop(
                         }
                     }
                 }
+                }
             }
 
             // 4. Center-priority windowed on-demand local thumbnail scheduling + O(1)-cadence VRAM eviction.
             let mut thumbs_pending = matches!(load_state, LoadState::Loading)
-                || (backdrop_worker_started && sharp_backdrop.is_none());
+                || (backdrop_worker_started && !sharp_backdrop_done);
             if cfg.source_mode == SourceMode::Wallhaven && !filtered_indices.is_empty() {
+                let (ref wh_hd_queue, _) = *wh_hd_workers.get_or_insert_with(|| {
+                    spawn_wallhaven_hd_workers(source_gen.clone(), bg_wake.clone())
+                });
                 let count = filtered_indices.len();
                 let center = wrap_mod(scroll_spring.target.round() as i32, count);
                 wh_hd_queue.update_center(center, count);
@@ -3799,7 +3809,7 @@ fn run_picker_loop(
                 let count = filtered_indices.len();
                 let center = wrap_mod(scroll_spring.target.round() as i32, count);
                 thumb_queue.update_center(center, count);
-                let window_radius = 14usize.min(count / 2 + 1);
+                let window_radius = 8usize.min(count / 2 + 1);
                 let mut queued_this_frame = 0usize;
                 for step in 0..=window_radius {
                     let offsets: &[i32] = if step == 0 {
@@ -3813,14 +3823,14 @@ fn run_picker_loop(
                         match all_items[item_idx].thumb_state {
                             ThumbState::Unloaded => {
                                 thumbs_pending = true;
-                                if queued_this_frame < 8 {
+                                if queued_this_frame < 6 {
                                     all_items[item_idx].thumb_state = ThumbState::Queued;
                                     thumb_queue.push(LocalThumbJob {
                                         gen_id: active_gen,
                                         item_idx,
                                         filter_pos: fi,
                                         path: all_items[item_idx].full_path.clone(),
-                                        max_w: 640,
+                                        max_w: 560,
                                     });
                                     queued_this_frame += 1;
                                 }
@@ -3833,16 +3843,25 @@ fn run_picker_loop(
                     }
                 }
 
-                // Only run eviction when scroll center shifts >= 4 cards (avoids scanning 4,000+ items 180x/s!).
-                let should_evict = count > 120
+                // Release `sharp_backdrop` GPU texture once the open zoom-out finishes and center card is uploaded.
+                if sharp_backdrop.is_some()
+                    && open_spring.pos >= 0.99
+                    && !matches!(load_state, LoadState::Loading)
+                    && all_items[filtered_indices[center]].srv.is_some()
+                {
+                    sharp_backdrop = None;
+                }
+
+                // Only run eviction when scroll center shifts >= 3 cards (keeps GPU/driver commit tight without scanning every frame).
+                let should_evict = count > 28
                     && last_evict_center
-                        .map(|prev| circular_dist(prev, center, count) >= 4)
+                        .map(|prev| circular_dist(prev, center, count) >= 3)
                         .unwrap_or(true);
                 if should_evict {
                     last_evict_center = Some(center);
                     for (pos, &item_idx) in filtered_indices.iter().enumerate() {
                         if all_items[item_idx].srv.is_some()
-                            && circular_dist(pos, center, count) > 48
+                            && circular_dist(pos, center, count) > 14
                         {
                             all_items[item_idx].srv = None;
                             all_items[item_idx].thumb_state = ThumbState::Unloaded;
@@ -7470,7 +7489,9 @@ fn run_picker_loop(
         predecode_gen.fetch_add(1, Ordering::AcqRel);
         drop(predecode_tx);
         thumb_queue.close();
-        wh_hd_queue.close();
+        if let Some((ref wh_hd_queue, _)) = wh_hd_workers {
+            wh_hd_queue.close();
+        }
         drop(cfg_save_tx);
         let _ = ShowWindow(hwnd, SW_HIDE);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
