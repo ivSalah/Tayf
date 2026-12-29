@@ -476,6 +476,8 @@ impl eframe::App for SettingsApp {
 
         let prev_clock = self.cfg.clock.clone();
         let prev_lang = self.cfg.language;
+        let prev_auto_min = self.cfg.auto_switch_minutes;
+        let prev_day_night = self.cfg.use_day_night_folders;
 
         let pal = ThemePalette::for_cfg(&self.cfg);
         let cur_theme_key = theme_key_from_cfg(&self.cfg);
@@ -897,6 +899,11 @@ impl eframe::App for SettingsApp {
                 || (self.cfg.clock.enabled && self.cfg.language != prev_lang)
             {
                 crate::desktop_clock::sync_clock_process(self.cfg.clock.enabled);
+            }
+            if self.cfg.auto_switch_minutes != prev_auto_min
+                || self.cfg.use_day_night_folders != prev_day_night
+            {
+                notify_daemon_reload_hotkeys();
             }
             // Immediately apply visual & DWM theme changes on the next frame (60+ fps slider response)
             let next_key = theme_key_from_cfg(&self.cfg);

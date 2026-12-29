@@ -8,7 +8,7 @@ use crate::win_util::{
     to_wide_null, upgrade_startup_registry_if_needed,
 };
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
-    EVENT_MODIFY_STATE,
+    EVENT_MODIFY_STATE, INFINITE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
@@ -75,6 +75,33 @@ static LAST_AUTO_TICK: Mutex<Option<Instant>> = Mutex::new(None);
 static LAST_DAY_PHASE: Mutex<Option<bool>> = Mutex::new(None);
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static TRAY_HICON_RAW: Mutex<isize> = Mutex::new(0);
+static LAST_TOGGLE_MS: AtomicU64 = AtomicU64::new(0);
+static DAEMON_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+const TOGGLE_DEBOUNCE_MS: u64 = 120;
+
+fn daemon_uptime_ms() -> u64 {
+    DAEMON_EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+fn should_accept_toggle(prev_ms: u64, now_ms: u64) -> bool {
+    prev_ms == 0 || now_ms.saturating_sub(prev_ms) >= TOGGLE_DEBOUNCE_MS
+}
+
+fn needs_auto_timer(cfg: &AppConfig) -> bool {
+    cfg.auto_switch_minutes > 0 || cfg.use_day_night_folders
+}
+
+unsafe fn sync_auto_timer(hwnd: HWND, cfg: &AppConfig) {
+    if needs_auto_timer(cfg) {
+        let _ = SetTimer(hwnd, AUTO_TIMER_ID, 30_000, None);
+    } else {
+        let _ = KillTimer(hwnd, AUTO_TIMER_ID);
+    }
+}
 
 pub fn spawn_self(arg: &str) {
     if let Ok(exe) = std::env::current_exe() {
@@ -110,6 +137,13 @@ pub fn shutdown_gpu_helper() {
 /// - If warm GPU helper is alive -> signal `GPU_EVT_SHOW_PICKER` (~0.05 ms IPC -> <10 ms open!).
 /// - Otherwise -> spawn `wallflow.exe --gpu-helper --action=picker`.
 pub fn toggle_picker_process() {
+    let now_ms = daemon_uptime_ms().max(1);
+    let prev_ms = LAST_TOGGLE_MS.load(Ordering::Acquire);
+    if !should_accept_toggle(prev_ms, now_ms) {
+        return;
+    }
+    LAST_TOGGLE_MS.store(now_ms, Ordering::Release);
+
     unsafe {
         let cls = to_wide_null("WallFlowRustPickerStage");
         if let Ok(hwnd) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) {
@@ -369,12 +403,14 @@ pub fn run_daemon(start_silent: bool) {
                 let ev_h = HANDLE(ev_val as *mut _);
                 let target = HWND(hwnd_val as *mut _);
                 while !SHUTDOWN.load(Ordering::Acquire) {
-                    let res = WaitForSingleObject(ev_h, 500);
+                    let res = WaitForSingleObject(ev_h, INFINITE);
                     if SHUTDOWN.load(Ordering::Acquire) {
                         break;
                     }
                     if res == WAIT_OBJECT_0 {
                         let _ = PostMessageW(target, WM_IPC_OPEN, WPARAM(0), LPARAM(0));
+                    } else {
+                        break;
                     }
                 }
             }));
@@ -391,10 +427,11 @@ pub fn run_daemon(start_silent: bool) {
         if let Ok(mut guard) = LAST_AUTO_TICK.lock() {
             *guard = Some(Instant::now());
         }
-        let _ = SetTimer(hwnd, AUTO_TIMER_ID, 30_000, None);
+        let init_cfg = AppConfig::load();
+        sync_auto_timer(hwnd, &init_cfg);
 
         // Start isolated Adaptive Desktop Clock ONLY if user opted in (0 MB / 0% CPU when disabled).
-        if AppConfig::load().clock.enabled {
+        if init_cfg.clock.enabled {
             crate::desktop_clock::sync_clock_process(true);
         }
 
@@ -448,11 +485,19 @@ unsafe extern "system" fn daemon_wndproc(
 ) -> LRESULT {
     let tb_msg = TASKBAR_CREATED_MSG.load(Ordering::Acquire);
     if tb_msg != 0 && msg == tb_msg {
-        // Explorer restarted: restore tray icon immediately!
+        // Explorer restarted: restore tray icon immediately and recycle any idle GPU helper
+        // so stale Progman/WorkerW handles are refreshed cleanly on the next open!
         if let Ok(raw) = TRAY_HICON_RAW.lock() {
             if *raw != 0 {
                 add_tray_icon(hwnd, HICON(*raw as *mut _));
             }
+        }
+        let cls = to_wide_null("WallFlowRustPickerStage");
+        let picker_open = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null())
+            .ok()
+            .is_some_and(|h| !h.0.is_null());
+        if !picker_open {
+            shutdown_gpu_helper();
         }
         return LRESULT(0);
     }
@@ -476,6 +521,7 @@ unsafe extern "system" fn daemon_wndproc(
                 shutdown_gpu_helper();
             } else if wparam.0 == PBT_APMRESUMEAUTOMATIC {
                 register_global_hotkeys(hwnd);
+                sync_auto_timer(hwnd, &AppConfig::load());
             }
             return LRESULT(1);
         }
@@ -550,6 +596,7 @@ unsafe extern "system" fn daemon_wndproc(
         }
         WM_RELOAD_HOTKEYS => {
             register_global_hotkeys(hwnd);
+            sync_auto_timer(hwnd, &AppConfig::load());
             return LRESULT(0);
         }
         WM_COMMAND => {
@@ -683,4 +730,35 @@ unsafe fn create_brand_hicon() -> HICON {
     let _ = DeleteObject(hbmp);
     let _ = DeleteDC(hdc);
     hicon
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toggle_debounce_blocks_open_close_spam_within_window() {
+        assert!(should_accept_toggle(0, 10));
+        assert!(!should_accept_toggle(100, 150));
+        assert!(!should_accept_toggle(100, 219));
+        assert!(should_accept_toggle(100, 220));
+        assert!(should_accept_toggle(100, 500));
+    }
+
+    #[test]
+    fn auto_timer_stays_disabled_when_automation_is_off() {
+        let mut cfg = AppConfig {
+            auto_switch_minutes: 0,
+            use_day_night_folders: false,
+            ..Default::default()
+        };
+        assert!(!needs_auto_timer(&cfg));
+
+        cfg.auto_switch_minutes = 15;
+        assert!(needs_auto_timer(&cfg));
+
+        cfg.auto_switch_minutes = 0;
+        cfg.use_day_night_folders = true;
+        assert!(needs_auto_timer(&cfg));
+    }
 }
