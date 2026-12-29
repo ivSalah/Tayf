@@ -1,14 +1,14 @@
 use crate::brand_icon::generate_brand_icon_rgba;
 use crate::config::{
     AccentPreset, AppConfig, AppLanguage, BackdropMode, CardEdges, ClockAlign, ClockColorMode,
-    ClockLanguage, ClockMonitorMode, ClockPreset, DesktopClockConfig, HyperglassMaterial,
+    ClockLanguage, ClockMonitorMode, ClockPreset, DesktopClockConfig,
     OriginKind, PickerStyle, SettingsTheme, TransitionKind, WeMonitorMode,
 };
 use crate::daemon::{notify_daemon_reload_hotkeys, spawn_self, spawn_self_args};
 use crate::i18n::{
     accent_preset_label, backdrop_label, card_edges_label, clock_align_label,
     clock_color_mode_label, clock_lang_label, clock_monitor_mode_label, clock_preset_label,
-    hyperglass_material_label, origin_label, settings_theme_label, shape_ar_for_egui, style_label,
+    origin_label, settings_theme_label, shape_ar_for_egui, style_label,
     transition_label, ui_tr, ui_tr_wrap, we_monitor_mode_label, wh_sort_label,
 };
 use crate::motion::{ease_out_cubic, expand_bezier};
@@ -33,12 +33,11 @@ const CONTROL_RADIUS: f32 = 10.0;
 const BTN_MIN_H: f32 = 44.0;
 const PAGE_TRANSITION_SECS: f32 = 0.14;
 
-/// Semantic design tokens for the 4 Settings Studio themes (`Dark`, `OLED Dark`, `Light`, `Hyperglass`)
+/// Semantic design tokens for the 3 opaque Settings Studio themes (`Dark`, `OLED Dark`, `Light`)
 /// paired dynamically with the user's chosen `AccentPreset`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ThemePalette {
     is_light: bool,
-    is_glass: bool,
     bg: egui::Color32,
     sidebar: egui::Color32,
     surface: egui::Color32,
@@ -61,22 +60,10 @@ struct ThemePalette {
 
 impl ThemePalette {
     fn for_cfg(cfg: &AppConfig) -> Self {
-        Self::from_config(
-            cfg.settings_theme,
-            cfg.accent_preset,
-            cfg.hyperglass_opacity,
-            cfg.hyperglass_refraction,
-            cfg.hyperglass_material,
-        )
+        Self::from_config(cfg.settings_theme, cfg.accent_preset)
     }
 
-    fn from_config(
-        theme: SettingsTheme,
-        preset: AccentPreset,
-        glass_opacity: f32,
-        glass_refraction: f32,
-        material: HyperglassMaterial,
-    ) -> Self {
+    fn from_config(theme: SettingsTheme, preset: AccentPreset) -> Self {
         let is_light = theme == SettingsTheme::Light;
         let ([ar, ag, ab], [br, bg_c, bb]) = if is_light {
             preset.rgb_pair_light()
@@ -89,7 +76,6 @@ impl ThemePalette {
         match theme {
             SettingsTheme::Dark => Self {
                 is_light: false,
-                is_glass: false,
                 bg: egui::Color32::from_rgb(10, 11, 15),
                 sidebar: egui::Color32::from_rgb(15, 17, 23),
                 surface: egui::Color32::from_rgb(21, 24, 33),
@@ -111,7 +97,6 @@ impl ThemePalette {
             },
             SettingsTheme::OledDark => Self {
                 is_light: false,
-                is_glass: false,
                 bg: egui::Color32::from_rgb(0, 0, 0),
                 sidebar: egui::Color32::from_rgb(4, 5, 7),
                 surface: egui::Color32::from_rgb(10, 11, 15),
@@ -133,7 +118,6 @@ impl ThemePalette {
             },
             SettingsTheme::Light => Self {
                 is_light: true,
-                is_glass: false,
                 bg: egui::Color32::from_rgb(242, 244, 249),
                 sidebar: egui::Color32::from_rgb(233, 238, 246),
                 surface: egui::Color32::from_rgb(255, 255, 255),
@@ -153,79 +137,14 @@ impl ThemePalette {
                 ok: egui::Color32::from_rgb(20, 138, 86),
                 err: egui::Color32::from_rgb(206, 54, 78),
             },
-            SettingsTheme::Hyperglass => {
-                // Real see-through frosted glass alphas driven live by opacity (8%–70%),
-                // edge refraction (0%–100%), and ClearGlass crystal clarity multiplier.
-                let op = glass_opacity.clamp(0.08, 0.70);
-                let op_t = ((op - 0.08) / (0.70 - 0.08)).clamp(0.0, 1.0);
-                let op_c = op_t.powf(0.76);
-                let refr = glass_refraction.clamp(0.0, 1.0);
-                let clear_mul = if material == HyperglassMaterial::ClearGlass {
-                    0.62
-                } else {
-                    1.0
-                };
-                let scale_a = |lo: f32, hi: f32, t: f32, mul: f32| -> u8 {
-                    ((lo + (hi - lo) * t) * mul).round().clamp(8.0, 200.0) as u8
-                };
-
-                let veil_alpha = scale_a(18.0, 95.0, op_t, clear_mul);
-                let sb_alpha = scale_a(64.0, 150.0, op_c, clear_mul);
-                let card_alpha = scale_a(54.0, 140.0, op_c, clear_mul);
-                let hover_alpha = scale_a(92.0, 170.0, op_c, clear_mul);
-                let well_alpha = scale_a(78.0, 155.0, op_c, clear_mul);
-                let border_alpha = scale_a(36.0, 96.0, refr, 1.0);
-                let border_subtle_alpha = scale_a(24.0, 66.0, refr, 1.0);
-                let sheen_alpha = scale_a(48.0, 135.0, refr, 1.0);
-                let keycap_border_a = (border_alpha as f32 * 0.85).round().clamp(24.0, 90.0) as u8;
-
-                Self {
-                    is_light: false,
-                    is_glass: true,
-                    bg: egui::Color32::from_rgba_unmultiplied(8, 12, 24, veil_alpha),
-                    sidebar: egui::Color32::from_rgba_unmultiplied(10, 15, 28, sb_alpha),
-                    surface: egui::Color32::from_rgba_unmultiplied(16, 23, 42, card_alpha),
-                    surface_hover: egui::Color32::from_rgba_unmultiplied(32, 46, 78, hover_alpha),
-                    well: egui::Color32::from_rgba_unmultiplied(6, 10, 20, well_alpha),
-                    border: egui::Color32::from_rgba_unmultiplied(215, 232, 255, border_alpha),
-                    border_subtle: egui::Color32::from_rgba_unmultiplied(
-                        200,
-                        222,
-                        255,
-                        border_subtle_alpha,
-                    ),
-                    top_sheen: egui::Color32::from_rgba_unmultiplied(255, 255, 255, sheen_alpha),
-                    text: egui::Color32::from_rgb(247, 249, 255),
-                    muted: egui::Color32::from_rgb(203, 214, 236),
-                    accent,
-                    accent_alt,
-                    accent_soft: egui::Color32::from_rgba_unmultiplied(ar, ag, ab, 56),
-                    cta_text: egui::Color32::from_rgb(8, 12, 24),
-                    keycap_bg: egui::Color32::from_rgba_unmultiplied(255, 255, 255, 22),
-                    keycap_border: egui::Color32::from_rgba_unmultiplied(
-                        215,
-                        232,
-                        255,
-                        keycap_border_a,
-                    ),
-                    ok: egui::Color32::from_rgb(110, 231, 183),
-                    err: egui::Color32::from_rgb(251, 132, 152),
-                }
-            }
         }
     }
 }
 
-type ThemeKey = (SettingsTheme, AccentPreset, HyperglassMaterial, u8, u8);
+type ThemeKey = (SettingsTheme, AccentPreset);
 
 fn theme_key_from_cfg(cfg: &AppConfig) -> ThemeKey {
-    (
-        cfg.settings_theme,
-        cfg.accent_preset,
-        cfg.hyperglass_material,
-        (cfg.hyperglass_opacity.clamp(0.08, 0.70) * 100.0).round() as u8,
-        (cfg.hyperglass_refraction.clamp(0.0, 1.0) * 100.0).round() as u8,
-    )
+    (cfg.settings_theme, cfg.accent_preset)
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -288,7 +207,7 @@ struct SettingsApp {
     monitors: Vec<(u32, u32)>,
     brand_tex: egui::TextureHandle,
     applied_theme_key: Option<ThemeKey>,
-    dwm_synced_key: Option<(SettingsTheme, HyperglassMaterial)>,
+    dwm_synced_key: Option<SettingsTheme>,
     frames_seen: u32,
     api_status: String,
     api_ok: Option<bool>,
@@ -337,7 +256,7 @@ pub fn run_settings_window() {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_transparent(true)
+            .with_transparent(false)
             .with_inner_size([980.0, 680.0])
             .with_min_inner_size([800.0, 560.0])
             .with_icon(window_icon)
@@ -540,17 +459,13 @@ pub(crate) fn settings_card_matches(query: &str, haystack: &str) -> bool {
 
 impl eframe::App for SettingsApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        if self.cfg.settings_theme == SettingsTheme::Hyperglass {
-            egui::Rgba::TRANSPARENT.to_array()
-        } else {
-            let pal = ThemePalette::for_cfg(&self.cfg);
-            [
-                pal.bg.r() as f32 / 255.0,
-                pal.bg.g() as f32 / 255.0,
-                pal.bg.b() as f32 / 255.0,
-                1.0,
-            ]
-        }
+        let pal = ThemePalette::for_cfg(&self.cfg);
+        [
+            pal.bg.r() as f32 / 255.0,
+            pal.bg.g() as f32 / 255.0,
+            pal.bg.b() as f32 / 255.0,
+            1.0,
+        ]
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -568,13 +483,10 @@ impl eframe::App for SettingsApp {
             apply_theme_visuals(ctx, pal);
             self.applied_theme_key = Some(cur_theme_key);
         }
-        // Sync native Windows 11 DWM glass frame & titlebar once visible and on theme/material change.
-        let cur_dwm_key = (self.cfg.settings_theme, self.cfg.hyperglass_material);
-        if self.frames_seen >= 2 && self.dwm_synced_key != Some(cur_dwm_key) {
-            if apply_settings_window_dwm_theme(
-                self.cfg.settings_theme,
-                self.cfg.hyperglass_material,
-            ) {
+        // Sync native Windows 11 DWM titlebar & border immediately on frame 1 so there is no white flash.
+        let cur_dwm_key = self.cfg.settings_theme;
+        if self.dwm_synced_key != Some(cur_dwm_key) {
+            if apply_settings_window_dwm_theme(self.cfg.settings_theme) {
                 self.dwm_synced_key = Some(cur_dwm_key);
             } else if self.frames_seen < 12 {
                 ctx.request_repaint();
@@ -748,14 +660,7 @@ impl eframe::App for SettingsApp {
             .frame(
                 egui::Frame::none()
                     .fill(pal.sidebar)
-                    .stroke(egui::Stroke::new(
-                        1.0_f32,
-                        if pal.is_glass {
-                            pal.border
-                        } else {
-                            pal.border_subtle
-                        },
-                    ))
+                    .stroke(egui::Stroke::new(1.0_f32, pal.border_subtle))
                     .inner_margin(egui::Margin::symmetric(16.0, 18.0)),
             )
             .show(ctx, |ui| {
@@ -1001,12 +906,9 @@ impl eframe::App for SettingsApp {
                 self.applied_theme_key = Some(next_key);
                 needs_repaint = true;
             }
-            let next_dwm_key = (self.cfg.settings_theme, self.cfg.hyperglass_material);
+            let next_dwm_key = self.cfg.settings_theme;
             if self.dwm_synced_key != Some(next_dwm_key) {
-                if apply_settings_window_dwm_theme(
-                    self.cfg.settings_theme,
-                    self.cfg.hyperglass_material,
-                ) {
+                if apply_settings_window_dwm_theme(self.cfg.settings_theme) {
                     self.dwm_synced_key = Some(next_dwm_key);
                 }
                 needs_repaint = true;
@@ -1141,13 +1043,6 @@ impl SettingsApp {
                 spread: 0.0,
                 color: egui::Color32::from_rgba_unmultiplied(15, 25, 45, 14),
             }
-        } else if pal.is_glass {
-            egui::epaint::Shadow {
-                offset: egui::vec2(0.0, 6.0),
-                blur: 18.0,
-                spread: 0.0,
-                color: egui::Color32::from_rgba_unmultiplied(2, 6, 18, 64),
-            }
         } else {
             egui::epaint::Shadow::NONE
         };
@@ -1166,45 +1061,8 @@ impl SettingsApp {
         let r = resp.response.rect;
         let painter = ui.painter();
         let inset = CARD_RADIUS * 0.72;
-        if pal.is_glass {
-            // Rusty Files-grade double-rimmed HyperGlass treatment:
-            // subtle inner crystal rim + luminous top specular hairline + faint bottom spectral bounce
-            let inner_rim_a = (pal.top_sheen.a() / 4).max(10);
-            painter.rect_stroke(
-                r.shrink(1.0),
-                egui::Rounding::same(CARD_RADIUS - 1.0),
-                egui::Stroke::new(
-                    1.0_f32,
-                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, inner_rim_a),
-                ),
-            );
-            if r.width() > inset * 2.0 + 8.0 {
-                painter.line_segment(
-                    [
-                        egui::pos2(r.left() + inset, r.top() + 1.0),
-                        egui::pos2(r.right() - inset, r.top() + 1.0),
-                    ],
-                    egui::Stroke::new(1.25_f32, pal.top_sheen),
-                );
-                let bot_a = (pal.top_sheen.a() / 5).max(12);
-                painter.line_segment(
-                    [
-                        egui::pos2(r.left() + inset * 1.4, r.bottom() - 1.2),
-                        egui::pos2(r.right() - inset * 1.4, r.bottom() - 1.2),
-                    ],
-                    egui::Stroke::new(
-                        1.0_f32,
-                        egui::Color32::from_rgba_unmultiplied(
-                            pal.accent.r(),
-                            pal.accent.g(),
-                            pal.accent.b(),
-                            bot_a,
-                        ),
-                    ),
-                );
-            }
-        } else if r.width() > inset * 2.0 + 8.0 {
-            // Crisp 1 px Raycast specular top hairline along the card roof
+        if r.width() > inset * 2.0 + 8.0 {
+            // Crisp 1 px subtle top highlight along the card edge
             painter.line_segment(
                 [
                     egui::pos2(r.left() + inset, r.top() + 1.0),
@@ -1672,64 +1530,9 @@ impl SettingsApp {
             egui::pos2(rect.left() + 8.0, rect.top() + 8.0),
             egui::pos2(rect.right() - 8.0, rect.bottom() - 32.0),
         );
-        let tp = ThemePalette::from_config(
-            theme,
-            self.cfg.accent_preset,
-            self.cfg.hyperglass_opacity,
-            self.cfg.hyperglass_refraction,
-            self.cfg.hyperglass_material,
-        );
+        let tp = ThemePalette::from_config(theme, self.cfg.accent_preset);
         let clip = painter.with_clip_rect(preview);
-        if theme == SettingsTheme::Hyperglass {
-            // Simulate blurred colorful desktop wallpaper behind the glass window so
-            // true see-through frosted translucency reads at a single glance!
-            let mut wp_mesh = egui::Mesh::default();
-            wp_mesh.colored_vertex(preview.left_top(), egui::Color32::from_rgb(28, 46, 92));
-            wp_mesh.colored_vertex(preview.right_top(), egui::Color32::from_rgb(66, 36, 98));
-            wp_mesh.colored_vertex(preview.right_bottom(), egui::Color32::from_rgb(18, 72, 92));
-            wp_mesh.colored_vertex(preview.left_bottom(), egui::Color32::from_rgb(20, 28, 56));
-            wp_mesh.add_triangle(0, 1, 2);
-            wp_mesh.add_triangle(0, 2, 3);
-            clip.add(egui::Shape::mesh(wp_mesh));
-            // Diagonal wallpaper bleed-through ribbons + soft bokeh orbs
-            for (dx, col) in [
-                (-12.0_f32, egui::Color32::from_rgba_unmultiplied(110, 196, 255, 78)),
-                (26.0, egui::Color32::from_rgba_unmultiplied(196, 128, 255, 72)),
-                (68.0, egui::Color32::from_rgba_unmultiplied(74, 234, 198, 66)),
-            ] {
-                let ribbon = vec![
-                    egui::pos2(preview.left() + dx, preview.bottom()),
-                    egui::pos2(preview.left() + dx + 22.0, preview.bottom()),
-                    egui::pos2(preview.left() + dx + 52.0, preview.top()),
-                    egui::pos2(preview.left() + dx + 30.0, preview.top()),
-                ];
-                clip.add(egui::Shape::convex_polygon(ribbon, col, egui::Stroke::NONE));
-            }
-            clip.circle_filled(
-                egui::pos2(preview.left() + preview.width() * 0.28, preview.top() + 18.0),
-                26.0,
-                egui::Color32::from_rgba_unmultiplied(
-                    tp.accent.r(),
-                    tp.accent.g(),
-                    tp.accent.b(),
-                    108,
-                ),
-            );
-            clip.circle_filled(
-                egui::pos2(preview.right() - preview.width() * 0.22, preview.bottom() - 14.0),
-                24.0,
-                egui::Color32::from_rgba_unmultiplied(
-                    tp.accent_alt.r(),
-                    tp.accent_alt.g(),
-                    tp.accent_alt.b(),
-                    102,
-                ),
-            );
-            // Low-alpha glass veil on top of simulated desktop
-            clip.rect_filled(preview, egui::Rounding::same(8.0), tp.bg);
-        } else {
-            painter.rect_filled(preview, egui::Rounding::same(8.0), tp.bg);
-        }
+        painter.rect_filled(preview, egui::Rounding::same(8.0), tp.bg);
         // Mini sidebar
         let mini_sb = egui::Rect::from_min_max(
             preview.min,
@@ -1741,10 +1544,7 @@ impl SettingsApp {
                 egui::pos2(mini_sb.right(), preview.top()),
                 egui::pos2(mini_sb.right(), preview.bottom()),
             ],
-            egui::Stroke::new(
-                1.0_f32,
-                if tp.is_glass { tp.border } else { tp.border_subtle },
-            ),
+            egui::Stroke::new(1.0_f32, tp.border_subtle),
         );
         // Active sidebar pill
         let sb_pill = egui::Rect::from_min_size(
@@ -1775,15 +1575,6 @@ impl SettingsApp {
                 tp.surface,
                 egui::Stroke::new(1.0_f32, tp.border),
             );
-            if tp.is_glass {
-                clip.line_segment(
-                    [
-                        egui::pos2(cr.left() + 4.0, cr.top() + 1.0),
-                        egui::pos2(cr.right() - 4.0, cr.top() + 1.0),
-                    ],
-                    egui::Stroke::new(1.0_f32, tp.top_sheen),
-                );
-            }
             clip.line_segment(
                 [
                     egui::pos2(cr.left() + 6.0, cr.center().y - 3.0),
@@ -2247,8 +2038,8 @@ impl SettingsApp {
                     ui.label(
                         egui::RichText::new(ui_tr_wrap(
                             lang,
-                            "Try searching for \"theme\", \"hyperglass\", \"clock\", \"oled\", \"wallpaper engine\", or \"ripple\".",
-                            "جرب البحث عن \"ثيم\" أو \"هايبر جلاس\" أو \"ساعة\" أو \"أوليد\" أو \"شاشات\" أو \"انتقال\".",
+                            "Try searching for \"theme\", \"clock\", \"oled\", \"wallpaper engine\", \"ripple\", or \"history\".",
+                            "جرب البحث عن \"ثيم\" أو \"ساعة\" أو \"أوليد\" أو \"شاشات\" أو \"انتقال\" أو \"سجل\".",
                             64,
                         ))
                         .size(12.5)
@@ -2295,7 +2086,7 @@ impl SettingsApp {
 
         if settings_card_matches(
             query,
-            "theme dark oled light hyperglass glass acrylic mica clear opacity tint refraction material appearance studio color سمة ثيم داكن فاتح أوليد هايبر جلاس أكريليك ميكا زجاج شفافية مظهر",
+            "theme dark oled light appearance studio color سمة ثيم داكن فاتح أوليد مظهر لون",
         ) {
             Self::show_card(ui, pal, |ui| {
                 Self::card_header(
@@ -2305,15 +2096,15 @@ impl SettingsApp {
                     &ui_tr(lang, "Theme", "السمة"),
                     &ui_tr_wrap(
                         lang,
-                        "Switch instantly between Obsidian Dark, pitch-black OLED, crisp Light, and live see-through Hyperglass.",
-                        "بدل فورا بين الداكن، أوليد الأسود النقي، الفاتح الهادئ، وهايبر جلاس الزجاجي الشفاف الحي.",
+                        "Switch instantly between Obsidian Dark, pitch-black OLED, and crisp Light surfaces.",
+                        "بدل فورا بين الداكن، أوليد الأسود النقي، والوضع الفاتح الهادئ.",
                         66,
                     ),
                 );
-                let cols = 4usize;
+                let cols = SettingsTheme::ALL.len();
                 let gap = 10.0;
                 let tile_w = ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32)
-                    .max(120.0);
+                    .max(140.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
                     for &theme in SettingsTheme::ALL {
@@ -2329,76 +2120,6 @@ impl SettingsApp {
                         }
                     }
                 });
-
-                if self.cfg.settings_theme == SettingsTheme::Hyperglass {
-                    ui.add_space(6.0);
-                    egui::Frame::none()
-                        .fill(pal.well)
-                        .stroke(egui::Stroke::new(1.0_f32, pal.border))
-                        .rounding(egui::Rounding::same(12.0))
-                        .inner_margin(egui::Margin::same(14.0))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            Self::sub_label(
-                                ui,
-                                pal,
-                                lang,
-                                &ui_tr(lang, "Hyperglass Material", "مادة هايبر جلاس"),
-                            );
-                            ui.horizontal_wrapped(|ui| {
-                                for &mat in HyperglassMaterial::ALL {
-                                    let lbl =
-                                        shape_ar_for_egui(hyperglass_material_label(lang, mat));
-                                    if Self::choice_chip(
-                                        ui,
-                                        pal,
-                                        self.cfg.hyperglass_material == mat,
-                                        &lbl,
-                                    )
-                                    .clicked()
-                                    {
-                                        self.cfg.hyperglass_material = mat;
-                                        dirty = true;
-                                    }
-                                }
-                            });
-                            ui.add_space(4.0);
-                            let op_pct =
-                                format!("{}%", (self.cfg.hyperglass_opacity * 100.0).round() as i32);
-                            if Self::slider_row(
-                                ui,
-                                pal,
-                                lang,
-                                &ui_tr(lang, "Glass Tint / Opacity", "تعتيم وشفافية الزجاج"),
-                                &mut self.cfg.hyperglass_opacity,
-                                0.08,
-                                0.70,
-                                0.24,
-                                0.01,
-                                &op_pct,
-                            ) {
-                                dirty = true;
-                            }
-                            let ref_pct = format!(
-                                "{}%",
-                                (self.cfg.hyperglass_refraction * 100.0).round() as i32
-                            );
-                            if Self::slider_row(
-                                ui,
-                                pal,
-                                lang,
-                                &ui_tr(lang, "Edge Refraction", "انكسار ولمعة الحواف"),
-                                &mut self.cfg.hyperglass_refraction,
-                                0.0,
-                                1.0,
-                                0.68,
-                                0.01,
-                                &ref_pct,
-                            ) {
-                                dirty = true;
-                            }
-                        });
-                }
 
                 ui.add_space(6.0);
                 Self::sub_label(ui, pal, lang, &ui_tr(lang, "Spectral accent", "اللون الطيفي"));
@@ -5241,9 +4962,7 @@ impl SettingsApp {
     }
 }
 
-/// Paints the window background canvas: crisp flat OLED/Light, subtle obsidian top aura on Dark,
-/// or a genuinely see-through low-alpha translucent veil + 2 ultra-soft spectral light pools on
-/// Hyperglass so Windows 11's live blurred Acrylic / Mica Alt desktop shines right through!
+/// Paints the solid opaque window background canvas (flat OLED/Light, quiet subtle accent aura on Dark).
 fn paint_window_backdrop(
     painter: &egui::Painter,
     rect: egui::Rect,
@@ -5251,49 +4970,13 @@ fn paint_window_backdrop(
     pal: ThemePalette,
 ) {
     painter.rect_filled(rect, egui::Rounding::ZERO, pal.bg);
-    match theme {
-        SettingsTheme::OledDark | SettingsTheme::Light => {}
-        SettingsTheme::Dark => {
-            // Very quiet ambient top-right spectral glow (Linear craft)
-            let c1 = egui::pos2(rect.right() - rect.width() * 0.14, rect.top() + 40.0);
-            for (r, a) in [(260.0, 9u8), (180.0, 12), (110.0, 14)] {
-                painter.circle_filled(
-                    c1,
-                    r,
-                    egui::Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), a),
-                );
-            }
-        }
-        SettingsTheme::Hyperglass => {
-            // Never paint an opaque canvas here — keep the OpenGL alpha transparent so DWM's
-            // live blurred desktop/windows shine through, accented by 2 whisper-soft light pools.
-            let p1 = egui::pos2(
-                rect.left() + rect.width() * 0.24,
-                rect.top() + rect.height() * 0.18,
-            );
-            let p2 = egui::pos2(
-                rect.right() - rect.width() * 0.16,
-                rect.bottom() - rect.height() * 0.18,
-            );
+    if theme == SettingsTheme::Dark {
+        let c1 = egui::pos2(rect.right() - rect.width() * 0.14, rect.top() + 40.0);
+        for (r, a) in [(260.0, 8u8), (180.0, 10), (110.0, 12)] {
             painter.circle_filled(
-                p1,
-                260.0,
-                egui::Color32::from_rgba_unmultiplied(
-                    pal.accent.r(),
-                    pal.accent.g(),
-                    pal.accent.b(),
-                    14,
-                ),
-            );
-            painter.circle_filled(
-                p2,
-                280.0,
-                egui::Color32::from_rgba_unmultiplied(
-                    pal.accent_alt.r(),
-                    pal.accent_alt.g(),
-                    pal.accent_alt.b(),
-                    12,
-                ),
+                c1,
+                r,
+                egui::Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), a),
             );
         }
     }
@@ -6801,53 +6484,17 @@ mod tests {
     }
 
     #[test]
-    fn all_four_themes_build_distinct_palettes() {
-        let dark = ThemePalette::from_config(
-            SettingsTheme::Dark,
-            AccentPreset::SpectralIndigo,
-            0.24,
-            0.68,
-            HyperglassMaterial::Acrylic,
-        );
-        let oled = ThemePalette::from_config(
-            SettingsTheme::OledDark,
-            AccentPreset::SpectralIndigo,
-            0.24,
-            0.68,
-            HyperglassMaterial::Acrylic,
-        );
-        let light = ThemePalette::from_config(
-            SettingsTheme::Light,
-            AccentPreset::SpectralIndigo,
-            0.24,
-            0.68,
-            HyperglassMaterial::Acrylic,
-        );
-        let glass = ThemePalette::from_config(
-            SettingsTheme::Hyperglass,
-            AccentPreset::SpectralIndigo,
-            0.24,
-            0.68,
-            HyperglassMaterial::Acrylic,
-        );
-        let clear_glass = ThemePalette::from_config(
-            SettingsTheme::Hyperglass,
-            AccentPreset::SpectralIndigo,
-            0.24,
-            0.68,
-            HyperglassMaterial::ClearGlass,
-        );
+    fn all_three_themes_build_distinct_opaque_palettes() {
+        let dark = ThemePalette::from_config(SettingsTheme::Dark, AccentPreset::SpectralIndigo);
+        let oled = ThemePalette::from_config(SettingsTheme::OledDark, AccentPreset::SpectralIndigo);
+        let light = ThemePalette::from_config(SettingsTheme::Light, AccentPreset::SpectralIndigo);
 
         assert_eq!(oled.bg, egui::Color32::from_rgb(0, 0, 0));
         assert!(light.is_light && !dark.is_light);
-        assert!(glass.is_glass);
-        assert!(glass.bg.a() < 120, "Hyperglass bg must stay translucent: {}", glass.bg.a());
-        assert!(
-            glass.surface.a() < 160,
-            "Hyperglass surface must stay translucent: {}",
-            glass.surface.a()
-        );
-        assert!(clear_glass.surface.a() < glass.surface.a());
+        assert_eq!(dark.bg.a(), 255);
+        assert_eq!(oled.bg.a(), 255);
+        assert_eq!(light.bg.a(), 255);
+        assert_eq!(dark.surface.a(), 255);
         assert_ne!(dark.bg, oled.bg);
         assert_ne!(dark.bg, light.bg);
     }

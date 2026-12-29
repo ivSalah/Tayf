@@ -1,6 +1,6 @@
 use crate::config::{
     AccentPreset, AppLanguage, BackdropMode, CardEdges, ClockAlign, ClockColorMode, ClockLanguage,
-    ClockMonitorMode, ClockPreset, HyperglassMaterial, OriginKind, PickerStyle, SettingsTheme,
+    ClockMonitorMode, ClockPreset, OriginKind, PickerStyle, SettingsTheme,
     TransitionKind, WeMonitorMode,
 };
 
@@ -106,7 +106,6 @@ pub fn settings_theme_label(lang: AppLanguage, theme: SettingsTheme) -> &'static
         SettingsTheme::Dark => "داكن",
         SettingsTheme::OledDark => "أوليد أسود",
         SettingsTheme::Light => "فاتح",
-        SettingsTheme::Hyperglass => "هايبر جلاس",
     };
     tr(lang, theme.name(), ar)
 }
@@ -122,20 +121,11 @@ pub fn accent_preset_label(lang: AppLanguage, preset: AccentPreset) -> &'static 
     tr(lang, preset.name(), ar)
 }
 
-pub fn hyperglass_material_label(lang: AppLanguage, mat: HyperglassMaterial) -> &'static str {
-    let ar = match mat {
-        HyperglassMaterial::Acrylic => "أكريليك حي",
-        HyperglassMaterial::MicaAlt => "ميكا عميق",
-        HyperglassMaterial::ClearGlass => "زجاج صافي",
-    };
-    tr(lang, mat.name(), ar)
-}
-
 pub fn clock_preset_label(lang: AppLanguage, preset: ClockPreset) -> &'static str {
     let ar = match preset {
         ClockPreset::MondClassic => "موند كلاسيك",
         ClockPreset::Editorial => "تحريري أنيق",
-        ClockPreset::GlassPill => "كبسولة زجاجية",
+        ClockPreset::GlassPill => "كبسولة ناعمة",
         ClockPreset::StackedBold => "عريض متدرج",
         ClockPreset::MinimalLine => "خط بسيط",
     };

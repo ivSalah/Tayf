@@ -374,7 +374,6 @@ pub enum SettingsTheme {
     Dark,
     OledDark,
     Light,
-    Hyperglass,
 }
 
 impl SettingsTheme {
@@ -382,7 +381,6 @@ impl SettingsTheme {
         Self::Dark,
         Self::OledDark,
         Self::Light,
-        Self::Hyperglass,
     ];
 
     pub fn name(self) -> &'static str {
@@ -390,7 +388,6 @@ impl SettingsTheme {
             Self::Dark => "Dark",
             Self::OledDark => "OLED Dark",
             Self::Light => "Light",
-            Self::Hyperglass => "Hyperglass",
         }
     }
 }
@@ -405,47 +402,7 @@ impl<'de> Deserialize<'de> for SettingsTheme {
             Some("Dark") => Self::Dark,
             Some("OledDark") => Self::OledDark,
             Some("Light") => Self::Light,
-            Some("Hyperglass") => Self::Hyperglass,
             _ => Self::Dark,
-        })
-    }
-}
-
-/// Native Windows 11 DWM backdrop material used when `SettingsTheme::Hyperglass` is active.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub enum HyperglassMaterial {
-    Acrylic,
-    MicaAlt,
-    ClearGlass,
-}
-
-impl HyperglassMaterial {
-    pub const ALL: &'static [HyperglassMaterial] = &[
-        Self::Acrylic,
-        Self::MicaAlt,
-        Self::ClearGlass,
-    ];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Acrylic => "Acrylic",
-            Self::MicaAlt => "Mica Alt",
-            Self::ClearGlass => "Clear Glass",
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for HyperglassMaterial {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let val = serde_json::Value::deserialize(deserializer)?;
-        Ok(match val.as_str() {
-            Some("Acrylic") => Self::Acrylic,
-            Some("MicaAlt") => Self::MicaAlt,
-            Some("ClearGlass") => Self::ClearGlass,
-            _ => Self::Acrylic,
         })
     }
 }
@@ -472,7 +429,7 @@ impl ClockPreset {
         match self {
             Self::MondClassic => "Mond Classic",
             Self::Editorial => "Editorial",
-            Self::GlassPill => "Glass Pill",
+            Self::GlassPill => "Soft Pill",
             Self::StackedBold => "Stacked Bold",
             Self::MinimalLine => "Minimal Line",
         }
@@ -788,9 +745,6 @@ impl<'de> Deserialize<'de> for AccentPreset {
 #[serde(default)]
 pub struct WallFlowPreset {
     pub settings_theme: SettingsTheme,
-    pub hyperglass_material: HyperglassMaterial,
-    pub hyperglass_opacity: f32,
-    pub hyperglass_refraction: f32,
     pub accent_preset: AccentPreset,
     pub picker_style: PickerStyle,
     pub card_edges: CardEdges,
@@ -815,9 +769,6 @@ impl WallFlowPreset {
     pub fn from_config(cfg: &AppConfig) -> Self {
         Self {
             settings_theme: cfg.settings_theme,
-            hyperglass_material: cfg.hyperglass_material,
-            hyperglass_opacity: cfg.hyperglass_opacity,
-            hyperglass_refraction: cfg.hyperglass_refraction,
             accent_preset: cfg.accent_preset,
             picker_style: cfg.picker_style,
             card_edges: cfg.card_edges,
@@ -835,9 +786,6 @@ impl WallFlowPreset {
 
     pub fn apply_to(&self, cfg: &mut AppConfig) {
         cfg.settings_theme = self.settings_theme;
-        cfg.hyperglass_material = self.hyperglass_material;
-        cfg.hyperglass_opacity = self.hyperglass_opacity.clamp(0.08, 0.70);
-        cfg.hyperglass_refraction = self.hyperglass_refraction.clamp(0.0, 1.0);
         cfg.accent_preset = self.accent_preset;
         cfg.picker_style = self.picker_style;
         cfg.card_edges = self.card_edges;
@@ -870,9 +818,6 @@ pub struct SavedWindowsAccent {
 pub struct AppConfig {
     pub language: AppLanguage,
     pub settings_theme: SettingsTheme,
-    pub hyperglass_material: HyperglassMaterial,
-    pub hyperglass_opacity: f32,
-    pub hyperglass_refraction: f32,
     pub accent_preset: AccentPreset,
     pub clock: DesktopClockConfig,
     pub wallpaper_folder: String,
@@ -985,9 +930,6 @@ impl Default for AppConfig {
         Self {
             language: AppLanguage::English,
             settings_theme: SettingsTheme::Dark,
-            hyperglass_material: HyperglassMaterial::Acrylic,
-            hyperglass_opacity: 0.24,
-            hyperglass_refraction: 0.68,
             accent_preset: AccentPreset::SpectralIndigo,
             clock: DesktopClockConfig::default(),
             wallpaper_folder: default_local.to_string_lossy().into_owned(),
@@ -1371,8 +1313,6 @@ impl AppConfig {
             imported.last_wallpapers_by_monitor = self.last_wallpapers_by_monitor.clone();
             imported.wallpaper_history = self.wallpaper_history.clone();
             imported.duration_secs = imported.duration_secs.clamp(0.25, 2.0);
-            imported.hyperglass_opacity = imported.hyperglass_opacity.clamp(0.08, 0.70);
-            imported.hyperglass_refraction = imported.hyperglass_refraction.clamp(0.0, 1.0);
             imported.day_start_hour %= 24;
             imported.night_start_hour %= 24;
             *self = imported;
@@ -1674,5 +1614,21 @@ mod tests {
             .expect("import legacy preset");
         assert!(!was_full_2);
         assert_eq!(dst2.picker_style, PickerStyle::FilmRoll);
+    }
+
+    #[test]
+    fn legacy_hyperglass_config_loads_cleanly_as_dark() {
+        let old_json = r#"{
+            "settings_theme": "Hyperglass",
+            "hyperglass_material": "MicaAlt",
+            "hyperglass_opacity": 0.24,
+            "hyperglass_refraction": 0.68,
+            "picker_hyperglass": true,
+            "backdrop_mode": "Transparent",
+            "transition": "Ripple"
+        }"#;
+        let cfg: AppConfig = serde_json::from_str(old_json).expect("old config must deserialize");
+        assert_eq!(cfg.settings_theme, SettingsTheme::Dark);
+        assert_eq!(cfg.transition, TransitionKind::Ripple);
     }
 }

@@ -141,14 +141,6 @@ fn picker_chrome_theme(theme: SettingsTheme) -> PickerChromeTheme {
             border_alpha: 0.82,
             hover_alpha: 0.12,
         },
-        SettingsTheme::Hyperglass => PickerChromeTheme {
-            surface: (20.0 / 255.0, 29.0 / 255.0, 52.0 / 255.0),
-            border: (132.0 / 255.0, 168.0 / 255.0, 240.0 / 255.0),
-            surface_alpha_dim: 0.68,
-            surface_alpha_clear: 0.74,
-            border_alpha: 0.44,
-            hover_alpha: 0.14,
-        },
     }
 }
 
