@@ -2551,6 +2551,80 @@ pub fn parse_hotkey_spec(spec: &str) -> Option<(u32, u32)> {
     Some((mods, key))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HotkeyStatus {
+    Ok,
+    InvalidSyntax,
+    DuplicateBinding,
+    ReservedSystem(&'static str),
+    InUseByAnotherApp,
+}
+
+/// Checks whether `(mods, vk)` collides with critical Windows system or universal clipboard shortcuts.
+pub fn is_reserved_windows_hotkey(mods: u32, vk: u32) -> Option<&'static str> {
+    const MOD_ALT: u32 = 0x0001;
+    const MOD_CTRL: u32 = 0x0002;
+    const MOD_WIN: u32 = 0x0008;
+
+    if mods == MOD_ALT && vk == 0x73 {
+        return Some("Alt+F4 (Close window)");
+    }
+    if mods == MOD_ALT && vk == 0x20 {
+        return Some("Alt+Space (Window menu)");
+    }
+    if mods == MOD_WIN && matches!(vk, 0x4C | 0x44 | 0x45 | 0x52 | 0x53 | 0x58) {
+        return Some("Windows shell shortcut");
+    }
+    if mods == MOD_CTRL && matches!(vk, 0x41 | 0x43 | 0x46 | 0x53 | 0x56 | 0x58 | 0x5A) {
+        return Some("Standard Ctrl+edit shortcut");
+    }
+    None
+}
+
+/// Pure, deterministic validation for a hotkey string against syntax, reserved system bindings,
+/// and duplicate collisions with `other_spec`.
+pub fn check_hotkey_validation(spec: &str, other_spec: &str) -> HotkeyStatus {
+    let Some((mods, vk)) = parse_hotkey_spec(spec) else {
+        return HotkeyStatus::InvalidSyntax;
+    };
+    if let Some(reason) = is_reserved_windows_hotkey(mods, vk) {
+        return HotkeyStatus::ReservedSystem(reason);
+    }
+    if let Some((om, ovk)) = parse_hotkey_spec(other_spec) {
+        if mods == om && vk == ovk {
+            return HotkeyStatus::DuplicateBinding;
+        }
+    }
+    HotkeyStatus::Ok
+}
+
+/// Probes Win32 `RegisterHotKey` ephemerally and immediately unregisters it to detect whether
+/// another running application currently holds `spec`.
+pub fn probe_os_hotkey_available(spec: &str) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
+    };
+    let Some((mods, vk)) = parse_hotkey_spec(spec) else {
+        return false;
+    };
+    const PROBE_ID: i32 = 0x5446_5052;
+    unsafe {
+        if RegisterHotKey(
+            None,
+            PROBE_ID,
+            HOT_KEY_MODIFIERS(mods) | MOD_NOREPEAT,
+            vk,
+        )
+        .is_ok()
+        {
+            let _ = UnregisterHotKey(None, PROBE_ID);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 // ---- Windows 11 DWM Opaque Titlebar & Border Sync ----
 
 /// Synchronizes the native Windows 11 titlebar, caption fill, and border hairline on this
@@ -2877,5 +2951,34 @@ mod tests {
         assert_eq!(after2["schemes"].as_array().unwrap().len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hotkey_conflict_detector_flags_duplicates_reserved_and_syntax() {
+        assert_eq!(check_hotkey_validation("Alt+W", "Alt+Shift+W"), HotkeyStatus::Ok);
+        assert_eq!(
+            check_hotkey_validation("Alt+W", "alt + w"),
+            HotkeyStatus::DuplicateBinding
+        );
+        assert_eq!(
+            check_hotkey_validation("W", "Alt+Shift+W"),
+            HotkeyStatus::InvalidSyntax
+        );
+        assert!(matches!(
+            check_hotkey_validation("Alt+F4", "Alt+Shift+W"),
+            HotkeyStatus::ReservedSystem(_)
+        ));
+        assert!(matches!(
+            check_hotkey_validation("Win+L", "Alt+Shift+W"),
+            HotkeyStatus::ReservedSystem(_)
+        ));
+        assert!(matches!(
+            check_hotkey_validation("Ctrl+C", "Alt+Shift+W"),
+            HotkeyStatus::ReservedSystem(_)
+        ));
+        assert!(matches!(
+            check_hotkey_validation("Alt+Space", "Alt+Shift+W"),
+            HotkeyStatus::ReservedSystem(_)
+        ));
     }
 }

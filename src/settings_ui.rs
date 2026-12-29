@@ -200,6 +200,8 @@ struct SettingsApp {
     palette_cache: Option<(String, crate::win_util::WallpaperPalette)>,
     palette_status: String,
     palette_ok: Option<bool>,
+    hotkey_probe_picker: Option<bool>,
+    hotkey_probe_random: Option<bool>,
 }
 
 pub fn run_settings_window() {
@@ -289,6 +291,8 @@ pub fn run_settings_window() {
                 palette_cache: None,
                 palette_status: String::new(),
                 palette_ok: None,
+                hotkey_probe_picker: None,
+                hotkey_probe_random: None,
             }))
         }),
     );
@@ -4936,7 +4940,7 @@ impl SettingsApp {
 
         if settings_card_matches(
             query,
-            "hotkeys shortcuts global keybind alt w random picker اختصارات مفاتيح",
+            "hotkeys shortcuts global keybind conflict alt w random picker اختصارات مفاتيح تعارض",
         ) {
             Self::show_card(ui, pal, |ui| {
                 Self::card_header(
@@ -4946,59 +4950,182 @@ impl SettingsApp {
                     &ui_tr(lang, "Global hotkeys", "الاختصارات العالمية"),
                     &ui_tr_wrap(
                         lang,
-                        "Format examples: Alt+W, Ctrl+Alt+W, Alt+Shift+Space, Ctrl+F9.",
-                        "أمثلة الصيغة: Alt+W أو Ctrl+Alt+W أو Alt+Shift+Space.",
+                        "Customize global shortcuts with automatic syntax, duplicate, Windows-reserved, and live app conflict detection.",
+                        "خصص الاختصارات العالمية مع كشف تلقائي لأخطاء الصيغة والتكرار واختصارات النظام المحجوزة وتعارض التطبيقات.",
                         66,
                     ),
                 );
-                let picker_valid =
-                    crate::win_util::parse_hotkey_spec(&self.cfg.hotkey_picker).is_some();
-                let random_valid =
-                    crate::win_util::parse_hotkey_spec(&self.cfg.hotkey_random).is_some();
-                let mut hk_changed = false;
-                ui.horizontal(|ui| {
-                    ui.add_sized(
-                        [124.0, BTN_MIN_H],
-                        egui::Label::new(ui_tr(lang, "Open picker", "فتح طيف")),
-                    );
-                    if Self::text_field(ui, &mut self.cfg.hotkey_picker, "Alt+W", 200.0).changed() {
-                        dirty = true;
-                        hk_changed = true;
+                let mut custom_hk = self.cfg.feature_custom_hotkeys;
+                if self.toggle_row(
+                    ui,
+                    pal,
+                    &ui_tr(lang, "Custom hotkeys & conflict check", "تخصيص الاختصارات وفحص التعارض"),
+                    &ui_tr(
+                        lang,
+                        "Defaults: Alt+W (Open picker) and Alt+Shift+W (Random wallpaper).",
+                        "الافتراضي: Alt+W (فتح طيف) و Alt+Shift+W (خلفية عشوائية).",
+                    ),
+                    &mut custom_hk,
+                    dt,
+                    needs_repaint,
+                ) {
+                    self.cfg.feature_custom_hotkeys = custom_hk;
+                    self.hotkey_probe_picker = None;
+                    self.hotkey_probe_random = None;
+                    dirty = true;
+                }
+
+                if self.cfg.feature_custom_hotkeys {
+                    use crate::win_util::{
+                        check_hotkey_validation, probe_os_hotkey_available, HotkeyStatus,
+                    };
+
+                    let mut hk_changed = false;
+                    let mut picker_st =
+                        check_hotkey_validation(&self.cfg.hotkey_picker, &self.cfg.hotkey_random);
+                    if picker_st == HotkeyStatus::Ok && self.hotkey_probe_picker == Some(false) {
+                        picker_st = HotkeyStatus::InUseByAnotherApp;
                     }
-                    ui.label(
-                        egui::RichText::new(if picker_valid {
-                            ui_tr(lang, "Valid", "صالح")
-                        } else {
-                            ui_tr(lang, "Invalid", "غير صالح")
-                        })
-                        .size(12.2)
-                        .color(if picker_valid { pal.ok } else { pal.err }),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.add_sized(
-                        [124.0, BTN_MIN_H],
-                        egui::Label::new(ui_tr(lang, "Random wallpaper", "خلفية عشوائية")),
-                    );
-                    if Self::text_field(ui, &mut self.cfg.hotkey_random, "Alt+Shift+W", 200.0)
-                        .changed()
-                    {
-                        dirty = true;
-                        hk_changed = true;
+                    let mut random_st =
+                        check_hotkey_validation(&self.cfg.hotkey_random, &self.cfg.hotkey_picker);
+                    if random_st == HotkeyStatus::Ok && self.hotkey_probe_random == Some(false) {
+                        random_st = HotkeyStatus::InUseByAnotherApp;
                     }
-                    ui.label(
-                        egui::RichText::new(if random_valid {
-                            ui_tr(lang, "Valid", "صالح")
-                        } else {
-                            ui_tr(lang, "Invalid", "غير صالح")
-                        })
-                        .size(12.2)
-                        .color(if random_valid { pal.ok } else { pal.err }),
-                    );
-                });
-                if hk_changed && picker_valid && random_valid {
-                    self.cfg.save_diff(&mut self.baseline_cfg);
-                    notify_daemon_reload_hotkeys();
+
+                    let status_text = |st: &HotkeyStatus| -> (String, egui::Color32) {
+                        match st {
+                            HotkeyStatus::Ok => (ui_tr(lang, "Available", "متاح"), pal.ok),
+                            HotkeyStatus::InvalidSyntax => (
+                                ui_tr(lang, "Invalid (need modifier + key)", "غير صالح (يلزم مفتاح تعديل + حرف)"),
+                                pal.err,
+                            ),
+                            HotkeyStatus::DuplicateBinding => (
+                                ui_tr(lang, "Conflict: matches other Tayf hotkey", "تعارض: مطابق لاختصار طيف الآخر"),
+                                pal.err,
+                            ),
+                            HotkeyStatus::ReservedSystem(why) => (
+                                ui_tr(
+                                    lang,
+                                    &format!("Reserved: {why}"),
+                                    &format!("محجوز للنظام: {why}"),
+                                ),
+                                pal.err,
+                            ),
+                            HotkeyStatus::InUseByAnotherApp => (
+                                ui_tr(lang, "Conflict: used by another app", "تعارض: مستخدم من تطبيق آخر"),
+                                pal.err,
+                            ),
+                        }
+                    };
+
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [132.0, BTN_MIN_H],
+                            egui::Label::new(ui_tr(lang, "Open picker", "فتح طيف")),
+                        );
+                        if Self::text_field(ui, &mut self.cfg.hotkey_picker, "Alt+W", 180.0).changed() {
+                            dirty = true;
+                            hk_changed = true;
+                            if check_hotkey_validation(&self.cfg.hotkey_picker, &self.cfg.hotkey_random)
+                                == HotkeyStatus::Ok
+                                && !self
+                                    .cfg
+                                    .hotkey_picker
+                                    .eq_ignore_ascii_case(&self.baseline_cfg.hotkey_picker)
+                            {
+                                self.hotkey_probe_picker =
+                                    Some(probe_os_hotkey_available(&self.cfg.hotkey_picker));
+                            } else {
+                                self.hotkey_probe_picker = None;
+                            }
+                        }
+                        let (lbl, col) = status_text(&picker_st);
+                        ui.label(egui::RichText::new(lbl).size(12.2).color(col));
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [132.0, BTN_MIN_H],
+                            egui::Label::new(ui_tr(lang, "Random wallpaper", "خلفية عشوائية")),
+                        );
+                        if Self::text_field(ui, &mut self.cfg.hotkey_random, "Alt+Shift+W", 180.0)
+                            .changed()
+                        {
+                            dirty = true;
+                            hk_changed = true;
+                            if check_hotkey_validation(&self.cfg.hotkey_random, &self.cfg.hotkey_picker)
+                                == HotkeyStatus::Ok
+                                && !self
+                                    .cfg
+                                    .hotkey_random
+                                    .eq_ignore_ascii_case(&self.baseline_cfg.hotkey_random)
+                            {
+                                self.hotkey_probe_random =
+                                    Some(probe_os_hotkey_available(&self.cfg.hotkey_random));
+                            } else {
+                                self.hotkey_probe_random = None;
+                            }
+                        }
+                        let (lbl, col) = status_text(&random_st);
+                        ui.label(egui::RichText::new(lbl).size(12.2).color(col));
+                    });
+
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if Self::action_button(
+                            ui,
+                            pal,
+                            &ui_tr(lang, "Check OS conflicts", "فحص تعارض النظام"),
+                            154.0,
+                        )
+                        .clicked()
+                        {
+                            self.hotkey_probe_picker = if self
+                                .cfg
+                                .hotkey_picker
+                                .eq_ignore_ascii_case(&self.baseline_cfg.hotkey_picker)
+                            {
+                                Some(true)
+                            } else {
+                                Some(probe_os_hotkey_available(&self.cfg.hotkey_picker))
+                            };
+                            self.hotkey_probe_random = if self
+                                .cfg
+                                .hotkey_random
+                                .eq_ignore_ascii_case(&self.baseline_cfg.hotkey_random)
+                            {
+                                Some(true)
+                            } else {
+                                Some(probe_os_hotkey_available(&self.cfg.hotkey_random))
+                            };
+                        }
+                        if Self::action_button(
+                            ui,
+                            pal,
+                            &ui_tr(lang, "Reset defaults", "استعادة الافتراضي"),
+                            140.0,
+                        )
+                        .clicked()
+                        {
+                            self.cfg.hotkey_picker = "Alt+W".into();
+                            self.cfg.hotkey_random = "Alt+Shift+W".into();
+                            self.hotkey_probe_picker = None;
+                            self.hotkey_probe_random = None;
+                            dirty = true;
+                            hk_changed = true;
+                        }
+                    });
+
+                    let picker_ok = check_hotkey_validation(&self.cfg.hotkey_picker, &self.cfg.hotkey_random)
+                        == HotkeyStatus::Ok
+                        && self.hotkey_probe_picker != Some(false);
+                    let random_ok = check_hotkey_validation(&self.cfg.hotkey_random, &self.cfg.hotkey_picker)
+                        == HotkeyStatus::Ok
+                        && self.hotkey_probe_random != Some(false);
+                    if hk_changed && picker_ok && random_ok {
+                        self.cfg.save_diff(&mut self.baseline_cfg);
+                        notify_daemon_reload_hotkeys();
+                    }
                 }
             });
         }

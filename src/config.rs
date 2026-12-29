@@ -874,6 +874,8 @@ pub struct AppConfig {
     pub feature_full_preview: bool,
     /// Opt-in: Ctrl+K / Ctrl+P opens a searchable command palette inside the picker.
     pub feature_command_palette: bool,
+    /// Opt-in: enable custom global hotkey editing with live conflict detection.
+    pub feature_custom_hotkeys: bool,
     /// Opt-in: match the Windows accent color to each applied wallpaper (restorable).
     pub feature_accent_sync: bool,
     /// Exact original Windows accent registry values, captured once before the first sync.
@@ -966,6 +968,7 @@ impl Default for AppConfig {
             feature_palette_export: false,
             feature_full_preview: false,
             feature_command_palette: false,
+            feature_custom_hotkeys: false,
             feature_accent_sync: false,
             saved_windows_accent: None,
             favorites: Vec::new(),
