@@ -630,7 +630,7 @@ impl eframe::App for SettingsApp {
             }
         }
 
-        // Paint ambient window backdrop underneath panels (Hyperglass spectral liquid aurora OR subtle Dark aura)
+        // Paint solid opaque window backdrop underneath panels (flat OLED/Light or subtle Dark aura)
         let screen = ctx.screen_rect();
         let bg_painter = ctx.layer_painter(egui::LayerId::background());
         paint_window_backdrop(&bg_painter, screen, self.cfg.settings_theme, pal);
@@ -841,7 +841,7 @@ impl eframe::App for SettingsApp {
                 });
             });
 
-        // Main scrollable content panel (transparent fill so Hyperglass/Dark ambient canvas breathes!)
+        // Main scrollable content panel over the solid theme backdrop
         let query = self.search_query.trim().to_string();
         egui::CentralPanel::default()
             .frame(
@@ -1494,7 +1494,7 @@ impl SettingsApp {
         seamless_transition_loop_phase(start.elapsed().as_secs_f32())
     }
 
-    /// Interactive mini-window visual selector card for `Dark`, `OLED Dark`, `Light`, and `Hyperglass`.
+    /// Interactive mini-window visual selector card for `Dark`, `OLED Dark`, and `Light`.
     fn theme_card_tile(
         &self,
         ui: &mut egui::Ui,

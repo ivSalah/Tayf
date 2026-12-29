@@ -8,7 +8,7 @@
 
 <p>
   <strong>Calm, instant, ultra-lightweight wallpaper studio for Windows 10 &amp; 11.</strong><br />
-  <sub>Native Rust · Direct3D 11 HLSL Transitions · True Transparent HyperGlass · Adaptive Desktop Clock · Zero-Idle Wallpaper Engine</sub>
+  <sub>Native Rust · Direct3D 11 HLSL Transitions · Calm Opaque Studio · Adaptive Desktop Clock · Zero-Idle Wallpaper Engine</sub>
 </p>
 
 <p>
@@ -82,7 +82,7 @@
 ## What's Inside
 
 <div align="center">
-  <img src="assets/features-bento.jpg" alt="Tayf v0.7.0 — True Transparent HyperGlass Studio, Persistent DesktopStage GPU Transitions, Adaptive Desktop Clock, and 6 Fluid Layouts" width="100%" />
+  <img src="assets/features-bento.jpg" alt="Tayf — Calm Studio Settings, Persistent DesktopStage GPU Transitions, Adaptive Desktop Clock, and 6 Fluid Layouts" width="100%" />
 </div>
 
 <br />
@@ -94,14 +94,14 @@
       Rapidly switch <code>A → B → C → D</code> with zero flicker or old-wallpaper snap-back. A persistent <code>Progman</code> GPU stage keeps swapchains live across rapid bursts, captures mid-flight frames in <code>&lt;0.1 ms</code>, coalesces Explorer commits (<code>220 ms</code>), and syncs behind translucent taskbars from <strong>Frame 0</strong> across all 7 HLSL shaders (<code>Expand</code>, <code>Circle</code>, <code>Ripple</code>, <code>Wave</code>, <code>Diagonal</code>, <code>Zoom</code>, <code>Burn</code>).
     </td>
     <td width="50%" valign="top">
-      <h3>🪟 True Transparent HyperGlass Studio</h3>
-      Live Windows 11 <strong>Acrylic</strong>, <strong>Mica Alt</strong>, and <strong>Clear Glass</strong> translucency via native DWM composition (<code>DwmExtendFrameIntoClientArea</code> + transparent framebuffer), paired with <strong>Dark</strong>, pitch-black <strong>OLED</strong>, and <strong>Light</strong> themes, 5 spectral accents, and real-time <em>Glass Tint</em> &amp; <em>Edge Refraction</em> controls.
+      <h3>🎨 Calm Theme-Aware Studio</h3>
+      Clean, flash-free opaque surfaces in <strong>Dark</strong>, pitch-black <strong>OLED</strong>, and <strong>Light</strong> themes paired with 5 spectral accents, a unified dimmed theme-aware Picker backdrop, and real-time shader-matched transition previews.
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
       <h3>🕰️ Adaptive Desktop Clock (<code>--clock</code>)</h3>
-      Optional Mond-inspired desktop timepiece rendered with <strong>Direct2D + DirectWrite</strong> per-pixel alpha (zero jagged edges) and layered soft shadows. Includes <strong>5 curated presets</strong> (<code>Mond Classic</code>, <code>Editorial</code>, <code>Glass Pill</code>, <code>Stacked Bold</code>, <code>Minimal Line</code>), tabular digits, drag-to-place &amp; click-through lock, Arabic &amp; English formatting, live wallpaper accent sync, and <code>0 MB</code> overhead when turned off.
+      Optional Mond-inspired desktop timepiece rendered with <strong>Direct2D + DirectWrite</strong> per-pixel alpha (zero jagged edges) and layered soft shadows. Includes <strong>5 curated presets</strong> (<code>Mond Classic</code>, <code>Editorial</code>, <code>Soft Pill</code>, <code>Stacked Bold</code>, <code>Minimal Line</code>), tabular digits, drag-to-place &amp; click-through lock, Arabic &amp; English formatting, live wallpaper accent sync, and <code>0 MB</code> overhead when turned off.
     </td>
     <td width="50%" valign="top">
       <h3>🎠 6 Fluid Picker Layouts</h3>
@@ -129,7 +129,7 @@
 1. Download **`Tayf-v0.7.1-win64.zip`** from [**GitHub Releases**](https://github.com/ivSalah/Tayf/releases/latest) and extract `tayf.exe` *(~6.4 MB standalone binary, no installer required)*.
 2. Launch **`tayf.exe`** — the tray daemon starts quietly at **~3 MB RAM**.
 3. Press **`Alt+W`** to summon Tayf, scroll or type to filter, and hit **`Enter`** to transition smoothly.
-4. Press **`C`** *(or right-click the tray icon → Settings)* to explore **HyperGlass**, enable the **Desktop Clock**, pick your layout & shader, or switch language (`English` / `العربية`).
+4. Press **`C`** *(or right-click the tray icon → Settings)* to customize themes, enable the **Desktop Clock**, pick your layout & shader, or switch language (`English` / `العربية`).
 
 <br />
 
@@ -179,7 +179,6 @@ flowchart LR
 | `]` / `[` *(or `N` / `P`)* | Wallhaven: next / previous page |
 | `O` | Wallhaven: cycle sorting (`Toplist`, `Hot`, `Views`, `Random`) |
 | `U` / `Shift+U` | Wallpaper Engine: set / reset custom HD thumbnail |
-| `B` | Cycle backdrop (`Transparent`, `Blurred`, `Wallpaper`) |
 | `V` / `Q` | Toggle favorite / filter favorites only |
 | `R` / `Z` | Surprise spin / undo to previous wallpaper |
 | `Type anything` | Instant live search (English &amp; Arabic) |
@@ -280,7 +279,7 @@ See [SECURITY.md](SECURITY.md) for our disclosure policy.
 
 - **خفة استثنائية:** ~3 MB رام و 0% معالج بالخمول، فتح فوري بأقل من 16ms، وتوقف تام للموارد عند عدم الاستخدام.
 - **تبديل سريع بلا أي قلتشات (`DesktopStage`):** مسرح GPU مستمر يلتقط الإطار الحي لحظياً، يدمج طلبات Explorer تلقائياً، ويتزامن من الإطار صفر خلف شريط المهام الشفاف بدون أي وميض.
-- **ثيم HyperGlass زجاجي حقيقي:** شفافية Windows 11 Acrylic و Mica Alt الحية مع 4 سمات (داكن، أوليد أسود، فاتح، هايبر جلاس)، 5 ألوان طيفية، وسلايدرات فورية للشفافية وتوهج الحواف.
+- **تصميم هادئ ومتناسق بلا وميض:** 3 سمات صافية (داكن، أوليد أسود، فاتح) مع 5 ألوان طيفية وخلفية منتقي متكيفة مع السمة بدون أي تشتيت بصري أو وميض عند الفتح.
 - **ساعة سطح المكتب التفاعلية (`--clock`):** مستلهمة من Mond برسوم Direct2D ناعمة بلا حواف مكسرة، 5 أنماط جاهزة، سحب حر وقفل موقع، دعم العربية والإنجليزية، وتفاعل تلقائي مع لون الخلفية — وتستهلك **0 MB** عند إيقافها.
 - **6 تخطيطات و 3 مصادر متكاملة:** مجلداتك المحلية، Wallhaven بجودة 1280px HD، وتحكم كامل بـ Wallpaper Engine على كل الشاشات مع إغلاق فوري تام عند العودة للخلفيات الثابتة.
 
