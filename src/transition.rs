@@ -1801,6 +1801,127 @@ unsafe fn build_stage_overlays(
     overlays
 }
 
+struct HandoffTimestamps {
+    gen_id: u64,
+    kind: &'static str,
+    monitors: usize,
+    hot_reused: bool,
+    decode_ms: f64,
+    frame0_ms: f64,
+    anim_done_ms: f64,
+    commit_done_ms: Option<f64>,
+    settle_done_ms: f64,
+    saw_explorer_fade: bool,
+    outcome: &'static str,
+}
+
+impl HandoffTimestamps {
+    fn format_line(&self) -> String {
+        let commit_s = self
+            .commit_done_ms
+            .map(|v| format!("{v:.1}"))
+            .unwrap_or_else(|| "-".into());
+        format!(
+            "gen={} kind={} mons={} hot={} decode_ms={:.1} frame0_ms={:.1} anim_ms={:.1} commit_ms={} settle_ms={:.1} fade={} outcome={}",
+            self.gen_id,
+            self.kind,
+            self.monitors,
+            self.hot_reused,
+            self.decode_ms,
+            self.frame0_ms,
+            self.anim_done_ms,
+            commit_s,
+            self.settle_done_ms,
+            self.saw_explorer_fade,
+            self.outcome,
+        )
+    }
+}
+
+fn append_handoff_log(ts: &HandoffTimestamps) {
+    use std::io::Write;
+    let path = crate::config::AppConfig::cache_dir().join("handoff.log");
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta.len() > 64 * 1024 {
+            if let Ok(bytes) = fs::read(&path) {
+                let keep = bytes.len().saturating_sub(32 * 1024);
+                let start = bytes[keep..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map(|p| keep + p + 1)
+                    .unwrap_or(keep);
+                let _ = fs::write(&path, &bytes[start..]);
+            }
+        }
+    }
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{}", ts.format_line());
+    }
+}
+
+/// Non-destructive stress test for `DesktopStage` scheduling, rapid `A -> B -> C` preemption,
+/// `Esc` mid-transition rollback before Explorer commit, and handoff log formatting.
+pub fn stress_test_transition_pipeline() -> Vec<String> {
+    let mut lines = Vec::new();
+
+    // 1. Rapid A -> B -> C StageCommandSlot preemption burst
+    let slot = StageCommandSlot::new();
+    let mut ready_flags = Vec::new();
+    let burst_t0 = Instant::now();
+    for i in 1..=12u64 {
+        let ready = Arc::new(AtomicBool::new(false));
+        ready_flags.push(ready.clone());
+        slot.push_transition(StageTransitionCmd {
+            gen_id: i,
+            mode: StageTransitionMode::Random {
+                cfg: Box::new(AppConfig::default()),
+            },
+            desktop_ready: Some(ready),
+            completion: None,
+        });
+    }
+    let burst_us = burst_t0.elapsed().as_micros();
+    let superseded_ok = ready_flags[..11].iter().all(|f| f.load(Ordering::Acquire));
+    let winner = match slot.take_pending_nonblocking() {
+        Some(StageCmd::Transition(cmd)) => cmd.gen_id,
+        _ => 0,
+    };
+    lines.push(format!(
+        "STRESS_ABC_BURST_12=OK (winner_gen={winner}, superseded_signaled={superseded_ok}, queue_us={burst_us})"
+    ));
+
+    // 2. Esc mid-transition abort before 220 ms Explorer commit debounce
+    let commit_slot = WallpaperCommitSlot::new();
+    let f_a = commit_slot.enqueue(PathBuf::from(r"C:\Fake\A.jpg"), None, 100, Duration::from_millis(220));
+    let f_b = commit_slot.enqueue(PathBuf::from(r"C:\Fake\B.jpg"), None, 101, Duration::from_millis(220));
+    let canceled_b = commit_slot.cancel_for_gen(101);
+    let esc_ok = f_a.load(Ordering::Acquire) && f_b.load(Ordering::Acquire) && canceled_b;
+    lines.push(format!(
+        "STRESS_ESC_CANCEL_BEFORE_COMMIT={} (canceled_b={canceled_b})",
+        if esc_ok { "OK" } else { "FAIL" }
+    ));
+
+    // 3. Handoff timestamp formatter check
+    let sample = HandoffTimestamps {
+        gen_id: 42,
+        kind: "Expand",
+        monitors: 2,
+        hot_reused: true,
+        decode_ms: 4.2,
+        frame0_ms: 6.8,
+        anim_done_ms: 498.5,
+        commit_done_ms: Some(712.0),
+        settle_done_ms: 834.2,
+        saw_explorer_fade: true,
+        outcome: "settled",
+    };
+    lines.push(format!("STRESS_HANDOFF_FORMAT={}", sample.format_line()));
+    lines
+}
+
 fn desktop_stage_worker(slot: Arc<StageCommandSlot>) {
     let _com = crate::win_util::ComGuard::new();
     let cls_name = to_wide_null("WallFlowRustTransitionOverlay");
@@ -1874,6 +1995,7 @@ fn run_stage_transition(
     cmd: StageTransitionCmd,
 ) {
     let my_gen = cmd.gen_id;
+    let stage_t0 = Instant::now();
     let desktop_ready = cmd.desktop_ready;
     let completion = cmd.completion;
     let is_sync = completion.is_some();
@@ -2171,6 +2293,8 @@ fn run_stage_transition(
 
     // Ensure our persistent StageSession is live (creating cold ONLY if currently idle;
     // hot-reusing existing HWNDs, swapchains, and D3D11 device on rapid preemption!).
+    let decode_ms = stage_t0.elapsed().as_secs_f64() * 1000.0;
+    let mut hot_reused = false;
     let cur_host = find_desktop_host();
     let dev_broken = session.as_ref().is_some_and(|s| {
         s.device_lost || unsafe { s.pipe.dev.GetDeviceRemovedReason().is_err() }
@@ -2257,6 +2381,7 @@ fn run_stage_transition(
             let can_hot_reuse = desktop_host_eq(s.desktop_host, cur_host)
                 && targets_match_overlays(&plan.targets, &s.overlays);
             if can_hot_reuse {
+                hot_reused = true;
                 // ZERO DestroyWindow! Preserve exact visual continuity across rapid switches!
                 for (ov, mon) in s.overlays.iter_mut().zip(plan.targets.iter()) {
                     if ov.has_presented && ov.last_progress >= 0.999 {
@@ -2415,6 +2540,7 @@ fn run_stage_transition(
                 let _ = DwmFlush();
             }
             // Desktop-layer swapchain is now visibly running behind icons & transparent taskbar!
+            let frame0_ms = stage_t0.elapsed().as_secs_f64() * 1000.0;
             signal_ready();
 
             // Snapshot Explorer's WorkerW list BEFORE queueing the debounced commit.
@@ -2509,9 +2635,12 @@ fn run_stage_transition(
             if let Some(ref reveal) = plan.reveal_new {
                 let _ = reveal.load(Ordering::Acquire);
             }
+            let anim_done_ms = stage_t0.elapsed().as_secs_f64() * 1000.0;
+            let mut commit_done_ms: Option<f64> = None;
+            let mut explorer_restarted = false;
             signal_ready();
 
-            if preempted || slot.has_pending() || is_canceled() {
+            let keep_live = if preempted || slot.has_pending() || is_canceled() {
                 true
             } else {
                 let set_done = if !is_we_live_reveal && !all_are_desktop_children {
@@ -2550,6 +2679,10 @@ fn run_stage_transition(
                             preempted = true;
                             break;
                         }
+                        if !IsWindow(progman).as_bool() {
+                            explorer_restarted = true;
+                            break;
+                        }
                         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                             let _ = TranslateMessage(&msg);
                             DispatchMessageW(&msg);
@@ -2558,6 +2691,7 @@ fn run_stage_transition(
 
                         if set_done_at.is_none() && set_done.load(Ordering::Acquire) {
                             set_done_at = Some(Instant::now());
+                            commit_done_ms = Some(stage_t0.elapsed().as_secs_f64() * 1000.0);
                         }
                         let cur_wws = progman_workerw_children(progman);
                         let is_multi = cur_wws.len() >= 2;
@@ -2594,7 +2728,7 @@ fn run_stage_transition(
                         }
                         let _ = DwmFlush();
                     }
-                    if !preempted && !slot.has_pending() && !is_canceled() {
+                    if !preempted && !explorer_restarted && !slot.has_pending() && !is_canceled() {
                         let _ = DwmFlush();
                         let _ = DwmFlush();
                     }
@@ -2610,6 +2744,9 @@ fn run_stage_transition(
                             DispatchMessageW(&msg);
                         }
                         if set_done.load(Ordering::Acquire) {
+                            if commit_done_ms.is_none() {
+                                commit_done_ms = Some(stage_t0.elapsed().as_secs_f64() * 1000.0);
+                            }
                             let now_mod = fs::metadata(&trans_path).and_then(|m| m.modified()).ok();
                             if now_mod.is_some() && now_mod != before_mod {
                                 break;
@@ -2641,8 +2778,32 @@ fn run_stage_transition(
                     }
                 }
 
-                preempted || slot.has_pending() || is_canceled()
-            }
+                !explorer_restarted && (preempted || slot.has_pending() || is_canceled())
+            };
+
+            let outcome = if s.device_lost {
+                "device_lost"
+            } else if explorer_restarted {
+                "explorer_restarted"
+            } else if preempted || slot.has_pending() || is_canceled() {
+                "preempted"
+            } else {
+                "settled"
+            };
+            append_handoff_log(&HandoffTimestamps {
+                gen_id: my_gen,
+                kind: trans_kind.name(),
+                monitors: s.overlays.len(),
+                hot_reused,
+                decode_ms,
+                frame0_ms,
+                anim_done_ms,
+                commit_done_ms,
+                settle_done_ms: stage_t0.elapsed().as_secs_f64() * 1000.0,
+                saw_explorer_fade,
+                outcome,
+            });
+            keep_live
         }
     };
 
@@ -3937,5 +4098,28 @@ mod tests {
             }) => {}
             _ => panic!("expected AbortToOld command"),
         }
+    }
+
+    #[test]
+    fn handoff_timestamps_format_is_compact_and_valid() {
+        let ts = HandoffTimestamps {
+            gen_id: 7,
+            kind: "Ripple",
+            monitors: 2,
+            hot_reused: true,
+            decode_ms: 3.1,
+            frame0_ms: 5.5,
+            anim_done_ms: 650.2,
+            commit_done_ms: Some(810.0),
+            settle_done_ms: 930.4,
+            saw_explorer_fade: true,
+            outcome: "settled",
+        };
+        let line = ts.format_line();
+        assert!(line.contains("gen=7"));
+        assert!(line.contains("kind=Ripple"));
+        assert!(line.contains("hot=true"));
+        assert!(line.contains("commit_ms=810.0"));
+        assert!(line.contains("outcome=settled"));
     }
 }

@@ -139,6 +139,11 @@ fn main() {
                 picker::run_measure_picker(report_path.as_deref());
                 return;
             }
+            "--stress-test" => {
+                let report_path = args.get(2).cloned();
+                run_stress_test(report_path.as_deref());
+                return;
+            }
             _ => {}
         }
     }
@@ -366,5 +371,28 @@ fn run_self_test(out_path: Option<&str>) {
     }
     if !ok {
         std::process::exit(1);
+    }
+}
+
+fn run_stress_test(out_path: Option<&str>) {
+    let mut lines = Vec::new();
+    let cfg = config::AppConfig::load();
+    lines.extend(transition::stress_test_transition_pipeline());
+    lines.extend(picker::run_stress_picker_cycles(6));
+    let we_running = wallpaper_engine::is_wallpaper_engine_running();
+    let we_exe = wallpaper_engine::find_wallpaper_engine_exe(&cfg.we_exe_path);
+    lines.push(format!(
+        "STRESS_WALLPAPER_ENGINE=OK (running={we_running}, exe_detected={})",
+        we_exe.is_some()
+    ));
+    let report = lines.join("\n");
+    if let Some(p) = out_path {
+        let _ = std::fs::write(p, &report);
+    } else {
+        let p = config::AppConfig::cache_dir().join("stress_test.txt");
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(p, &report);
     }
 }

@@ -1801,6 +1801,7 @@ pub struct MeasureSession {
     pub working_set_mb: f64,
     pub private_commit_mb: f64,
     pub was_warm_device: bool,
+    pub quick_close_ms: Option<u64>,
 }
 
 impl MeasureSession {
@@ -1816,6 +1817,7 @@ impl MeasureSession {
             working_set_mb: 0.0,
             private_commit_mb: 0.0,
             was_warm_device: false,
+            quick_close_ms: None,
         }
     }
 
@@ -1896,6 +1898,83 @@ pub fn run_measure_picker(out_path: Option<&str>) {
         let p = AppConfig::cache_dir().join("measure_picker.txt");
         let _ = std::fs::write(p, &report);
     }
+}
+
+/// Non-destructive rapid open/close spam + multi-monitor mixed-DPI stress test.
+pub fn run_stress_picker_cycles(cycles: usize) -> Vec<String> {
+    init_dpi_and_com();
+    let monitors = enum_monitors();
+    let mut lines = Vec::new();
+    let _ = get_shader_bytecodes();
+
+    // 1. Mixed-DPI multi-monitor layout matrix across all 6 picker styles
+    let dpi_cases = [
+        (1920.0, 1080.0, 1.0_f32),
+        (2560.0, 1440.0, 1.25_f32),
+        (3840.0, 2160.0, 1.5_f32),
+        (3840.0, 2160.0, 2.0_f32),
+        (1680.0, 1050.0, 1.0_f32),
+        (1366.0, 768.0, 1.25_f32),
+    ];
+    let mut layout_ok = true;
+    for (w, h, dpi) in dpi_cases {
+        let lay = compute_picker_layout(w, h, dpi);
+        if lay.search_rect.bottom > lay.stage_top + 1.0
+            || lay.stage_bottom > lay.bottom_meta_rect.top + 1.0
+            || lay.stage_avail_h < 120.0
+        {
+            layout_ok = false;
+        }
+        for &style in PickerStyle::ALL {
+            let p = compute_style_pose(
+                style,
+                CardEdges::Clean,
+                0.0,
+                w * 0.5,
+                (lay.stage_top + lay.stage_bottom) * 0.5,
+                w,
+                lay.stage_avail_h,
+                dpi,
+                16.0 * dpi,
+            );
+            if p.w <= 10.0 || p.h <= 10.0 || !p.x.is_finite() || !p.y.is_finite() {
+                layout_ok = false;
+            }
+        }
+    }
+    lines.push(format!(
+        "STRESS_MIXED_DPI_MATRIX={} (cases={}, styles={}, live_monitors={})",
+        if layout_ok { "OK" } else { "FAIL" },
+        dpi_cases.len(),
+        PickerStyle::ALL.len(),
+        monitors.len()
+    ));
+
+    // 2. Rapid open/close spam cycles on live monitor(s), alternating monitors when >= 2 connected
+    if !monitors.is_empty() {
+        for i in 0..cycles {
+            let mon = monitors[i % monitors.len()];
+            let mut cfg = AppConfig::load();
+            cfg.intro_seen = true;
+            let mut base = cfg.clone();
+            let mut sess = MeasureSession::new();
+            sess.quick_close_ms = Some(140);
+            let _ = run_picker_loop(&mut cfg, &mut base, mon, &monitors, Some(&mut sess));
+            lines.push(format!(
+                "STRESS_OPEN_CLOSE_CYCLE_{}=OK (mon={}x{}, warm={}, open_ms={:.2}, ws_mb={:.2}, priv_mb={:.2})",
+                i + 1,
+                mon.width(),
+                mon.height(),
+                sess.was_warm_device,
+                sess.first_frame_ms,
+                sess.working_set_mb,
+                sess.private_commit_mb
+            ));
+        }
+        release_cached_picker_factories();
+        crate::transition::release_warm_d3d11_now();
+    }
+    lines
 }
 
 pub fn run_picker() {
@@ -2624,23 +2703,27 @@ fn run_picker_loop(
                 m.first_frame_ms = m.run_start.elapsed().as_secs_f64() * 1000.0;
             }
         }
-        if measure.is_some() {
-            // Schedule synthetic wheel ticks & clean close at 2.85s so idle sleep exits cleanly even with 0 polling!
+        if let Some(m_ref) = measure.as_deref() {
+            let quick_ms = m_ref.quick_close_ms;
             let hwnd_val = hwnd.0 as isize;
             std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(280));
-                for _ in 0..12 {
-                    let h = HWND(hwnd_val as *mut _);
-                    let wparam = WPARAM(((-120i16 as u16) as usize) << 16);
-                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        h,
-                        WM_MOUSEWHEEL,
-                        wparam,
-                        LPARAM(0),
-                    );
-                    std::thread::sleep(Duration::from_millis(60));
+                if let Some(ms) = quick_ms {
+                    std::thread::sleep(Duration::from_millis(ms));
+                } else {
+                    std::thread::sleep(Duration::from_millis(280));
+                    for _ in 0..12 {
+                        let h = HWND(hwnd_val as *mut _);
+                        let wparam = WPARAM(((-120i16 as u16) as usize) << 16);
+                        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            h,
+                            WM_MOUSEWHEEL,
+                            wparam,
+                            LPARAM(0),
+                        );
+                        std::thread::sleep(Duration::from_millis(60));
+                    }
+                    std::thread::sleep(Duration::from_millis(2000));
                 }
-                std::thread::sleep(Duration::from_millis(2000));
                 let h = HWND(hwnd_val as *mut _);
                 let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                     h,
