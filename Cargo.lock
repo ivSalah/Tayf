@@ -2418,7 +2418,7 @@ dependencies = [
 
 [[package]]
 name = "tayf"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "eframe",
  "rand 0.8.8",

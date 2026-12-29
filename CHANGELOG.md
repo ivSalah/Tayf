@@ -2,6 +2,26 @@
 
 All notable changes to **Tayf (طيف)** will be documented in this file.
 
+## [0.7.2] - 2026-12-29
+
+### Performance, Zero-Idle & Stability
+- **Sub-6 ms Warm Picker Opens & Lower RAM**: tightened `ThumbMemCache` to a 10 MB byte budget, narrowed VRAM preload window, added lazy Wallhaven HD workers, 90 ms scroll predecode debounce, and compressed `WFT3` WIC-JPEG disk cache (cutting `ThumbCache` disk footprint by ~70% and open-picker Private Commit by ~25 MB).
+- **100% Event-Driven Idle (`0` Wakeups/sec)**: replaced 35 ms picker polling with Win32 `WakeEvent`, replaced 500 ms daemon IPC polling with `INFINITE` wait, and armed the auto-switch timer only when scheduling or Day/Night folders are enabled.
+- **Hardened Multi-Monitor & Rapid-Switch Stability**: added 120 ms open/close spam debounce, Explorer-restart guards on `DesktopStage` and GPU helper, bounded `%LOCALAPPDATA%\Tayf\handoff.log` transition timestamps, and `--stress-test`.
+
+### Cleaner Opaque Design System & Redesigned Previews
+- **Unified Design System (`src/theme.rs`)**: consolidated all spacing, typography, radius, color, icon, and interruptible spring motion tokens across Dark, OLED Dark, and Light themes with instant frame-1 DWM titlebar sync (zero white/black flash on open).
+- **Removed Glass/Acrylic Chrome**: replaced translucent/blur backdrops with one crisp, solid/dimmed theme-aware backdrop while keeping old configs 100% backward-compatible.
+- **Shader-Matched Transition Previews & Bilingual RTL**: redesigned Settings transition tiles with dual-scene seamless loops, hover/selected-only animation, pause when hidden, and full Arabic RTL parity.
+
+### New Opt-In Features (All Off by Default)
+- **Wallpaper Palette Export**: extract 5 wallpaper swatches + harmonized 16-color ANSI scheme and export as JSON or a Windows Terminal color scheme (always backing up `settings.json` first).
+- **Full-Screen Preview with `Esc` Restore**: preview wallpapers full screen on `Enter` before applying, browse with arrows, confirm with `Enter`, or restore cleanly with `Esc`.
+- **Picker Command Palette (`Ctrl+K` / `Ctrl+P`)**: searchable bilingual action palette inside the picker.
+- **Custom Hotkeys with Live Conflict Detection**: checks syntax, duplicate bindings, reserved Windows shortcuts, and live OS `RegisterHotKey` collisions.
+- **Wallpaper Profiles**: bundle a folder, transition effect, and spectral accent into one-click profiles.
+- **Smart Library & Automation Tools**: Game/Battery pause mode, configurable Day/Night schedule hours, Collections & `#tag` search, Search by Accent Color (`#RRGGBB` / `color:blue` / `لون:أزرق`), background Duplicate Image Finder (Recycle Bin only), Wallpaper History (`H`), Drag & Drop into picker, sanitized full Settings Export/Import (never leaks API keys), and 3-step bilingual first-run guide.
+
 ## [0.7.1] - 2026-12-26
 
 ### Supply-Chain Verification & Distribution
